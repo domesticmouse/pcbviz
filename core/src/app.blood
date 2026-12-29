@@ -542,11 +542,11 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
         }
     }
 
-    // 6. Routed tracks (true-to-scale 0.22 mm copper width with collinear segment merging & round elbows)
-    let phys_trace = 0.22 * scale
+    // 6. Routed tracks (true-to-scale copper width matching physical DRC constants, with collinear merging & round elbows)
+    let phys_trace = TRACE_WIDTH_MM.to_f32() * scale
     let trace_w = if phys_trace > 0.9 { phys_trace } else { 0.9 }
     let joint_r = trace_w * 0.5
-    let phys_via_r = 0.28 * scale
+    let phys_via_r = VIA_RADIUS_MM.to_f32() * scale
     let via_r = if phys_via_r > 1.7 { phys_via_r } else { 1.7 }
     let via_drill_r = via_r * 0.48
     let via_col = ui.Color.srgb(245, 208, 108, 0.98)

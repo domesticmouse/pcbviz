@@ -72,9 +72,15 @@ pub struct RouterState {
     pub rows: u64
     pub layers: u64
 
-    // Static obstacles: 0 = free, 1 = keepout/blocked; pad_net[idx] = net_id owning this pad
+    // Static obstacles: 0 = free, 1 = keepout/blocked; pad_net[idx] = net_id owning this pad halo
+    // (std.u64.MAX marks cells inside >= 2 different nets' pad halos or unconnected pads).
     pub blocked: Vec<u8>
     pub pad_net: Vec<u64>
+    // Sparse orthogonal edge chord-sagitta guard for curved pads (bit 0 = +x edge, bit 1 = +y edge)
+    pub chord_edge_mask: Vec<u8>
+    pub chord_edge_net: Map<u64, u64>
+    // 2D (cols * rows) all-layer pad clearance map for through-vias
+    pub via_pad_net: Vec<u64>
 
     // Routing connections (ratsnest 2-pin MST edges)
     pub conns: Vec<RatConn>
@@ -95,6 +101,11 @@ pub struct RouterState {
     pub history: Vec<f64>
     pub heatmap_cells: Vec<u64>
     pub heatmap_seen: Vec<u8>
+
+    // 2D (cols * rows) through-via occupancy for enforcing physical via-to-via & via-to-track clearance
+    pub via_occ: Vec<u32>
+    pub via_xor: Vec<u64>
+    pub via_refs: Map<NetCellKey, u32>
 
     // Diagonal edge tracking per (layer, min_x, min_y) square to forbid X-crossings
     pub diag_fwd_occ: Vec<u32>
@@ -381,21 +392,55 @@ fn keepout_is_finite(ko: Keepout) -> bool {
     true
 }
 
-fn pad_contains_point(p: Pad, wx: f64, wy: f64) -> bool {
-    let dx = wx - p.x
-    let dy = wy - p.y
-    let hw = p.w * 0.5
-    let hh = p.h * 0.5
-    match p.shape {
-        .Circle => {
-            let r = if hw > hh { hw } else { hh }
-            dx * dx + dy * dy <= r * r
+const MULTI_PAD_NET: u64 = std.u64.MAX
+
+fn stamp_pad_owner(mut arr: Vec<u64>, idx: u64, net_id: u64) {
+    if net_id == 0 {
+        arr[idx] = MULTI_PAD_NET
+    } else if arr[idx] == 0 {
+        arr[idx] = net_id
+    } else if arr[idx] != net_id {
+        arr[idx] = MULTI_PAD_NET
+    }
+}
+
+fn stamp_edge_owner(mut mask: Vec<u8>, mut owners: Map<u64, u64>, idx: u64, dir_bit: u8, net_id: u64) {
+    mask[idx] = mask[idx] | dir_bit
+    let key = (idx << 1) | (if dir_bit == 1 { 0u64 } else { 1u64 })
+    if net_id == 0 {
+        owners.insert(key, MULTI_PAD_NET)
+    } else {
+        match owners.lookup(key) {
+            .None => owners.insert(key, net_id)
+            .Some(prev) => {
+                if prev != net_id {
+                    owners.insert(key, MULTI_PAD_NET)
+                }
+            }
         }
-        _ => {
-            let adx = if dx < 0.0 { -dx } else { dx }
-            let ady = if dy < 0.0 { -dy } else { dy }
-            adx <= hw && ady <= hh
+    }
+}
+
+fn edge_chord_blocked(st: RouterState, layer: u64, x1: u64, y1: u64, x2: u64, y2: u64) -> bool {
+    if x1 != x2 && y1 != y2 {
+        return false
+    }
+    if x1 != x2 {
+        let mx = if x1 < x2 { x1 } else { x2 }
+        let idx = cell_idx(st.cols, st.rows, layer, mx, y1)
+        if (st.chord_edge_mask[idx] & 1u8) == 0 {
+            return false
         }
+        let owner = st.chord_edge_net.lookup(idx << 1) ?? 0
+        owner != 0 && owner != st.active_net_id
+    } else {
+        let my = if y1 < y2 { y1 } else { y2 }
+        let idx = cell_idx(st.cols, st.rows, layer, x1, my)
+        if (st.chord_edge_mask[idx] & 2u8) == 0 {
+            return false
+        }
+        let owner = st.chord_edge_net.lookup((idx << 1) | 1u64) ?? 0
+        owner != 0 && owner != st.active_net_id
     }
 }
 
@@ -477,6 +522,9 @@ fn init_router_with_max_cells(b: Board, algo: Algo, max_cells: u64) -> RouterSta
 
     let blocked = Vec.filled<u8>(total, 0)
     let pad_net = Vec.filled<u64>(total, 0)
+    let chord_edge_mask = Vec.filled<u8>(total, 0)
+    let chord_edge_net: Map<u64, u64> = Map.new()
+    let via_pad_net = Vec.filled<u64>(cols * rows, 0)
 
     // Rasterize keepouts (AABB-prefiltered ray-casting point-in-polygon on cell centers)
     for ko in b.keepouts {
@@ -540,35 +588,73 @@ fn init_router_with_max_cells(b: Board, algo: Algo, max_cells: u64) -> RouterSta
         }
     }
 
-    // Pass 1: Rasterize pad copper bodies so other nets avoid them
+    // Pass 1: Rasterize pad copper bodies + physical clearance halos so foreign tracks and vias
+    // maintain >= MIN_CLEARANCE_MM against every pad shape (including unconnected net_id == 0 pads).
+    let track_halo = TRACE_RADIUS_MM + MIN_CLEARANCE_MM + 0.002
+    let via_halo = VIA_RADIUS_MM + MIN_CLEARANCE_MM + 0.002
     for p in b.pads {
         if !pad_is_finite(p) {
             continue
         }
         let hw = p.w * 0.5
         let hh = p.h * 0.5
-        let x0 = world_to_grid(p.x - hw, origin_x, pitch, cols)
-        let x1 = world_to_grid(p.x + hw, origin_x, pitch, cols)
-        let y0 = world_to_grid(p.y - hh, origin_y, pitch, rows)
-        let y1 = world_to_grid(p.y + hh, origin_y, pitch, rows)
         let pmask = if p.is_thru { all_mask } else { p.layer_mask & all_mask }
-        for l in 0..layers {
-            if (pmask & (1u32 << l.to_u32())) != 0 {
-                for y in y0..=y1 {
-                    for x in x0..=x1 {
-                        let wx = origin_x + (x.to_f64() + 0.5) * pitch
-                        let wy = origin_y + (y.to_f64() + 0.5) * pitch
-                        if pad_contains_point(p, wx, wy) {
+        // Track-to-pad clearance halo on pad's copper layers (cell centers + exact edge chord sagitta)
+        let tx0 = world_to_grid(p.x - hw - track_halo - pitch, origin_x, pitch, cols)
+        let tx1 = world_to_grid(p.x + hw + track_halo + pitch, origin_x, pitch, cols)
+        let ty0 = world_to_grid(p.y - hh - track_halo - pitch, origin_y, pitch, rows)
+        let ty1 = world_to_grid(p.y + hh + track_halo + pitch, origin_y, pitch, rows)
+        for y in ty0..=ty1 {
+            let wy = origin_y + (y.to_f64() + 0.5) * pitch
+            for x in tx0..=tx1 {
+                let wx = origin_x + (x.to_f64() + 0.5) * pitch
+                let d0 = dist_pt_to_pad(wx, wy, p)
+                if d0 <= track_halo {
+                    for l in 0..layers {
+                        if (pmask & (1u32 << l.to_u32())) != 0 {
                             let idx = cell_idx(cols, rows, l, x, y)
                             if p.net_id > 0 {
-                                if pad_net[idx] == 0 {
-                                    pad_net[idx] = p.net_id
-                                }
+                                stamp_pad_owner(mut pad_net, idx, p.net_id)
                             } else {
                                 blocked[idx] = 1
                             }
                         }
                     }
+                } else {
+                    if x + 1 < cols && dist_pt_to_pad(wx + pitch, wy, p) > track_halo
+                        && dist_seg_to_pad(wx, wy, wx + pitch, wy, p) <= track_halo
+                    {
+                        for l in 0..layers {
+                            if (pmask & (1u32 << l.to_u32())) != 0 {
+                                let idx = cell_idx(cols, rows, l, x, y)
+                                stamp_edge_owner(mut chord_edge_mask, mut chord_edge_net, idx, 1u8, p.net_id)
+                            }
+                        }
+                    }
+                    if y + 1 < rows && dist_pt_to_pad(wx, wy + pitch, p) > track_halo
+                        && dist_seg_to_pad(wx, wy, wx, wy + pitch, p) <= track_halo
+                    {
+                        for l in 0..layers {
+                            if (pmask & (1u32 << l.to_u32())) != 0 {
+                                let idx = cell_idx(cols, rows, l, x, y)
+                                stamp_edge_owner(mut chord_edge_mask, mut chord_edge_net, idx, 2u8, p.net_id)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Through-via-to-pad clearance halo across all layers (2D plane)
+        let vx0 = world_to_grid(p.x - hw - via_halo, origin_x, pitch, cols)
+        let vx1 = world_to_grid(p.x + hw + via_halo, origin_x, pitch, cols)
+        let vy0 = world_to_grid(p.y - hh - via_halo, origin_y, pitch, rows)
+        let vy1 = world_to_grid(p.y + hh + via_halo, origin_y, pitch, rows)
+        for y in vy0..=vy1 {
+            let wy = origin_y + (y.to_f64() + 0.5) * pitch
+            for x in vx0..=vx1 {
+                let wx = origin_x + (x.to_f64() + 0.5) * pitch
+                if dist_pt_to_pad(wx, wy, p) <= via_halo {
+                    stamp_pad_owner(mut via_pad_net, y * cols + x, p.net_id)
                 }
             }
         }
@@ -622,6 +708,9 @@ fn init_router_with_max_cells(b: Board, algo: Algo, max_cells: u64) -> RouterSta
         layers
         blocked: move blocked
         pad_net: move pad_net
+        chord_edge_mask: move chord_edge_mask
+        chord_edge_net: move chord_edge_net
+        via_pad_net: move via_pad_net
         conns: move conns
         conn_idx: 0
         net_conns: move net_conns
@@ -636,6 +725,9 @@ fn init_router_with_max_cells(b: Board, algo: Algo, max_cells: u64) -> RouterSta
         history: Vec.filled<f64>(total, 0.0)
         heatmap_cells: Vec.with_capacity<u64>(256)
         heatmap_seen: Vec.filled<u8>(cols * rows, 0)
+        via_occ: Vec.filled<u32>(cols * rows, 0)
+        via_xor: Vec.filled<u64>(cols * rows, 0)
+        via_refs: Map.new()
         diag_fwd_occ: Vec.filled<u32>(total, 0)
         diag_fwd_xor: Vec.filled<u64>(total, 0)
         diag_fwd_refs: Map.new()
@@ -775,6 +867,31 @@ fn remove_diag_occ(mut st: RouterState, a: GridCell, b: GridCell, net_id: u64) {
     }
 }
 
+fn add_via_occ(mut st: RouterState, xy: u64, net_id: u64) {
+    let k = net_cell_key(xy, net_id)
+    let cur = st.via_refs.lookup(k) ?? 0
+    st.via_refs.insert(k, cur + 1)
+    if cur == 0 {
+        st.via_occ[xy] = st.via_occ[xy] + 1
+        st.via_xor[xy] = st.via_xor[xy] ^ net_id
+    }
+}
+
+fn remove_via_occ(mut st: RouterState, xy: u64, net_id: u64) {
+    let k = net_cell_key(xy, net_id)
+    let cur = st.via_refs.lookup(k) ?? 0
+    if cur == 0 { return }
+    if cur == 1 {
+        let _ = st.via_refs.remove(k)
+        if st.via_occ[xy] > 0 {
+            st.via_occ[xy] = st.via_occ[xy] - 1
+            st.via_xor[xy] = st.via_xor[xy] ^ net_id
+        }
+    } else {
+        st.via_refs.insert(k, cur - 1)
+    }
+}
+
 fn uncommit_route(mut st: RouterState, ci: u64) {
     let n = st.routes[ci].cells.len()
     if n == 0 { return }
@@ -793,11 +910,14 @@ fn uncommit_route(mut st: RouterState, ci: u64) {
         if i > 0 {
             let a = idx_to_cell(st.cols, st.rows, st.routes[ci].cells[i - 1])
             let b = idx_to_cell(st.cols, st.rows, idx)
-            if a.layer != b.layer && st.layers > 2 {
-                for l in 0..st.layers {
-                    if l != a.layer && l != b.layer {
-                        let vidx = cell_idx(st.cols, st.rows, l, a.x, a.y)
-                        remove_cell_occ(mut st, vidx, net_id)
+            if a.layer != b.layer {
+                remove_via_occ(mut st, a.y * st.cols + a.x, net_id)
+                if st.layers > 2 {
+                    for l in 0..st.layers {
+                        if l != a.layer && l != b.layer {
+                            let vidx = cell_idx(st.cols, st.rows, l, a.x, a.y)
+                            remove_cell_occ(mut st, vidx, net_id)
+                        }
                     }
                 }
             }
@@ -937,6 +1057,7 @@ fn commit_found_path(mut st: RouterState, reached_idx: u64) {
             let b = idx_to_cell(st.cols, st.rows, idx)
             if a.layer != b.layer {
                 vias += 1
+                add_via_occ(mut st, a.y * st.cols + a.x, net_id)
                 if st.layers > 2 {
                     for l in 0..st.layers {
                         if l != a.layer && l != b.layer {
@@ -1047,6 +1168,48 @@ fn foreign_occ(st: RouterState, idx: u64) -> u32 {
     }
 }
 
+fn has_foreign_via(st: RouterState, x: u64, y: u64) -> bool {
+    let xy = y * st.cols + x
+    let occ = st.via_occ[xy]
+    if occ == 0 {
+        false
+    } else if occ == 1 {
+        st.via_xor[xy] != st.active_net_id
+    } else {
+        true
+    }
+}
+
+fn cell_near_foreign_via(st: RouterState, x: u64, y: u64) -> bool {
+    if has_foreign_via(st, x, y) { return true }
+    if x > 0 && has_foreign_via(st, x - 1, y) { return true }
+    if x + 1 < st.cols && has_foreign_via(st, x + 1, y) { return true }
+    if y > 0 && has_foreign_via(st, x, y - 1) { return true }
+    if y + 1 < st.rows && has_foreign_via(st, x, y + 1) { return true }
+    false
+}
+
+fn diag_sq_has_foreign(st: RouterState, layer: u64, mx: u64, my: u64, is_fwd: bool) -> bool {
+    let sq = cell_idx(st.cols, st.rows, layer, mx, my)
+    if is_fwd {
+        let occ = st.diag_fwd_occ[sq]
+        if occ == 0 { false } else if occ == 1 { st.diag_fwd_xor[sq] != st.active_net_id } else { true }
+    } else {
+        let occ = st.diag_bwd_occ[sq]
+        if occ == 0 { false } else if occ == 1 { st.diag_bwd_xor[sq] != st.active_net_id } else { true }
+    }
+}
+
+fn cell_near_foreign_diag(st: RouterState, layer: u64, x: u64, y: u64) -> bool {
+    // Any foreign diagonal crossing a 1x1 square whose opposite corner is (x, y) passes within
+    // pitch / sqrt(2) = 0.283 mm of (x, y), leaving only 0.063 mm clearance (< MIN_CLEARANCE_MM).
+    if x > 0 && y > 0 && diag_sq_has_foreign(st, layer, x - 1, y - 1, false) { return true }
+    if x + 1 < st.cols && y > 0 && diag_sq_has_foreign(st, layer, x, y - 1, true) { return true }
+    if x > 0 && y + 1 < st.rows && diag_sq_has_foreign(st, layer, x - 1, y, true) { return true }
+    if x + 1 < st.cols && y + 1 < st.rows && diag_sq_has_foreign(st, layer, x, y, false) { return true }
+    false
+}
+
 fn cell_passable(st: RouterState, idx: u64) -> bool {
     if is_target_cell(st, idx) {
         return true
@@ -1062,33 +1225,74 @@ fn cell_passable(st: RouterState, idx: u64) -> bool {
     if st.algo != .PathFinder && foreign_occ(st, idx) > 0 {
         return false
     }
+    let c = idx_to_cell(st.cols, st.rows, idx)
+    if cell_near_foreign_via(st, c.x, c.y) {
+        return false
+    }
+    if cell_near_foreign_diag(st, c.layer, c.x, c.y) {
+        return false
+    }
     true
 }
 
 fn diag_crosses_foreign(st: RouterState, layer: u64, x1: u64, y1: u64, x2: u64, y2: u64) -> bool {
     let mx = if x1 < x2 { x1 } else { x2 }
     let my = if y1 < y2 { y1 } else { y2 }
-    let sq = cell_idx(st.cols, st.rows, layer, mx, my)
     let is_fwd = (x1 < x2 && y1 < y2) || (x2 < x1 && y2 < y1)
-    if is_fwd {
-        let occ = st.diag_bwd_occ[sq]
-        if occ == 0 {
-            false
-        } else if occ == 1 {
-            st.diag_bwd_xor[sq] != st.active_net_id
-        } else {
-            true
-        }
-    } else {
-        let occ = st.diag_fwd_occ[sq]
-        if occ == 0 {
-            false
-        } else if occ == 1 {
-            st.diag_fwd_xor[sq] != st.active_net_id
-        } else {
-            true
+    if diag_sq_has_foreign(st, layer, mx, my, !is_fwd) {
+        return true
+    }
+    // Also forbid squeezing a 45-deg diagonal past a blocked cell, foreign pad, or foreign copper
+    // at either orthogonal corner (x2, y1) or (x1, y2) of the 1x1 step square.
+    let c1 = cell_idx(st.cols, st.rows, layer, x2, y1)
+    if st.blocked[c1] != 0 { return true }
+    let p1 = st.pad_net[c1]
+    if p1 != 0 && p1 != st.active_net_id { return true }
+    if foreign_occ(st, c1) > 0 { return true }
+    let c2 = cell_idx(st.cols, st.rows, layer, x1, y2)
+    if st.blocked[c2] != 0 { return true }
+    let p2 = st.pad_net[c2]
+    if p2 != 0 && p2 != st.active_net_id { return true }
+    if foreign_occ(st, c2) > 0 { return true }
+    false
+}
+
+fn can_place_via(st: RouterState, x: u64, y: u64) -> bool {
+    let xy = y * st.cols + x
+    let vpn = st.via_pad_net[xy]
+    if vpn != 0 && vpn != st.active_net_id {
+        return false
+    }
+    // Through-via barrel must clear static obstacles and foreign pads on every layer
+    for l in 0..st.layers {
+        let vidx = cell_idx(st.cols, st.rows, l, x, y)
+        if st.blocked[vidx] != 0 { return false }
+        let pn = st.pad_net[vidx]
+        if pn != 0 && pn != st.active_net_id { return false }
+        if st.algo != .PathFinder && foreign_occ(st, vidx) > 0 { return false }
+    }
+    // Via-to-via clearance: forbid placing a via in the 3x3 Moore neighborhood of any foreign via
+    // (min center distance 0.80 mm -> gap 0.240 mm >= MIN_CLEARANCE_MM)
+    let x0 = if x > 0 { x - 1 } else { 0 }
+    let x1 = if x + 1 < st.cols { x + 1 } else { st.cols - 1 }
+    let y0 = if y > 0 { y - 1 } else { 0 }
+    let y1 = if y + 1 < st.rows { y + 1 } else { st.rows - 1 }
+    for ny in y0..=y1 {
+        for nx in x0..=x1 {
+            if has_foreign_via(st, nx, ny) {
+                return false
+            }
         }
     }
+    // Via-to-track clearance: forbid placing a via orthogonally adjacent to any foreign trace on any layer
+    // (min diagonal distance 0.566 mm -> gap 0.176 mm >= MIN_CLEARANCE_MM)
+    for l in 0..st.layers {
+        if x > 0 && foreign_occ(st, cell_idx(st.cols, st.rows, l, x - 1, y)) > 0 { return false }
+        if x + 1 < st.cols && foreign_occ(st, cell_idx(st.cols, st.rows, l, x + 1, y)) > 0 { return false }
+        if y > 0 && foreign_occ(st, cell_idx(st.cols, st.rows, l, x, y - 1)) > 0 { return false }
+        if y + 1 < st.rows && foreign_occ(st, cell_idx(st.cols, st.rows, l, x, y + 1)) > 0 { return false }
+    }
+    true
 }
 
 fn step_cost(st: RouterState, from_cell: GridCell, to_cell: GridCell, to_idx: u64) -> f64 {
@@ -1158,7 +1362,11 @@ fn expand_neighbors(mut st: RouterState, cur_idx: u64, cur_g: f64) {
         let nidx = cell_idx(st.cols, st.rows, cur.layer, nx, ny)
         if st.closed_gen[nidx] == gen { continue }
         if !cell_passable(st, nidx) { continue }
-        // Prevent same-layer diagonal X-crossings with foreign nets
+        // Prevent orthogonal chord-sagitta clearance dips past curved foreign pads
+        if d < 4 && edge_chord_blocked(st, cur.layer, cur.x, cur.y, nx, ny) {
+            continue
+        }
+        // Prevent same-layer diagonal X-crossings and corner-squeezing with foreign nets/pads
         if d >= 4 && diag_crosses_foreign(st, cur.layer, cur.x, cur.y, nx, ny) {
             continue
         }
@@ -1188,19 +1396,8 @@ fn expand_neighbors(mut st: RouterState, cur_idx: u64, cur_g: f64) {
         }
     }
 
-    // Via transitions to other copper layers (through-via checks all layers on >2L boards)
-    let via_barrel_ok = true
-    if st.layers > 2 {
-        for l in 0..st.layers {
-            if l == cur.layer { continue }
-            let vidx = cell_idx(st.cols, st.rows, l, cur.x, cur.y)
-            if !cell_passable(st, vidx) {
-                via_barrel_ok = false
-                break
-            }
-        }
-    }
-    if via_barrel_ok {
+    // Via transitions to other copper layers (enforce physical through-via clearance on all layers)
+    if st.layers >= 2 && can_place_via(st, cur.x, cur.y) {
         for nl in 0..st.layers {
             if nl == cur.layer { continue }
             let nidx = cell_idx(st.cols, st.rows, nl, cur.x, cur.y)

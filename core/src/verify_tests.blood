@@ -23,6 +23,18 @@ fn check_routed_board(st: RouterState) -> verify.Check {
     audit_to_check(audit_routed_board(st))
 }
 
+fn check_physical_drc(b: Board, st: RouterState) -> verify.Check {
+    audit_to_check(audit_physical_drc(b, st, MIN_CLEARANCE_MM))
+}
+
+fn check_lvs_connectivity(b: Board, st: RouterState, require_all_done: bool) -> verify.Check {
+    audit_to_check(audit_lvs_connectivity(b, st, require_all_done))
+}
+
+fn check_routed_board_full(b: Board, st: RouterState) -> verify.Check {
+    audit_to_check(audit_routed_board_full(b, st))
+}
+
 fn check_is_pass(c: verify.Check) -> bool {
     match c {
         .Pass => true
@@ -537,9 +549,11 @@ fn evaluate_router_algo(spec: SynthBoardSpec, algo: Algo) -> RouterAuditSummary 
     let grid_ok = check_is_pass(check_grid_integrity(b, st))
     run_to_end(mut st)
     let routes_ok = check_is_pass(check_committed_routes(st, false))
+        && check_is_pass(check_physical_drc(b, st))
+        && check_is_pass(check_lvs_connectivity(b, st, false))
     let phase_done = st.phase == .Done
     let done_valid = if phase_done {
-        check_is_pass(check_routed_board(st))
+        check_is_pass(check_routed_board_full(b, st))
     } else {
         true
     }
@@ -929,6 +943,202 @@ test "fail-first mutation gates: verify_routed_board and verify_grid_integrity c
     verify.assert_all_break(checks)
 }
 
+test "fail-first mutation gates: physical DRC and LVS catch copper shorts, clearance dips, and opens" {
+    // Baseline: clean routed 4-layer board passes the full proof (grid + discrete + 0.127mm DRC + LVS)
+    let (base_b, base_st) = make_clean_routed_4l()
+    assert check_is_pass(check_routed_board_full(base_b, base_st))
+
+    let checks: Vec<verify.BreakVerdict> = []
+
+    // Mutant 1: Adjacent vias 1 grid cell apart (0.40 mm center-to-center, via_r=0.28 -> -0.160 mm overlap).
+    // Passes discrete grid audit (distinct grid cells!), caught by physical DRC as phys_via_short.
+    let vv_proof = verify.simulate(
+        "mutant_phys_via_short",
+        verify.CampaignOptions { seed: 1321, trials: 4, max_steps: 1, name: "mutant_phys_via_short" }
+    ) { mut t, mut _reach =>
+        let _ = t.pick(2)
+        let (b, st) = make_clean_routed_4l()
+        let r1: Vec<u64> = [
+            cidx(st, 0, 2, 3), cidx(st, 0, 3, 3), cidx(st, 0, 4, 3), cidx(st, 0, 5, 3),
+            cidx(st, 3, 5, 3), cidx(st, 3, 6, 3), cidx(st, 3, 7, 3), cidx(st, 3, 8, 3)
+        ]
+        let r2: Vec<u64> = [
+            cidx(st, 0, 2, 5), cidx(st, 0, 3, 5), cidx(st, 0, 4, 5), cidx(st, 0, 5, 4),
+            cidx(st, 3, 5, 4), cidx(st, 3, 6, 5), cidx(st, 3, 7, 5), cidx(st, 3, 8, 5)
+        ]
+        set_net_route(mut st, 1, move r1)
+        set_net_route(mut st, 2, move r2)
+        st.overuse_cells = 0
+        assert check_is_pass(check_routed_board(st))
+        check_physical_drc(b, st)
+    }
+    checks.push(verify.breaks(
+        "phys_via_short",
+        vv_proof,
+        verify.BreakOptions { op: .Some("verify_physical_drc"), kind: .Some(.Custom("phys_via_short")) }
+    ))
+
+    // Mutant 2: Via adjacent to 45-deg diagonal trace (0.283 mm distance -> -0.107 mm overlap).
+    // Passes discrete grid audit, caught by physical DRC as phys_via_track_short.
+    let vt_proof = verify.simulate(
+        "mutant_phys_via_track_short",
+        verify.CampaignOptions { seed: 1322, trials: 4, max_steps: 1, name: "mutant_phys_via_track_short" }
+    ) { mut t, mut _reach =>
+        let _ = t.pick(2)
+        let (b, st) = make_clean_routed_4l()
+        let r1: Vec<u64> = [
+            cidx(st, 0, 2, 3), cidx(st, 0, 3, 3), cidx(st, 0, 4, 3), cidx(st, 0, 5, 3),
+            cidx(st, 3, 5, 3), cidx(st, 3, 6, 3), cidx(st, 3, 7, 3), cidx(st, 3, 8, 3)
+        ]
+        let r2: Vec<u64> = [
+            cidx(st, 1, 2, 5), cidx(st, 1, 3, 5), cidx(st, 1, 4, 5),
+            cidx(st, 1, 5, 4), cidx(st, 1, 6, 3), cidx(st, 1, 7, 4), cidx(st, 1, 8, 5)
+        ]
+        set_net_route(mut st, 1, move r1)
+        set_net_route(mut st, 2, move r2)
+        st.overuse_cells = 0
+        assert check_is_pass(check_routed_board(st))
+        check_physical_drc(b, st)
+    }
+    checks.push(verify.breaks(
+        "phys_via_track_short",
+        vt_proof,
+        verify.BreakOptions { op: .Some("verify_physical_drc"), kind: .Some(.Custom("phys_via_track_short")) }
+    ))
+
+    // Mutant 3: Parallel 45-deg diagonal tracks 1 grid line apart (0.283 mm -> 0.063 mm < 0.127 mm).
+    // Passes discrete grid audit, caught by physical DRC as phys_track_clearance.
+    let tt_clr_proof = verify.simulate(
+        "mutant_phys_track_clearance",
+        verify.CampaignOptions { seed: 1323, trials: 4, max_steps: 1, name: "mutant_phys_track_clearance" }
+    ) { mut t, mut _reach =>
+        let _ = t.pick(2)
+        let (b, st) = make_clean_routed_4l()
+        let r1: Vec<u64> = [
+            cidx(st, 0, 2, 3), cidx(st, 0, 3, 3), cidx(st, 0, 4, 3),
+            cidx(st, 0, 5, 4), cidx(st, 0, 6, 4), cidx(st, 0, 7, 3), cidx(st, 0, 8, 3)
+        ]
+        let r2: Vec<u64> = [
+            cidx(st, 0, 2, 5), cidx(st, 0, 3, 5), cidx(st, 0, 4, 4),
+            cidx(st, 0, 5, 5), cidx(st, 0, 6, 5), cidx(st, 0, 7, 5), cidx(st, 0, 8, 5)
+        ]
+        set_net_route(mut st, 1, move r1)
+        set_net_route(mut st, 2, move r2)
+        st.overuse_cells = 0
+        assert check_is_pass(check_routed_board(st))
+        check_physical_drc(b, st)
+    }
+    checks.push(verify.breaks(
+        "phys_track_clearance",
+        tt_clr_proof,
+        verify.BreakOptions { op: .Some("verify_physical_drc"), kind: .Some(.Custom("phys_track_clearance")) }
+    ))
+
+    // Mutant 4: Via placed 1 cell adjacent to foreign pad (0.40 - 0.16 - 0.28 = -0.040 mm overlap).
+    // Passes discrete grid audit, caught by physical DRC as phys_via_pad_short.
+    let vp_proof = verify.simulate(
+        "mutant_phys_via_pad_short",
+        verify.CampaignOptions { seed: 1324, trials: 4, max_steps: 1, name: "mutant_phys_via_pad_short" }
+    ) { mut t, mut _reach =>
+        let _ = t.pick(2)
+        let (b, st) = make_clean_routed_4l()
+        let r1: Vec<u64> = [
+            cidx(st, 1, 2, 3), cidx(st, 1, 3, 3), cidx(st, 1, 4, 3),
+            cidx(st, 1, 5, 3), cidx(st, 1, 6, 3), cidx(st, 1, 7, 3), cidx(st, 1, 8, 3)
+        ]
+        let r2: Vec<u64> = [
+            cidx(st, 0, 2, 5), cidx(st, 0, 3, 6), cidx(st, 0, 4, 7), cidx(st, 0, 5, 7),
+            cidx(st, 2, 5, 7), cidx(st, 2, 6, 7), cidx(st, 2, 7, 6), cidx(st, 2, 8, 5)
+        ]
+        set_net_route(mut st, 1, move r1)
+        set_net_route(mut st, 2, move r2)
+        st.overuse_cells = 0
+        assert check_is_pass(check_routed_board(st))
+        check_physical_drc(b, st)
+    }
+    checks.push(verify.breaks(
+        "phys_via_pad_short",
+        vp_proof,
+        verify.BreakOptions { op: .Some("verify_physical_drc"), kind: .Some(.Custom("phys_via_pad_short")) }
+    ))
+
+    // Mutant 5: Track in cell adjacent to enlarged foreign pad overlaps pad copper (-0.060 mm).
+    let tp_proof = verify.simulate(
+        "mutant_phys_track_pad_short",
+        verify.CampaignOptions { seed: 1325, trials: 4, max_steps: 1, name: "mutant_phys_track_pad_short" }
+    ) { mut t, mut _reach =>
+        let _ = t.pick(2)
+        let (b, st) = make_clean_routed_4l()
+        // Enlarge Net 3 pad at (5, 8) to 0.70 mm diameter (radius 0.35 mm): edge extends 0.35 mm from (5,8),
+        // so track at (5,7) (0.40 mm center dist, trace_r 0.11 mm) overlaps by 0.060 mm.
+        b.pads[4].w = 0.70
+        b.pads[4].h = 0.70
+        let r1: Vec<u64> = [
+            cidx(st, 1, 2, 3), cidx(st, 1, 3, 3), cidx(st, 1, 4, 3),
+            cidx(st, 1, 5, 3), cidx(st, 1, 6, 3), cidx(st, 1, 7, 3), cidx(st, 1, 8, 3)
+        ]
+        let r2: Vec<u64> = [
+            cidx(st, 0, 2, 5), cidx(st, 0, 2, 6), cidx(st, 0, 2, 7),
+            cidx(st, 0, 3, 7), cidx(st, 0, 4, 7), cidx(st, 0, 5, 7),
+            cidx(st, 0, 6, 7), cidx(st, 0, 7, 7), cidx(st, 0, 8, 7),
+            cidx(st, 0, 8, 6), cidx(st, 0, 8, 5)
+        ]
+        set_net_route(mut st, 1, move r1)
+        set_net_route(mut st, 2, move r2)
+        st.overuse_cells = 0
+        check_physical_drc(b, st)
+    }
+    checks.push(verify.breaks(
+        "phys_track_pad_short",
+        tp_proof,
+        verify.BreakOptions { op: .Some("verify_physical_drc"), kind: .Some(.Custom("phys_track_pad_short")) }
+    ))
+
+    // Mutant 6: Geometry-only LVS catches adjacent-via short independently without using net labels.
+    let lvs_short_proof = verify.simulate(
+        "mutant_lvs_net_short",
+        verify.CampaignOptions { seed: 1326, trials: 4, max_steps: 1, name: "mutant_lvs_net_short" }
+    ) { mut t, mut _reach =>
+        let _ = t.pick(2)
+        let (b, st) = make_clean_routed_4l()
+        let r1: Vec<u64> = [
+            cidx(st, 0, 2, 3), cidx(st, 0, 3, 3), cidx(st, 0, 4, 3), cidx(st, 0, 5, 3),
+            cidx(st, 3, 5, 3), cidx(st, 3, 6, 3), cidx(st, 3, 7, 3), cidx(st, 3, 8, 3)
+        ]
+        let r2: Vec<u64> = [
+            cidx(st, 0, 2, 5), cidx(st, 0, 3, 5), cidx(st, 0, 4, 5), cidx(st, 0, 5, 4),
+            cidx(st, 3, 5, 4), cidx(st, 3, 6, 5), cidx(st, 3, 7, 5), cidx(st, 3, 8, 5)
+        ]
+        set_net_route(mut st, 1, move r1)
+        set_net_route(mut st, 2, move r2)
+        check_lvs_connectivity(b, st, true)
+    }
+    checks.push(verify.breaks(
+        "lvs_net_short",
+        lvs_short_proof,
+        verify.BreakOptions { op: .Some("verify_lvs"), kind: .Some(.Custom("lvs_net_short")) }
+    ))
+
+    // Mutant 7: Geometry-only LVS catches an electrically open net when a route is dropped.
+    let lvs_open_proof = verify.simulate(
+        "mutant_lvs_net_open",
+        verify.CampaignOptions { seed: 1327, trials: 4, max_steps: 1, name: "mutant_lvs_net_open" }
+    ) { mut t, mut _reach =>
+        let _ = t.pick(2)
+        let (b, st) = make_clean_routed_4l()
+        let empty: Vec<u64> = []
+        set_net_route(mut st, 1, move empty)
+        check_lvs_connectivity(b, st, true)
+    }
+    checks.push(verify.breaks(
+        "lvs_net_open",
+        lvs_open_proof,
+        verify.BreakOptions { op: .Some("verify_lvs"), kind: .Some(.Custom("lvs_net_open")) }
+    ))
+
+    verify.assert_all_break(checks)
+}
+
 // ============================================================================
 // 5. @budget Guards (Private Test Wrappers — Calibrated Against Baselines)
 // ============================================================================
@@ -1131,24 +1341,30 @@ test "seeded: synthetic mini-board routing satisfies grid and route invariants" 
     assert check_is_pass(check_grid_integrity(b, pf))
     run_to_end(mut pf)
     assert check_is_pass(check_committed_routes(pf, false))
+    assert check_is_pass(check_physical_drc(b, pf))
+    assert check_is_pass(check_lvs_connectivity(b, pf, false))
     if pf.phase == .Done {
-        assert check_is_pass(check_routed_board(pf))
+        assert check_is_pass(check_routed_board_full(b, pf))
     }
 
     let astar = init_router(b, .AStar)
     assert check_is_pass(check_grid_integrity(b, astar))
     run_to_end(mut astar)
     assert check_is_pass(check_committed_routes(astar, false))
+    assert check_is_pass(check_physical_drc(b, astar))
+    assert check_is_pass(check_lvs_connectivity(b, astar, false))
     if astar.phase == .Done {
-        assert check_is_pass(check_routed_board(astar))
+        assert check_is_pass(check_routed_board_full(b, astar))
     }
 
     let lee = init_router(b, .Lee)
     assert check_is_pass(check_grid_integrity(b, lee))
     run_to_end(mut lee)
     assert check_is_pass(check_committed_routes(lee, false))
+    assert check_is_pass(check_physical_drc(b, lee))
+    assert check_is_pass(check_lvs_connectivity(b, lee, false))
     if lee.phase == .Done {
-        assert check_is_pass(check_routed_board(lee))
+        assert check_is_pass(check_routed_board_full(b, lee))
     }
 }
 
@@ -1214,7 +1430,9 @@ test "fuzz: synthetic mini-board routing invariants" (seed: u64, mut t: std.Tape
     assert check_is_pass(check_grid_integrity(b, st))
     run_to_end(mut st)
     assert check_is_pass(check_committed_routes(st, false))
+    assert check_is_pass(check_physical_drc(b, st))
+    assert check_is_pass(check_lvs_connectivity(b, st, false))
     if st.phase == .Done {
-        assert check_is_pass(check_routed_board(st))
+        assert check_is_pass(check_routed_board_full(b, st))
     }
 }
