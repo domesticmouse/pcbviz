@@ -4,7 +4,7 @@ An interactive KiCad PCB autorouter visualizer written in [Blood](https://github
 
 ## Running Locally
 
-Requires the Blood toolchain (`blood 0.0.25`):
+Requires the Blood toolchain (`blood 0.0.26`):
 
 ```sh
 blood run pcbviz.main
