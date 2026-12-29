@@ -1,0 +1,41 @@
+# PCBViz
+
+Interactive PCB autorouting visualization and experimentation across multiple routing algorithms and KiCad board designs.
+
+## Language
+
+**Board**:
+A loaded printed circuit board design containing copper layers, pads, board outlines, **Keepout Zones**, **Board Cutouts**, reference copper, and electrical **Nets**.
+_Avoid_: Fixture, PCB file (use those only for the serialized source file on disk)
+
+**Keepout Zone**:
+A polygonal region on one or more copper layers of a **Board** where autorouted tracks are forbidden.
+_Avoid_: Keepout rect, bounding box, cutout
+
+**Board Cutout**:
+An all-layer mechanical hole on a **Board**'s `Edge.Cuts` layer (as distinct from an outer board outline) through which no tracks or vias may pass.
+_Avoid_: Keepout, circular board outline
+
+**Net**:
+A named electrical node grouping pads on a **Board** that must be electrically connected.
+_Avoid_: Connection, trace, signal
+
+**Connection**:
+A single two-pad point-to-point routing task derived from the spanning tree of a **Net** (rendered as a ratsnest airwire while unrouted). A multi-pad **Net** decomposes into one or more **Connections**; stepping by one net in the UI routes one **Connection**.
+_Avoid_: Net (when referring to an individual two-pad routing segment)
+
+**Router Phase**:
+The autorouter's own lifecycle state for the current **Board** and algorithm: *Idle* (not yet started since load, algorithm switch, or reset), *Searching* (actively expanding a **Connection**), *Iteration Complete* (between **Negotiation Iterations**), *Done* (all **Connections** routed with zero conflicts), or *Failed* (stopped with unrouted **Connections** or remaining conflicts).
+_Avoid_: Run mode, app state, paused
+
+**Run Mode**:
+The UI execution scheduler's state controlling whether and how the autorouter advances automatically over time: *Idle* (no automatic stepping scheduled — whether paused mid-route, unstarted, or stopped after completion), *Playing* (timed animation), *Solving Connection* (chunked completion of the active **Connection**), or *Solving All* (chunked completion of all remaining **Connections**).
+_Avoid_: Router phase, routing state
+
+**Micro-Step**:
+A bounded batch of grid-cell expansions advancing the active search for the current **Connection**.
+_Avoid_: Tick, frame
+
+**Negotiation Iteration**:
+One PathFinder pass over the reroute queue of conflicted or unrouted **Connections**, after which congestion history and overuse penalties are updated before the next pass begins.
+_Avoid_: Epoch, round, cycle
