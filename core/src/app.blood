@@ -15,6 +15,14 @@ pub fn Speed.budget(sp: Speed) -> u64 {
     }
 }
 
+@derive(Copy, Eq, Show)
+pub enum RunMode {
+    Idle
+    Playing
+    SolvingNet { start_q: u64, start_iter: u64, spent: u64 }
+    SolvingAll { spent: u64 }
+}
+
 @derive(Copy, Eq)
 pub enum Msg {
     SelectBoard(u64)
@@ -33,7 +41,7 @@ pub enum Msg {
     ZoomOut
     ZoomFit
     Pan(f32, f32)
-    Tick
+    Tick(u64)
 }
 
 pub struct AppState {
@@ -43,7 +51,8 @@ pub struct AppState {
     pub board_names: Vec<str>
     pub board: Board
     pub router: RouterState
-    pub playing: bool
+    pub run_mode: RunMode
+    pub tick_gen: u64
     pub speed: Speed
     pub show_wavefront: bool
     pub show_heatmap: bool
@@ -88,6 +97,19 @@ fn empty_board(name: str) -> Board {
     }
 }
 
+fn start_run_mode(mut s: AppState, mode: RunMode) -> u64 {
+    s.run_mode = mode
+    s.tick_gen += 1
+    s.tick_gen
+}
+
+fn stop_run_mode(mut s: AppState) {
+    if s.run_mode != .Idle {
+        s.run_mode = .Idle
+        s.tick_gen += 1
+    }
+}
+
 pub fn init_app() -> AppState {
     let names = fixture_names()
     let default_idx = default_board_idx()
@@ -101,7 +123,8 @@ pub fn init_app() -> AppState {
         board_names: move names
         board: move board
         router: move router
-        playing: false
+        run_mode: .Idle
+        tick_gen: 0
         speed: .Med
         show_wavefront: true
         show_heatmap: true
@@ -132,14 +155,14 @@ pub fn apply_board_error(mut s: AppState, reason: str) {
         }
     }
     s.pending_board = .None
-    s.playing = false
+    stop_run_mode(mut s)
     s.status_msg = "Failed to load $target_name: $reason"
 }
 
 pub fn apply_board_source(mut s: AppState, idx: u64, src: str, mut cmds: ui.Cmds<Msg>) {
     if idx >= s.board_names.len() {
         s.pending_board = .None
-        s.playing = false
+        stop_run_mode(mut s)
         s.status_msg = "Failed to load board: invalid board index"
         return
     }
@@ -163,13 +186,13 @@ pub fn apply_board_source(mut s: AppState, idx: u64, src: str, mut cmds: ui.Cmds
     if s.auto_play_on_load {
         s.auto_play_on_load = false
         if s.router.phase != .Done && s.router.phase != .Failed {
-            s.playing = true
-            cmds.after(std.time.Duration { ns: 33000000 }, Msg.Tick)
+            let gen = start_run_mode(mut s, .Playing)
+            cmds.after(std.time.Duration { ns: 33_000_000 }, Msg.Tick(gen))
         } else {
-            s.playing = false
+            stop_run_mode(mut s)
         }
     } else {
-        s.playing = false
+        stop_run_mode(mut s)
     }
 }
 
@@ -329,6 +352,9 @@ fn push_via(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, outer_r: f32, dri
 
 pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst> {
     let out: Vec<ui.engine.TriInst> = []
+    if cw <= 0.0 || ch <= 0.0 {
+        return out
+    }
     let bg = ui.Color.srgb(16, 19, 24, 1.0)
     push_rect(mut out, 0.0, 0.0, cw, ch, bg)
 
@@ -338,8 +364,13 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
         return out
     }
     let pad_px: f32 = 36.0
-    let avail_w = if cw > pad_px * 2.0 { cw - pad_px * 2.0 } else { 100.0 }
-    let avail_h = if ch > pad_px * 2.0 { ch - pad_px * 2.0 } else { 100.0 }
+    let pad_x = if cw * 0.1 < pad_px { cw * 0.1 } else { pad_px }
+    let pad_y = if ch * 0.1 < pad_px { ch * 0.1 } else { pad_px }
+    let avail_w = cw - pad_x * 2.0
+    let avail_h = ch - pad_y * 2.0
+    if avail_w <= 0.0 || avail_h <= 0.0 {
+        return out
+    }
     let sx = avail_w / bw
     let sy = avail_h / bh
     let base_scale = if sx < sy { sx } else { sy }
@@ -616,8 +647,8 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
 pub fn draw(s: AppState, mut v: ui.View<Msg>) {
     let vp = v.vp()
     let side_w: f32 = 290.0
-    let canvas_w = if vp.w > side_w + 100.0 { vp.w - side_w } else { 600.0 }
-    let canvas_h = if vp.h > 100.0 { vp.h } else { 600.0 }
+    let canvas_w = if vp.w > side_w { vp.w - side_w } else { 1.0 }
+    let canvas_h = if vp.h > 1.0 { vp.h } else { 1.0 }
 
     let side_st = v.style(ui.Style {
         bg: .Some(ui.Color.srgb(22, 26, 33, 1.0))
@@ -683,15 +714,21 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
             // Playback controls
             v.col("play_card", ui.Box { gap: 6.0, style: card_st }) { mut v =>
                 v.label_styled("Execution", heading_st)
+                let is_active = s.run_mode != .Idle
+                let is_solving_net = s.run_mode is .SolvingNet { .. }
+                let is_solving_all = s.run_mode is .SolvingAll { .. }
                 v.row("play_row1", ui.Box { gap: 6.0 }) { mut v =>
-                    let play_lbl = if s.playing { "Pause" } else { "Play" }
-                    let play_st = if s.playing { active_btn_st } else { btn_st }
+                    let play_lbl = if is_active { "Pause" } else { "Play" }
+                    let play_st = if is_active { active_btn_st } else { btn_st }
+                    let net_st = if is_solving_net { active_btn_st } else { btn_st }
                     v.button_styled("btn_play", play_lbl, play_st, Msg.TogglePlay)
                     v.button_styled("btn_step", "Step", btn_st, Msg.StepMicro)
-                    v.button_styled("btn_net", "Net", btn_st, Msg.StepNet)
+                    v.button_styled("btn_net", "Net", net_st, Msg.StepNet)
                 }
                 v.row("play_row2", ui.Box { gap: 6.0 }) { mut v =>
-                    v.button_styled("btn_solve", "Solve All", btn_st, Msg.SolveAll)
+                    let solve_lbl = if is_solving_all { "Stop" } else { "Solve All" }
+                    let solve_st = if is_solving_all { active_btn_st } else { btn_st }
+                    v.button_styled("btn_solve", solve_lbl, solve_st, Msg.SolveAll)
                     v.button_styled("btn_reset", "Reset", btn_st, Msg.Reset)
                 }
                 v.row("speed_row", ui.Box { gap: 4.0 }) { mut v =>
@@ -761,37 +798,65 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                         return
                     }
                 }
-                s.playing = false
+                stop_run_mode(mut s)
                 s.pending_board = .Some(idx)
                 let bname = s.board_names[idx].clone()
                 s.status_msg = "Loading $bname..."
             }
         }
         Msg.SelectAlgo(algo) => {
-            s.playing = false
+            stop_run_mode(mut s)
             s.router = init_router(s.board, algo)
             s.status_msg = "Switched to ${algo.label()}"
         }
         Msg.TogglePlay => {
-            s.playing = !s.playing
-            if s.playing {
-                cmds.after(std.time.Duration { ns: 33000000 }, Msg.Tick)
+            if s.run_mode != .Idle {
+                stop_run_mode(mut s)
+            } else if s.router.phase != .Done && s.router.phase != .Failed {
+                let gen = start_run_mode(mut s, .Playing)
+                cmds.after(std.time.Duration { ns: 33_000_000 }, Msg.Tick(gen))
             }
         }
         Msg.StepMicro => {
-            s.playing = false
+            stop_run_mode(mut s)
             let _ = step_micro(mut s.router, s.speed.budget())
         }
         Msg.StepNet => {
-            s.playing = false
-            step_net(mut s.router)
+            if s.run_mode is .SolvingNet { .. } {
+                stop_run_mode(mut s)
+                return
+            }
+            if s.router.phase == .Done || s.router.phase == .Failed {
+                stop_run_mode(mut s)
+                return
+            }
+            if s.router.phase == .IterComplete || s.router.phase == .Idle {
+                let _ = step_micro(mut s.router, 1)
+                if s.router.phase != .Searching {
+                    stop_run_mode(mut s)
+                    return
+                }
+            }
+            let gen = start_run_mode(
+                mut s,
+                .SolvingNet { start_q: s.router.queue_pos, start_iter: s.router.pf_iter, spent: 0 }
+            )
+            cmds.after(std.time.Duration { ns: 1_000_000 }, Msg.Tick(gen))
         }
         Msg.SolveAll => {
-            s.playing = false
-            run_to_end(mut s.router)
+            if s.run_mode is .SolvingAll { .. } {
+                stop_run_mode(mut s)
+                return
+            }
+            if s.router.phase == .Done || s.router.phase == .Failed {
+                stop_run_mode(mut s)
+                return
+            }
+            let gen = start_run_mode(mut s, .SolvingAll { spent: 0 })
+            cmds.after(std.time.Duration { ns: 1_000_000 }, Msg.Tick(gen))
         }
         Msg.Reset => {
-            s.playing = false
+            stop_run_mode(mut s)
             let algo = s.router.algo
             s.router = init_router(s.board, algo)
         }
@@ -814,13 +879,67 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.pan_x += dx
             s.pan_y += dy
         }
-        Msg.Tick => {
-            if s.playing {
-                let keep_going = step_micro(mut s.router, s.speed.budget())
-                if keep_going {
-                    cmds.after(std.time.Duration { ns: 33000000 }, Msg.Tick)
-                } else {
-                    s.playing = false
+        Msg.Tick(gen) => {
+            if gen != s.tick_gen || s.run_mode == .Idle {
+                return
+            }
+            match s.run_mode {
+                .Idle => {}
+                .Playing => {
+                    let keep_going = step_micro(mut s.router, s.speed.budget())
+                    if keep_going && s.router.phase != .Done && s.router.phase != .Failed {
+                        cmds.after(std.time.Duration { ns: 33_000_000 }, Msg.Tick(s.tick_gen))
+                    } else {
+                        stop_run_mode(mut s)
+                    }
+                }
+                .SolvingNet { start_q, start_iter, spent } => {
+                    let max_exp: u64 = 1_000_000
+                    let chunk_budget: u64 = 4096
+                    let remaining = if spent < max_exp { max_exp - spent } else { 0 }
+                    let step_budget = if remaining < chunk_budget { remaining } else { chunk_budget }
+                    if step_budget == 0 {
+                        stop_run_mode(mut s)
+                        return
+                    }
+                    let before_exp = s.router.total_expansions
+                    let _ = step_micro(mut s.router, step_budget)
+                    let delta = s.router.total_expansions - before_exp
+                    let inc = if delta > 0 { delta } else { 1 }
+                    let next_spent = spent + inc
+                    let still_same_net = s.router.phase == .Searching
+                        && s.router.queue_pos == start_q
+                        && s.router.pf_iter == start_iter
+                    if still_same_net && next_spent < max_exp {
+                        s.run_mode = .SolvingNet { start_q, start_iter, spent: next_spent }
+                        cmds.after(std.time.Duration { ns: 1_000_000 }, Msg.Tick(s.tick_gen))
+                    } else {
+                        stop_run_mode(mut s)
+                    }
+                }
+                .SolvingAll { spent } => {
+                    let max_exp: u64 = 50_000_000
+                    let chunk_budget: u64 = 4096
+                    let remaining = if spent < max_exp { max_exp - spent } else { 0 }
+                    let step_budget = if remaining < chunk_budget { remaining } else { chunk_budget }
+                    if step_budget == 0 {
+                        stop_run_mode(mut s)
+                        return
+                    }
+                    let chunk_used: u64 = 0
+                    while chunk_used < step_budget && s.router.phase != .Done && s.router.phase != .Failed {
+                        let before_exp = s.router.total_expansions
+                        let _ = step_micro(mut s.router, step_budget - chunk_used)
+                        let delta = s.router.total_expansions - before_exp
+                        chunk_used += if delta > 0 { delta } else { 1 }
+                    }
+                    let next_spent = spent + chunk_used
+                    if s.router.phase != .Done && s.router.phase != .Failed && next_spent < max_exp {
+                        s.run_mode = .SolvingAll { spent: next_spent }
+                        cmds.after(std.time.Duration { ns: 1_000_000 }, Msg.Tick(s.tick_gen))
+                    } else {
+                        stop_run_mode(mut s)
+                    }
                 }
             }
         }

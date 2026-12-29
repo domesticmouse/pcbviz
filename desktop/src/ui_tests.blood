@@ -22,6 +22,19 @@ fn boot_desktop_app() -> (pcbviz.core.AppState, ui.Cmds<pcbviz.core.Msg>) needs 
     (move app, move cmds)
 }
 
+fn drive_active_ticks(mut app: pcbviz.core.AppState, max_ticks: u64) -> u64 {
+    let ticks: u64 = 0
+    while app.run_mode != .Idle && ticks < max_ticks {
+        let tick_cmds = ui.Cmds.new<pcbviz.core.Msg>()
+        pcbviz.core.handle_msg(mut app, pcbviz.core.Msg.Tick(app.tick_gen), mut tick_cmds)
+        ticks += 1
+        if app.run_mode != .Idle {
+            assert tick_cmds.len() == 1
+        }
+    }
+    ticks
+}
+
 test "all listed KiCad fixtures parse cleanly" {
     provide { std.sys.Host } {
         let names = pcbviz.core.fixture_names()
@@ -42,14 +55,14 @@ test "startup loads kick_drum with auto-play enabled and subsequent switches lan
         assert app.board.name == "kick_drum"
         assert app.board_idx == pcbviz.core.default_board_idx()
         assert app.pending_board == .None
-        assert app.playing
+        assert app.run_mode == .Playing
         assert !app.auto_play_on_load
         assert boot_cmds.len() == 1
 
         // Switching to drum_sequencer_riser (index 0) pauses and loads synchronously
         let cmds = ui.Cmds.new<pcbviz.core.Msg>()
         pcbviz.core.handle_msg(mut app, pcbviz.core.Msg.SelectBoard(0), mut cmds)
-        assert !app.playing
+        assert app.run_mode == .Idle
         assert app.pending_board == .Some(0)
         assert app.board.name == "kick_drum"
 
@@ -57,7 +70,7 @@ test "startup loads kick_drum with auto-play enabled and subsequent switches lan
         assert app.board.name == "drum_sequencer_riser"
         assert app.board_idx == 0
         assert app.pending_board == .None
-        assert !app.playing
+        assert app.run_mode == .Idle
         assert cmds.len() == 0
     }
 }
@@ -84,23 +97,15 @@ test "play schedules timer ticks and routes board to completion" {
         // Switch to drum_sequencer_riser (index 0) for fast full-tick completion
         pcbviz.core.handle_msg(mut app, pcbviz.core.Msg.SelectBoard(0), mut cmds)
         fulfill_pending_board(mut app, mut cmds)
-        assert !app.playing
+        assert app.run_mode == .Idle
 
         pcbviz.core.handle_msg(mut app, pcbviz.core.Msg.TogglePlay, mut cmds)
-        assert app.playing
+        assert app.run_mode == .Playing
         assert cmds.len() == 1
 
         // Drive Tick messages until solved
-        let ticks: u64 = 0
-        while app.playing && ticks < 2000 {
-            let tick_cmds = ui.Cmds.new<pcbviz.core.Msg>()
-            pcbviz.core.handle_msg(mut app, pcbviz.core.Msg.Tick, mut tick_cmds)
-            ticks += 1
-            if app.playing {
-                assert tick_cmds.len() == 1
-            }
-        }
-        assert !app.playing
+        let _ = drive_active_ticks(mut app, 2000)
+        assert app.run_mode == .Idle
         assert app.router.phase == .Done
         assert app.router.routed_count == app.router.conns.len()
         assert app.router.overuse_cells == 0
@@ -123,6 +128,9 @@ test "switching boards and algorithms resets router cleanly" {
         pcbviz.core.handle_msg(mut app, pcbviz.core.Msg.SelectAlgo(.AStar), mut cmds)
         assert app.router.algo == .AStar
         pcbviz.core.handle_msg(mut app, pcbviz.core.Msg.SolveAll, mut cmds)
+        assert app.run_mode is .SolvingAll { .. }
+        let _ = drive_active_ticks(mut app, 500)
+        assert app.run_mode == .Idle
         assert app.router.routed_count > 0
         assert app.router.total_wirelength_mm > 0.0
 
@@ -157,9 +165,16 @@ test "headless UI scene renders frames and dispatches interactions cleanly" {
         assert app.state.router.total_expansions > 0
         assert shell.presented >= 2
 
-        // Dispatch SolveAll through ui.dispatch and re-render
+        // Dispatch SolveAll through ui.dispatch, drive chunked ticks, and re-render
         ui.dispatch(mut scene, mut app, pcbviz.core.Msg.SolveAll)
+        assert app.state.run_mode is .SolvingAll { .. }
+        let ticks: u64 = 0
+        while app.state.run_mode != .Idle && ticks < 2000 {
+            ui.dispatch(mut scene, mut app, pcbviz.core.Msg.Tick(app.state.tick_gen))
+            ticks += 1
+        }
         let _ = scene.step(app, mut shell, text)
+        assert app.state.run_mode == .Idle
         assert app.state.router.phase == .Done
         assert app.state.router.routed_count == app.state.router.conns.len()
     }
@@ -178,6 +193,9 @@ test "routed boards render round vias and pads with true-scale traces" {
 
         let tris_before = pcbviz.core.build_board_tris(app, 960.0, 800.0).len()
         pcbviz.core.handle_msg(mut app, pcbviz.core.Msg.SolveAll, mut cmds)
+        assert app.run_mode is .SolvingAll { .. }
+        let _ = drive_active_ticks(mut app, 2000)
+        assert app.run_mode == .Idle
         assert app.router.phase == .Done
         assert app.router.total_vias > 0
         let tris_after = pcbviz.core.build_board_tris(app, 960.0, 800.0).len()

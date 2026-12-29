@@ -1214,4 +1214,11 @@ test "all three algorithms route inline board" {
     assert pf.phase == .Done
     assert pf.overuse_cells == 0
     assert pf.routed_count == pf.conns.len()
+
+    let stepped = init_router(b, .AStar)
+    step_net(mut stepped)
+    assert stepped.routed_count == 1
+    step_net(mut stepped)
+    assert stepped.phase == .Done
+    assert stepped.routed_count == stepped.conns.len()
 }
