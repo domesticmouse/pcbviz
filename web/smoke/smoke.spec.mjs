@@ -1,0 +1,436 @@
+import { test, expect } from '@playwright/test'
+
+const APP_URL = '/pcbviz/'
+const BG_RGB = [16, 19, 24] // #101318
+
+function attachDiagnostics(page) {
+  const pageErrors = []
+  const consoleErrors = []
+  const httpErrors = []
+
+  page.on('pageerror', err => {
+    pageErrors.push(err?.stack || err?.message || String(err))
+  })
+  page.on('console', msg => {
+    if (msg.type() === 'error') {
+      consoleErrors.push(msg.text())
+    }
+  })
+  page.on('response', res => {
+    if (res.status() >= 400) {
+      httpErrors.push(`${res.status()} ${res.url()}`)
+    }
+  })
+
+  return {
+    pageErrors,
+    consoleErrors,
+    httpErrors,
+    assertClean() {
+      expect(pageErrors, 'unexpected pageerror events').toEqual([])
+      expect(consoleErrors, 'unexpected console.error messages').toEqual([])
+      expect(httpErrors, 'unexpected HTTP 4xx/5xx responses').toEqual([])
+    },
+  }
+}
+
+async function installLabelSpy(page) {
+  await page.addInitScript(() => {
+    const texts = []
+    window.__pcbvizLabels = texts
+    const origClearRect = CanvasRenderingContext2D.prototype.clearRect
+    const origFillText = CanvasRenderingContext2D.prototype.fillText
+    CanvasRenderingContext2D.prototype.clearRect = function (...args) {
+      if (this.canvas?.id === 'labels') {
+        texts.length = 0
+      }
+      return origClearRect.apply(this, args)
+    }
+    CanvasRenderingContext2D.prototype.fillText = function (text, ...rest) {
+      if (this.canvas?.id === 'labels' && typeof text === 'string') {
+        texts.push(text)
+      }
+      return origFillText.call(this, text, ...rest)
+    }
+  })
+}
+
+async function readPaintedLabels(page) {
+  return page.evaluate(() => [...(window.__pcbvizLabels || [])])
+}
+
+async function sampleBoardCanvasPixels(page) {
+  return page.evaluate(([bgR, bgG, bgB]) => {
+    const back = document.getElementById('back')
+    const labels = document.getElementById('labels')
+    if (!back || !labels) return { ok: false, reason: 'missing #back or #labels canvas' }
+    const backCtx = back.getContext('2d')
+    const labelsCtx = labels.getContext('2d')
+    if (!backCtx) return { ok: false, reason: '#back is not using Canvas 2D context' }
+    if (!labelsCtx) return { ok: false, reason: '#labels is missing 2D context' }
+
+    const dpr = window.devicePixelRatio || 1
+    // Sidebar is 290 CSS px wide; inspect strictly inside the PCB board viewport (x > 295),
+    // which contains only the #101318 background quad and the PCB TriInst mesh (no text).
+    // When ui.web interleaves bands in Canvas 2D mode, render.js composites shapes onto
+    // #labels and clears #back; check both canvases so either rendering path is verified.
+    const countNonBg = (canvas, ctx) => {
+      const startX = Math.min(canvas.width - 1, Math.ceil(295 * dpr))
+      const width = canvas.width - startX
+      const height = canvas.height
+      if (width <= 0 || height <= 0) return 0
+      const { data } = ctx.getImageData(startX, 0, width, height)
+      let nonBg = 0
+      for (let y = 0; y < height; y += 2) {
+        for (let x = 0; x < width; x += 2) {
+          const i = (y * width + x) * 4
+          const r = data[i]
+          const g = data[i + 1]
+          const b = data[i + 2]
+          const a = data[i + 3]
+          if (
+            a > 0 &&
+            (Math.abs(r - bgR) > 12 || Math.abs(g - bgG) > 12 || Math.abs(b - bgB) > 12)
+          ) {
+            nonBg++
+          }
+        }
+      }
+      return nonBg
+    }
+
+    const backNonBg = countNonBg(back, backCtx)
+    const labelsNonBg = countNonBg(labels, labelsCtx)
+    return {
+      ok: true,
+      backNonBg,
+      labelsNonBg,
+      nonBg: Math.max(backNonBg, labelsNonBg),
+    }
+  }, BG_RGB)
+}
+
+function accessButton(page, name) {
+  return page.locator('#access').getByRole('button', { name, exact: true })
+}
+
+async function clickAccessButton(page, name) {
+  const btn = accessButton(page, name)
+  await expect(btn).toBeAttached()
+  // #access buttons use pointer-events: none and bind onclick -> A11Y_ACT.press.
+  await btn.evaluate(el => el.click())
+}
+
+async function waitForBoardPixels(page, minNonBg = 200) {
+  await expect
+    .poll(async () => {
+      const sample = await sampleBoardCanvasPixels(page)
+      return sample.ok ? sample.nonBg : -1
+    })
+    .toBeGreaterThanOrEqual(minNonBg)
+}
+
+test('startup splash, full-viewport layout, Canvas 2D backend, auto-route & TriInst pixels', async ({ page }) => {
+  const diag = attachDiagnostics(page)
+
+  // Hold the initial board request briefly so we deterministically verify the splash overlay
+  // is visible during startup before hiding once kick_drum.kicad_pcb.gz loads.
+  let releaseBoardFetch
+  const boardFetchRequested = new Promise(resolve => {
+    page.route('**/fixtures/kicad/kick_drum.kicad_pcb.gz', async route => {
+      resolve()
+      await new Promise(r => {
+        releaseBoardFetch = r
+      })
+      await route.continue()
+    })
+  })
+
+  let kickDrumResponse = null
+  page.on('response', res => {
+    if (res.url().includes('/fixtures/kicad/kick_drum.kicad_pcb.gz')) {
+      kickDrumResponse = res
+    }
+  })
+
+  await page.goto(APP_URL)
+  await boardFetchRequested
+
+  // Splash overlay is visible while kick_drum.kicad_pcb.gz is in flight.
+  await expect(page.locator('#splash')).toBeVisible()
+  await expect(page.locator('#splash-msg')).toBeVisible()
+  await expect(page.locator('#splash-error')).toBeHidden()
+  await expect(page.locator('#splash-retry')).toBeHidden()
+
+  releaseBoardFetch()
+
+  // Splash hides once kick_drum loads and startup auto-route starts.
+  await expect(page.locator('#splash')).toBeHidden()
+  await expect(accessButton(page, 'Pause')).toBeAttached()
+
+  // Verify kick_drum.kicad_pcb.gz was served as raw gzip bytes (no Content-Encoding: gzip).
+  expect(kickDrumResponse).not.toBeNull()
+  expect(kickDrumResponse.status()).toBe(200)
+  expect(kickDrumResponse.headers()['content-encoding']).toBeUndefined()
+
+  // Verify Canvas 2D backend is active (WebGPU canvas returns null from getContext('2d')).
+  const isCanvas2d = await page.evaluate(() => {
+    const back = document.getElementById('back')
+    return Boolean(back && back.getContext('2d'))
+  })
+  expect(isCanvas2d).toBe(true)
+
+  // Verify #surface fills 1280x800 with no horizontal or vertical scrollbars.
+  const layout = await page.evaluate(() => {
+    const surface = document.getElementById('surface')
+    const rect = surface.getBoundingClientRect()
+    return {
+      width: rect.width,
+      height: rect.height,
+      scrollWidth: document.documentElement.scrollWidth,
+      scrollHeight: document.documentElement.scrollHeight,
+    }
+  })
+  expect(layout.width).toBe(1280)
+  expect(layout.height).toBe(800)
+  expect(layout.scrollWidth).toBeLessThanOrEqual(1280)
+  expect(layout.scrollHeight).toBeLessThanOrEqual(800)
+
+  // Verify PCB TriInst pixels render inside the board viewport.
+  await waitForBoardPixels(page, 200)
+
+  diag.assertClean()
+})
+
+test('controls, board switching, in-memory JS cache, and Solve All', async ({ page }) => {
+  await installLabelSpy(page)
+  const diag = attachDiagnostics(page)
+
+  const boardRequests = new Map()
+  page.on('request', req => {
+    const match = req.url().match(/\/fixtures\/kicad\/([^/?#]+\.kicad_pcb\.gz)$/)
+    if (match) {
+      const file = match[1]
+      boardRequests.set(file, (boardRequests.get(file) || 0) + 1)
+    }
+  })
+
+  await page.goto(APP_URL)
+  await expect(page.locator('#splash')).toBeHidden()
+  await expect(accessButton(page, 'Pause')).toBeAttached()
+  await waitForBoardPixels(page, 200)
+  expect(boardRequests.get('kick_drum.kicad_pcb.gz')).toBe(1)
+
+  // Pause -> Play -> Pause
+  await clickAccessButton(page, 'Pause')
+  await expect(accessButton(page, 'Play')).toBeAttached()
+
+  await clickAccessButton(page, 'Play')
+  await expect(accessButton(page, 'Pause')).toBeAttached()
+
+  await clickAccessButton(page, 'Pause')
+  await expect(accessButton(page, 'Play')).toBeAttached()
+
+  // Step advances cleanly while paused.
+  await clickAccessButton(page, 'Step')
+  await expect(accessButton(page, 'Play')).toBeAttached()
+  await waitForBoardPixels(page, 200)
+
+  // Switch to drum_sequencer_riser: fetches its .gz and lands paused (Play).
+  const riserResponsePromise = page.waitForResponse(
+    res => res.url().endsWith('/fixtures/kicad/drum_sequencer_riser.kicad_pcb.gz') && res.status() === 200,
+  )
+  await clickAccessButton(page, 'drum_sequencer_riser')
+  await riserResponsePromise
+  expect(boardRequests.get('drum_sequencer_riser.kicad_pcb.gz')).toBe(1)
+  await expect
+    .poll(async () => (await readPaintedLabels(page)).some(t => t === 'Nets: 0 / 19'))
+    .toBe(true)
+  await expect(accessButton(page, 'Play')).toBeAttached()
+  await waitForBoardPixels(page, 100)
+  // Confirm it remains paused (does not auto-route on board switch).
+  await page.waitForTimeout(150)
+  await expect(accessButton(page, 'Play')).toBeAttached()
+
+  // Switch back to kick_drum: must trigger ZERO extra network requests (in-memory JS cache).
+  await clickAccessButton(page, 'kick_drum')
+  await expect
+    .poll(async () => (await readPaintedLabels(page)).some(t => t.endsWith('/ 187')))
+    .toBe(true)
+  expect(boardRequests.get('kick_drum.kicad_pcb.gz')).toBe(1)
+  await expect(accessButton(page, 'Play')).toBeAttached()
+  await waitForBoardPixels(page, 200)
+
+  // Switch back to drum_sequencer_riser (also cached: zero extra request) and run Solve All.
+  await clickAccessButton(page, 'drum_sequencer_riser')
+  await expect
+    .poll(async () => (await readPaintedLabels(page)).some(t => t === 'Nets: 0 / 19'))
+    .toBe(true)
+  expect(boardRequests.get('drum_sequencer_riser.kicad_pcb.gz')).toBe(1)
+
+  await clickAccessButton(page, 'Solve All')
+  await expect
+    .poll(async () => (await readPaintedLabels(page)).some(t => t === 'State: Routed (0 conflicts)'), {
+      timeout: 30_000,
+    })
+    .toBe(true)
+  await expect
+    .poll(async () => (await readPaintedLabels(page)).some(t => t === 'Nets: 19 / 19'))
+    .toBe(true)
+  await expect(accessButton(page, 'Solve All')).toBeAttached()
+  await expect(accessButton(page, 'Play')).toBeAttached()
+  await waitForBoardPixels(page, 100)
+
+  diag.assertClean()
+})
+
+test('startup HTTP 500 shows splash error and Retry recovers cleanly', async ({ page }) => {
+  const pageErrors = []
+  const unexpectedConsoleErrors = []
+  page.on('pageerror', err => pageErrors.push(err?.stack || err?.message || String(err)))
+  page.on('console', msg => {
+    if (msg.type() === 'error') {
+      const text = msg.text()
+      if (!text.includes('500')) unexpectedConsoleErrors.push(text)
+    }
+  })
+
+  let failFirst = true
+  await page.route('**/fixtures/kicad/kick_drum.kicad_pcb.gz', async route => {
+    if (failFirst) {
+      failFirst = false
+      await route.fulfill({
+        status: 500,
+        contentType: 'text/plain; charset=utf-8',
+        body: 'Simulated upstream error',
+      })
+      return
+    }
+    await route.continue()
+  })
+
+  await page.goto(APP_URL)
+
+  // Startup failure keeps splash visible with error text and Retry button.
+  await expect(page.locator('#splash')).toBeVisible()
+  await expect(page.locator('#splash-error')).toBeVisible()
+  await expect(page.locator('#splash-error')).toContainText(/kick_drum/i)
+  await expect(page.locator('#splash-error')).toContainText(/500/)
+  await expect(page.locator('#splash-retry')).toBeVisible()
+
+  // Clicking Retry reloads kick_drum cleanly and hides the splash overlay.
+  await page.locator('#splash-retry').click()
+  await expect(page.locator('#splash')).toBeHidden()
+  await expect(accessButton(page, 'Pause')).toBeAttached()
+  await waitForBoardPixels(page, 200)
+
+  expect(pageErrors).toEqual([])
+  expect(unexpectedConsoleErrors).toEqual([])
+})
+
+test('mid-session board-switch HTTP 500 preserves current board without trapping', async ({ page }) => {
+  await installLabelSpy(page)
+  const pageErrors = []
+  const unexpectedConsoleErrors = []
+  page.on('pageerror', err => pageErrors.push(err?.stack || err?.message || String(err)))
+  page.on('console', msg => {
+    if (msg.type() === 'error') {
+      const text = msg.text()
+      if (!text.includes('500')) unexpectedConsoleErrors.push(text)
+    }
+  })
+
+  await page.goto(APP_URL)
+  await expect(page.locator('#splash')).toBeHidden()
+  await expect(accessButton(page, 'Pause')).toBeAttached()
+  await waitForBoardPixels(page, 200)
+
+  await clickAccessButton(page, 'Pause')
+  await expect(accessButton(page, 'Play')).toBeAttached()
+
+  await page.route('**/fixtures/kicad/envelope_follower.kicad_pcb.gz', async route => {
+    await route.fulfill({
+      status: 500,
+      contentType: 'text/plain; charset=utf-8',
+      body: 'Simulated board switch failure',
+    })
+  })
+
+  const failedResponse = page.waitForResponse(
+    res => res.url().endsWith('/fixtures/kicad/envelope_follower.kicad_pcb.gz') && res.status() === 500,
+  )
+  await clickAccessButton(page, 'envelope_follower')
+  await failedResponse
+
+  // Splash remains hidden, app does not trap, and kick_drum stays rendered (187 nets).
+  await expect(page.locator('#splash')).toBeHidden()
+  await waitForBoardPixels(page, 200)
+  await expect
+    .poll(async () => (await readPaintedLabels(page)).some(t => t.endsWith('/ 187')))
+    .toBe(true)
+
+  // Scroll the sidebar down to reveal Live Telemetry status line and verify the error surfaced,
+  // then scroll back up so the board picker buttons are visible again.
+  await page.mouse.move(140, 400)
+  await page.mouse.wheel(0, 320)
+  await expect
+    .poll(async () =>
+      (await readPaintedLabels(page)).some(t => t.includes('Failed to load envelope_follower: HTTP 500')),
+    )
+    .toBe(true)
+  await page.mouse.wheel(0, -320)
+
+  // Subsequent controls remain responsive (Step and switching to a healthy board still work).
+  await clickAccessButton(page, 'Step')
+  await expect(accessButton(page, 'Play')).toBeAttached()
+
+  const riserOk = page.waitForResponse(
+    res => res.url().endsWith('/fixtures/kicad/drum_sequencer_riser.kicad_pcb.gz') && res.status() === 200,
+  )
+  await clickAccessButton(page, 'drum_sequencer_riser')
+  await riserOk
+  await expect
+    .poll(async () => (await readPaintedLabels(page)).some(t => t === 'Nets: 0 / 19'))
+    .toBe(true)
+  await waitForBoardPixels(page, 100)
+
+  expect(pageErrors).toEqual([])
+  expect(unexpectedConsoleErrors).toEqual([])
+})
+
+test('viewport floor (500x400) keeps #surface >= 640x480 with clean scrolling and zero errors', async ({ page }) => {
+  const diag = attachDiagnostics(page)
+
+  await page.goto(APP_URL)
+  await expect(page.locator('#splash')).toBeHidden()
+  await waitForBoardPixels(page, 200)
+
+  await page.setViewportSize({ width: 500, height: 400 })
+  await page.waitForTimeout(150)
+
+  const metrics = await page.evaluate(() => {
+    const surface = document.getElementById('surface')
+    const rect = surface.getBoundingClientRect()
+    return {
+      surfaceWidth: rect.width,
+      surfaceHeight: rect.height,
+      scrollWidth: document.documentElement.scrollWidth,
+      scrollHeight: document.documentElement.scrollHeight,
+    }
+  })
+  expect(metrics.surfaceWidth).toBeGreaterThanOrEqual(640)
+  expect(metrics.surfaceHeight).toBeGreaterThanOrEqual(480)
+  expect(metrics.scrollWidth).toBeGreaterThanOrEqual(640)
+  expect(metrics.scrollHeight).toBeGreaterThanOrEqual(480)
+
+  // Verify scrolling works cleanly without errors.
+  const scrolled = await page.evaluate(() => {
+    window.scrollTo(120, 60)
+    return { x: window.scrollX, y: window.scrollY }
+  })
+  expect(scrolled.x).toBeGreaterThan(0)
+  expect(scrolled.y).toBeGreaterThan(0)
+
+  await waitForBoardPixels(page, 100)
+  diag.assertClean()
+})
