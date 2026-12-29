@@ -1,0 +1,351 @@
+name: Nightly Safety & Blood Canary
+
+on:
+  schedule:
+    - cron: '0 7 * * *' # daily 07:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pinned-safety:
+    name: Pinned Safety & Fuzzing
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Parse pinned Blood toolchain from workspace.blood
+        id: toolchain
+        run: |
+          VER="$(awk '/^[[:space:]]*toolchain:[[:space:]]*"/ { sub(/^[[:space:]]*toolchain:[[:space:]]*"/, ""); sub(/".*$/, ""); print; exit }' workspace.blood)"
+          if [ -z "$VER" ]; then
+            echo "error: failed to parse toolchain version from workspace.blood" >&2
+            exit 1
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Blood toolchain
+        id: cache-blood-toolchain
+        uses: actions/cache@v6
+        with:
+          path: ~/.blood
+          key: blood-toolchain-${{ steps.toolchain.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install Blood ${{ steps.toolchain.outputs.version }}
+        if: steps.cache-blood-toolchain.outputs.cache-hit != 'true'
+        env:
+          BLOOD_VERSION: ${{ steps.toolchain.outputs.version }}
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/install-blood.sh
+          sh /tmp/install-blood.sh --version "${BLOOD_VERSION}"
+
+      - name: Configure Blood environment
+        run: |
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          echo "BLOOD_CACHE_DIR=$HOME/.cache/blood" >> "$GITHUB_ENV"
+
+      - name: Cache Blood packages and build cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/blood
+          key: blood-cache-${{ steps.toolchain.outputs.version }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-cache-${{ steps.toolchain.outputs.version }}-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Verify toolchain
+        run: blood --version
+
+      - name: Fetch locked Blood packages
+        run: blood pkg fetch
+
+      - name: Run guard-page allocator tests
+        run: blood test --guard --skip-tag fuzz --frozen
+
+      - name: Run ASan + scrub tests
+        run: BLOOD_RT_SCRUB=1 blood test --asan --skip-tag fuzz --frozen
+
+      - name: Run timed VM fuzzing (30s)
+        shell: bash
+        run: |
+          set +e
+          blood test --tag fuzz --fuzz 30s --frozen > /tmp/fuzz.log 2>&1
+          FUZZ_RC=$?
+          set -e
+
+          cat /tmp/fuzz.log
+
+          TOKENS="$(grep -oE 'bt1_[A-Za-z0-9_-]+' /tmp/fuzz.log | sort -u || true)"
+          {
+            echo "## Pinned Safety Fuzzing (\`v${{ steps.toolchain.outputs.version }}\`)"
+            echo "- Command: \`blood test --tag fuzz --fuzz 30s --frozen\`"
+            echo "- Exit code: \`$FUZZ_RC\`"
+            if [ -n "$TOKENS" ]; then
+              echo "- Replay tokens:"
+              while IFS= read -r tok; do
+                echo "  - \`blood test --replay $tok --frozen\`"
+              done <<< "$TOKENS"
+            else
+              echo "- Replay tokens: none"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          exit "$FUZZ_RC"
+
+  latest-blood-canary:
+    name: Latest Blood Canary
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+    env:
+      BLOOD_TOOLCHAIN: local
+      BLOOD_FROZEN: "0"
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Parse pinned Blood toolchain from workspace.blood
+        id: pinned
+        run: |
+          VER="$(awk '/^[[:space:]]*toolchain:[[:space:]]*"/ { sub(/^[[:space:]]*toolchain:[[:space:]]*"/, ""); sub(/".*$/, ""); print; exit }' workspace.blood)"
+          if [ -z "$VER" ]; then
+            echo "error: failed to parse toolchain version from workspace.blood" >&2
+            exit 1
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Install lld (wasm-ld)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -yqq --no-install-recommends lld
+
+      - name: Install latest Blood release
+        id: install
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/install-blood.sh
+          sh /tmp/install-blood.sh --version latest
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          echo "BLOOD_CACHE_DIR=$HOME/.cache/blood" >> "$GITHUB_ENV"
+          VER="$("$HOME/.blood/bin/blood" --version | awk '{print $2}' | sed 's/^v//')"
+          if [ -z "$VER" ]; then
+            echo "error: failed to detect installed Blood version" >&2
+            exit 1
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright browsers
+        id: cache-playwright
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('web/smoke/package-lock.json') }}
+
+      - name: Install Playwright smoke dependencies
+        working-directory: web/smoke
+        run: |
+          npm ci
+          npx playwright install-deps chromium
+
+      - name: Install Playwright Chromium browser
+        if: steps.cache-playwright.outputs.cache-hit != 'true'
+        working-directory: web/smoke
+        run: npx playwright install chromium
+
+      - name: Run canary update, rewrite preview, and quality gates
+        id: gates
+        shell: bash
+        env:
+          PINNED: ${{ steps.pinned.outputs.version }}
+          LATEST: ${{ steps.install.outputs.version }}
+        run: |
+          set +e
+          mkdir -p /tmp/canary-logs
+
+          run_gate() {
+            local name="$1"
+            shift
+            echo "=== Gate: $name ==="
+            "$@" > "/tmp/canary-logs/${name}.log" 2>&1
+            local rc=$?
+            cat "/tmp/canary-logs/${name}.log"
+            echo "rc=$rc"
+            return "$rc"
+          }
+
+          FAILS=()
+          record_gate() {
+            local name="$1"
+            local rc="$2"
+            echo "${name}_rc=${rc}" >> "$GITHUB_OUTPUT"
+            if [ "$rc" -ne 0 ]; then
+              FAILS+=("$name")
+            fi
+          }
+
+          run_gate pkg_update blood pkg update
+          record_gate pkg_update $?
+
+          blood rewrite --to "$LATEST" --from "$PINNED" > /tmp/rewrite.diff 2>&1 || true
+
+          run_gate check blood check
+          record_gate check $?
+
+          run_gate lint blood lint
+          record_gate lint $?
+
+          run_gate lint_dead blood lint --dead
+          record_gate lint_dead $?
+
+          run_gate test blood test
+          record_gate test $?
+
+          run_gate test_release blood test --release --skip-tag fuzz
+          record_gate test_release $?
+
+          run_gate build_desktop blood build pcbviz.main -o /tmp/pcbviz
+          record_gate build_desktop $?
+
+          run_gate build_web env BLOOD_FROZEN=0 ./web/build.sh
+          BUILD_WEB_RC=$?
+          record_gate build_web "$BUILD_WEB_RC"
+
+          if [ "$BUILD_WEB_RC" -eq 0 ]; then
+            run_gate smoke bash -c 'cd web/smoke && npm test'
+            record_gate smoke $?
+          else
+            echo "smoke_rc=skipped" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ "${#FAILS[@]}" -gt 0 ]; then
+            FAIL_LIST="$(IFS=,; echo "${FAILS[*]}")"
+            echo "failed=true" >> "$GITHUB_OUTPUT"
+            echo "fail_list=$FAIL_LIST" >> "$GITHUB_OUTPUT"
+          else
+            echo "failed=false" >> "$GITHUB_OUTPUT"
+            echo "fail_list=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish canary summary and manage blood-canary issue
+        shell: bash
+        env:
+          PINNED: ${{ steps.pinned.outputs.version }}
+          LATEST: ${{ steps.install.outputs.version }}
+          FAILED: ${{ steps.gates.outputs.failed }}
+          FAIL_LIST: ${{ steps.gates.outputs.fail_list }}
+          PKG_UPDATE_RC: ${{ steps.gates.outputs.pkg_update_rc }}
+          CHECK_RC: ${{ steps.gates.outputs.check_rc }}
+          LINT_RC: ${{ steps.gates.outputs.lint_rc }}
+          LINT_DEAD_RC: ${{ steps.gates.outputs.lint_dead_rc }}
+          TEST_RC: ${{ steps.gates.outputs.test_rc }}
+          TEST_RELEASE_RC: ${{ steps.gates.outputs.test_release_rc }}
+          BUILD_DESKTOP_RC: ${{ steps.gates.outputs.build_desktop_rc }}
+          BUILD_WEB_RC: ${{ steps.gates.outputs.build_web_rc }}
+          SMOKE_RC: ${{ steps.gates.outputs.smoke_rc }}
+        run: |
+          set -euo pipefail
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          RELEASE_URL="https://github.com/anomalyco/blood/releases/tag/v${LATEST}"
+          UPGRADE_URL="https://github.com/anomalyco/blood/releases/download/v${LATEST}/UPGRADE.md"
+          APIDIFF_URL="https://github.com/anomalyco/blood/releases/download/v${LATEST}/api-diff.txt"
+
+          status_icon() {
+            case "$1" in
+              0) echo "PASS" ;;
+              skipped) echo "SKIPPED" ;;
+              *) echo "FAIL" ;;
+            esac
+          }
+
+          cat > /tmp/canary-table.md <<EOF
+          | Gate | Status | Exit |
+          | --- | --- | --- |
+          | \`blood pkg update\` | $(status_icon "$PKG_UPDATE_RC") | \`${PKG_UPDATE_RC}\` |
+          | \`blood check\` | $(status_icon "$CHECK_RC") | \`${CHECK_RC}\` |
+          | \`blood lint\` | $(status_icon "$LINT_RC") | \`${LINT_RC}\` |
+          | \`blood lint --dead\` | $(status_icon "$LINT_DEAD_RC") | \`${LINT_DEAD_RC}\` |
+          | \`blood test\` | $(status_icon "$TEST_RC") | \`${TEST_RC}\` |
+          | \`blood test --release --skip-tag fuzz\` | $(status_icon "$TEST_RELEASE_RC") | \`${TEST_RELEASE_RC}\` |
+          | \`blood build pcbviz.main\` | $(status_icon "$BUILD_DESKTOP_RC") | \`${BUILD_DESKTOP_RC}\` |
+          | \`BLOOD_FROZEN=0 ./web/build.sh\` | $(status_icon "$BUILD_WEB_RC") | \`${BUILD_WEB_RC}\` |
+          | \`web/smoke\` Playwright | $(status_icon "$SMOKE_RC") | \`${SMOKE_RC}\` |
+          EOF
+
+          {
+            echo "## Latest Blood Canary (\`v${LATEST}\` vs pinned \`v${PINNED}\`)"
+            echo ""
+            echo "- Release: ${RELEASE_URL}"
+            echo "- Upgrade guide: ${UPGRADE_URL}"
+            echo "- API diff: ${APIDIFF_URL}"
+            echo ""
+            cat /tmp/canary-table.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          gh label create blood-canary \
+            --description "Nightly latest-Blood toolchain canary status" \
+            --color D93F0B \
+            --force >/dev/null 2>&1 || true
+
+          OPEN_ISSUE="$(gh issue list --label blood-canary --state open --limit 1 --json number --jq '.[0].number // empty')"
+
+          if [ "$FAILED" = "true" ]; then
+            SIG="<!-- canary-sig: v${LATEST}|${FAIL_LIST} -->"
+            {
+              echo "$SIG"
+              echo "Nightly canary against Blood **v${LATEST}** (pinned: **v${PINNED}**) failed on \`${FAIL_LIST}\`."
+              echo ""
+              echo "- Workflow run: ${RUN_URL}"
+              echo "- Release: ${RELEASE_URL}"
+              echo "- Upgrade guide (\`UPGRADE.md\`): ${UPGRADE_URL}"
+              echo "- API diff (\`api-diff.txt\`): ${APIDIFF_URL}"
+              echo ""
+              cat /tmp/canary-table.md
+
+              IFS=',' read -r -a FAILED_ARR <<< "$FAIL_LIST"
+              for gate in "${FAILED_ARR[@]}"; do
+                log_file="/tmp/canary-logs/${gate}.log"
+                if [ -s "$log_file" ]; then
+                  echo ""
+                  echo "<details><summary>Log excerpt: <code>${gate}</code></summary>"
+                  echo ""
+                  echo '```text'
+                  tail -n 60 "$log_file"
+                  echo '```'
+                  echo "</details>"
+                fi
+              done
+
+              if [ -s /tmp/rewrite.diff ]; then
+                echo ""
+                echo "<details><summary><code>blood rewrite --to ${LATEST} --from ${PINNED}</code> preview</summary>"
+                echo ""
+                echo '```diff'
+                head -n 120 /tmp/rewrite.diff
+                echo '```'
+                echo "</details>"
+              fi
+            } > /tmp/canary-body.md
+
+            if [ -n "$OPEN_ISSUE" ]; then
+              LAST_STATE="$(gh issue view "$OPEN_ISSUE" --json body,comments --jq 'if (.comments | length) > 0 then .comments[-1].body else .body end')"
+              if printf '%s' "$LAST_STATE" | grep -Fq "$SIG"; then
+                echo "Open issue #$OPEN_ISSUE already records signature '$SIG'; skipping duplicate comment."
+              else
+                gh issue comment "$OPEN_ISSUE" --body-file /tmp/canary-body.md
+              fi
+            else
+              gh issue create \
+                --label blood-canary \
+                --title "Blood canary failing on v${LATEST}" \
+                --body-file /tmp/canary-body.md
+            fi
+            exit 1
+          elif [ -n "$OPEN_ISSUE" ]; then
+            gh issue comment "$OPEN_ISSUE" \
+              --body "Blood canary is green again on **v${LATEST}** (${RUN_URL})."
+            gh issue close "$OPEN_ISSUE"
+          fi

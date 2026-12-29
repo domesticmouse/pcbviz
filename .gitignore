@@ -1,1 +1,6 @@
 /pcbviz
+/dist/
+/web/smoke/node_modules/
+/web/smoke/test-results/
+/web/smoke/playwright-report/
+

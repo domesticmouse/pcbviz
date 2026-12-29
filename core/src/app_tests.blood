@@ -1,0 +1,483 @@
+namespace pcbviz.core
+
+struct CoreTestApp {
+    state: AppState
+}
+
+impl ui.App<Msg> for CoreTestApp {
+    fn draw(a: CoreTestApp, mut v: ui.View<Msg>) {
+        draw(a.state, mut v)
+    }
+
+    fn on(mut a: CoreTestApp, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        handle_msg(mut a.state, move msg, mut cmds)
+    }
+}
+
+fn sample_inline_pcb() -> str {
+    """
+(kicad_pcb
+  (version 20260101)
+  (layers
+    (0 "F.Cu" signal)
+    (31 "B.Cu" signal)
+  )
+  (gr_rect (start 100 50) (end 124 66) (layer "Edge.Cuts"))
+  (footprint "J1"
+    (at 104 54)
+    (property "Reference" "J1")
+    (pad "1" thru_hole circle (at 0 0) (size 1.4 1.4) (drill 0.8) (layers "*.Cu") (net "SIG_A"))
+    (pad "2" thru_hole circle (at 0 8) (size 1.4 1.4) (drill 0.8) (layers "*.Cu") (net "SIG_B"))
+  )
+  (footprint "J2"
+    (at 120 54)
+    (property "Reference" "J2")
+    (pad "1" thru_hole circle (at 0 8) (size 1.4 1.4) (drill 0.8) (layers "*.Cu") (net "SIG_A"))
+    (pad "2" thru_hole circle (at 0 0) (size 1.4 1.4) (drill 0.8) (layers "*.Cu") (net "SIG_B"))
+  )
+)
+"""
+}
+
+fn wide_inline_pcb() -> str {
+    """
+(kicad_pcb
+  (version 20260101)
+  (layers
+    (0 "F.Cu" signal)
+    (31 "B.Cu" signal)
+  )
+  (gr_rect (start 0 0) (end 60 60) (layer "Edge.Cuts"))
+  (footprint "J1"
+    (at 4 4)
+    (property "Reference" "J1")
+    (pad "1" thru_hole circle (at 0 0) (size 1.4 1.4) (drill 0.8) (layers "*.Cu") (net "LONG_A"))
+    (pad "2" thru_hole circle (at 0 6) (size 1.4 1.4) (drill 0.8) (layers "*.Cu") (net "LONG_B"))
+  )
+  (footprint "J2"
+    (at 56 50)
+    (property "Reference" "J2")
+    (pad "1" thru_hole circle (at 0 6) (size 1.4 1.4) (drill 0.8) (layers "*.Cu") (net "LONG_A"))
+    (pad "2" thru_hole circle (at 0 0) (size 1.4 1.4) (drill 0.8) (layers "*.Cu") (net "LONG_B"))
+  )
+)
+"""
+}
+
+fn expect_after_tick(mut cmds: ui.Cmds<Msg>, expected_ns: u64, expected_gen: u64) {
+    assert cmds.len() == 1
+    let eff = cmds.pop()
+    match eff {
+        .Some(.After { delay_ns, msg }) => {
+            assert delay_ns == expected_ns
+            assert msg == Msg.Tick(expected_gen)
+        }
+        _ => assert false
+    }
+}
+
+fn loaded_paused_app(src: str, algo: Algo) -> AppState {
+    let app = init_app()
+    let def_idx = default_board_idx()
+    let cmds = ui.Cmds.new<Msg>()
+    apply_board_source(mut app, def_idx, src, mut cmds)
+    let algo_cmds = ui.Cmds.new<Msg>()
+    handle_msg(mut app, Msg.SelectAlgo(algo), mut algo_cmds)
+    assert app.run_mode == .Idle
+    assert algo_cmds.len() == 0
+    app
+}
+
+test "fixture catalog excludes sample_breakout and defaults to kick_drum" {
+    let names = fixture_names()
+    assert names.len() == 9
+    assert names[default_board_idx()] == "kick_drum"
+    for n in names {
+        assert n != "sample_breakout"
+    }
+}
+
+test "init_app starts with pending default board and auto_play_on_load enabled" {
+    let app = init_app()
+    let def_idx = default_board_idx()
+    assert app.board_idx == def_idx
+    assert app.pending_board == .Some(def_idx)
+    assert app.auto_play_on_load
+    assert app.run_mode == .Idle
+    assert app.tick_gen == 0
+    assert app.status_msg == "Loading kick_drum..."
+}
+
+test "initial apply_board_source auto-plays once while subsequent board switches land paused" {
+    let app = init_app()
+    let def_idx = default_board_idx()
+    let cmds = ui.Cmds.new<Msg>()
+
+    apply_board_source(mut app, def_idx, sample_inline_pcb(), mut cmds)
+    assert app.board_idx == def_idx
+    assert app.pending_board == .None
+    assert !app.auto_play_on_load
+    assert app.run_mode == .Playing
+    assert app.tick_gen == 1
+    expect_after_tick(mut cmds, 33_000_000, 1)
+    assert app.board.name == "kick_drum"
+    assert app.board.pads.len() == 4
+
+    // Switching boards pauses playback, bumps tick_gen, and keeps current board rendered
+    let select_cmds = ui.Cmds.new<Msg>()
+    handle_msg(mut app, Msg.SelectBoard(0), mut select_cmds)
+    assert app.run_mode == .Idle
+    assert app.tick_gen == 2
+    assert app.board_idx == def_idx
+    assert app.board.name == "kick_drum"
+    assert app.pending_board == .Some(0)
+    assert app.status_msg == "Loading drum_sequencer_riser..."
+
+    // Applying the newly selected board lands paused with no auto-scheduled ticks
+    let next_cmds = ui.Cmds.new<Msg>()
+    apply_board_source(mut app, 0, sample_inline_pcb(), mut next_cmds)
+    assert app.board_idx == 0
+    assert app.pending_board == .None
+    assert app.run_mode == .Idle
+    assert next_cmds.len() == 0
+    assert app.board.name == "drum_sequencer_riser"
+}
+
+test "apply_board_error and malformed source preserve current board and board_idx" {
+    let app = init_app()
+    let def_idx = default_board_idx()
+    let cmds = ui.Cmds.new<Msg>()
+    apply_board_source(mut app, def_idx, sample_inline_pcb(), mut cmds)
+
+    let sel_cmds = ui.Cmds.new<Msg>()
+    handle_msg(mut app, Msg.SelectBoard(5), mut sel_cmds)
+    assert app.pending_board == .Some(5)
+
+    apply_board_error(mut app, "HTTP 404")
+    assert app.pending_board == .None
+    assert app.board_idx == def_idx
+    assert app.board.name == "kick_drum"
+    assert app.run_mode == .Idle
+    assert app.status_msg == "Failed to load hi_hat: HTTP 404"
+
+    // Malformed KiCad source also leaves the current board intact
+    handle_msg(mut app, Msg.SelectBoard(1), mut sel_cmds)
+    let bad_cmds = ui.Cmds.new<Msg>()
+    apply_board_source(mut app, 1, "not_a_list", mut bad_cmds)
+    assert app.pending_board == .None
+    assert app.board_idx == def_idx
+    assert app.board.name == "kick_drum"
+    assert app.status_msg.starts_with("Failed to load envelope_follower:")
+}
+
+test "Playing mode steps by Speed.budget every 33ms" {
+    let app = loaded_paused_app(wide_inline_pcb(), .Lee)
+    let cmds = ui.Cmds.new<Msg>()
+
+    handle_msg(mut app, Msg.SetSpeed(.Slow), mut cmds)
+    handle_msg(mut app, Msg.TogglePlay, mut cmds)
+    assert app.run_mode == .Playing
+    let gen = app.tick_gen
+    expect_after_tick(mut cmds, 33_000_000, gen)
+
+    let tick_cmds = ui.Cmds.new<Msg>()
+    handle_msg(mut app, Msg.Tick(gen), mut tick_cmds)
+    assert app.router.total_expansions == 8
+    expect_after_tick(mut tick_cmds, 33_000_000, gen)
+
+    handle_msg(mut app, Msg.SetSpeed(.Fast), mut tick_cmds)
+    assert app.run_mode == .Playing
+    assert app.tick_gen == gen
+
+    handle_msg(mut app, Msg.Tick(gen), mut tick_cmds)
+    assert app.router.total_expansions == 308
+    expect_after_tick(mut tick_cmds, 33_000_000, gen)
+}
+
+test "SolvingNet and SolvingAll chunk at 4096 expansions with 1ms yield" {
+    let app = loaded_paused_app(wide_inline_pcb(), .Lee)
+    assert app.router.conns.len() == 2
+
+    // StepNet enters SolvingNet and chunks at 4096 expansions per 1ms Tick
+    let cmds = ui.Cmds.new<Msg>()
+    let gen_before = app.tick_gen
+    handle_msg(mut app, Msg.StepNet, mut cmds)
+    assert app.tick_gen == gen_before + 1
+    let net_gen = app.tick_gen
+    assert app.run_mode == .SolvingNet { start_q: 0, start_iter: 1, spent: 0 }
+    expect_after_tick(mut cmds, 1_000_000, net_gen)
+
+    // First chunk expands exactly 4096 cells and reschedules 1ms Tick
+    handle_msg(mut app, Msg.Tick(net_gen), mut cmds)
+    assert app.router.total_expansions == 4096
+    assert app.run_mode == .SolvingNet { start_q: 0, start_iter: 1, spent: 4096 }
+    expect_after_tick(mut cmds, 1_000_000, net_gen)
+
+    // Drive remaining chunks until the first net finishes and SolvingNet returns to Idle
+    let net_ticks: u64 = 1
+    while app.run_mode != .Idle && net_ticks < 200 {
+        let tcmds = ui.Cmds.new<Msg>()
+        handle_msg(mut app, Msg.Tick(net_gen), mut tcmds)
+        net_ticks += 1
+        if app.run_mode != .Idle {
+            expect_after_tick(mut tcmds, 1_000_000, net_gen)
+        } else {
+            assert tcmds.len() == 0
+        }
+    }
+    assert net_ticks > 1
+    assert app.run_mode == .Idle
+    assert app.tick_gen == net_gen + 1
+    assert app.router.routed_count == 1
+    assert app.router.phase == .Searching
+
+    // SolveAll enters SolvingAll and chunks at 4096 expansions per 1ms Tick
+    let exp_before_all = app.router.total_expansions
+    handle_msg(mut app, Msg.SolveAll, mut cmds)
+    let all_gen = app.tick_gen
+    assert all_gen == net_gen + 2
+    assert app.run_mode == .SolvingAll { spent: 0 }
+    expect_after_tick(mut cmds, 1_000_000, all_gen)
+
+    handle_msg(mut app, Msg.Tick(all_gen), mut cmds)
+    assert app.router.total_expansions - exp_before_all == 4096
+    assert app.run_mode == .SolvingAll { spent: 4096 }
+    expect_after_tick(mut cmds, 1_000_000, all_gen)
+
+    let all_ticks: u64 = 1
+    while app.run_mode != .Idle && all_ticks < 200 {
+        let tcmds = ui.Cmds.new<Msg>()
+        handle_msg(mut app, Msg.Tick(all_gen), mut tcmds)
+        all_ticks += 1
+        if app.run_mode != .Idle {
+            expect_after_tick(mut tcmds, 1_000_000, all_gen)
+        } else {
+            assert tcmds.len() == 0
+        }
+    }
+    assert all_ticks > 1
+    assert app.run_mode == .Idle
+    assert app.tick_gen == all_gen + 1
+    assert app.router.phase == .Done
+    assert app.router.routed_count == 2
+}
+
+test "monotonic tick_gen drops stale timers across rapid mode transitions" {
+    let app = loaded_paused_app(wide_inline_pcb(), .Lee)
+    let cmds = ui.Cmds.new<Msg>()
+
+    // Idle drops even matching tick_gen
+    handle_msg(mut app, Msg.Tick(app.tick_gen), mut cmds)
+    assert app.router.total_expansions == 0
+    assert cmds.len() == 0
+
+    // Start SolvingAll, record gen1, pause and immediately restart -> gen3
+    handle_msg(mut app, Msg.SolveAll, mut cmds)
+    let gen1 = app.tick_gen
+    expect_after_tick(mut cmds, 1_000_000, gen1)
+
+    handle_msg(mut app, Msg.TogglePlay, mut cmds)
+    assert app.run_mode == .Idle
+    assert app.tick_gen == gen1 + 1
+    assert cmds.len() == 0
+
+    // Stale gen1 while Idle is dropped
+    handle_msg(mut app, Msg.Tick(gen1), mut cmds)
+    assert app.router.total_expansions == 0
+    assert cmds.len() == 0
+
+    // Rapid restart into Playing gets strictly greater tick_gen; gen1 is still dropped
+    handle_msg(mut app, Msg.TogglePlay, mut cmds)
+    let gen3 = app.tick_gen
+    assert gen3 > gen1 + 1
+    expect_after_tick(mut cmds, 33_000_000, gen3)
+
+    handle_msg(mut app, Msg.Tick(gen1), mut cmds)
+    assert app.router.total_expansions == 0
+    assert cmds.len() == 0
+
+    // Switching Playing -> SolvingNet bumps gen again and invalidates gen3
+    handle_msg(mut app, Msg.StepNet, mut cmds)
+    let gen4 = app.tick_gen
+    assert gen4 > gen3
+    expect_after_tick(mut cmds, 1_000_000, gen4)
+
+    handle_msg(mut app, Msg.Tick(gen3), mut cmds)
+    assert app.router.total_expansions == 0
+    assert cmds.len() == 0
+}
+
+test "active-solve cancellation rules and non-interrupting live controls" {
+    let app = loaded_paused_app(wide_inline_pcb(), .Lee)
+    let cmds = ui.Cmds.new<Msg>()
+
+    // 1. Live controls (Zoom, Pan, SetSpeed, overlays) do not interrupt SolvingAll
+    handle_msg(mut app, Msg.SolveAll, mut cmds)
+    let solve_gen = app.tick_gen
+    expect_after_tick(mut cmds, 1_000_000, solve_gen)
+
+    let wf_before = app.show_wavefront
+    let hm_before = app.show_heatmap
+    let ref_before = app.show_ref_tracks
+    let rat_before = app.show_ratsnest
+
+    handle_msg(mut app, Msg.ZoomIn, mut cmds)
+    handle_msg(mut app, Msg.ZoomOut, mut cmds)
+    handle_msg(mut app, Msg.ZoomFit, mut cmds)
+    handle_msg(mut app, Msg.Pan(12.0, -8.0), mut cmds)
+    handle_msg(mut app, Msg.SetSpeed(.Fast), mut cmds)
+    handle_msg(mut app, Msg.ToggleWavefront, mut cmds)
+    handle_msg(mut app, Msg.ToggleHeatmap, mut cmds)
+    handle_msg(mut app, Msg.ToggleRefTracks, mut cmds)
+    handle_msg(mut app, Msg.ToggleRatsnest, mut cmds)
+
+    assert app.run_mode == .SolvingAll { spent: 0 }
+    assert app.tick_gen == solve_gen
+    assert cmds.len() == 0
+    assert app.pan_x == 12.0
+    assert app.pan_y == -8.0
+    assert app.speed == .Fast
+    assert app.show_wavefront == !wf_before
+    assert app.show_heatmap == !hm_before
+    assert app.show_ref_tracks == !ref_before
+    assert app.show_ratsnest == !rat_before
+
+    // 2. Clicking SolveAll ("Stop") while SolvingAll cancels to Idle
+    handle_msg(mut app, Msg.SolveAll, mut cmds)
+    assert app.run_mode == .Idle
+    assert app.tick_gen == solve_gen + 1
+    assert cmds.len() == 0
+
+    // 3. Clicking StepNet again while SolvingNet cancels to Idle
+    handle_msg(mut app, Msg.StepNet, mut cmds)
+    assert app.run_mode is .SolvingNet { .. }
+    let net_gen = app.tick_gen
+    expect_after_tick(mut cmds, 1_000_000, net_gen)
+    handle_msg(mut app, Msg.StepNet, mut cmds)
+    assert app.run_mode == .Idle
+    assert app.tick_gen == net_gen + 1
+
+    // 4. TogglePlay ("Pause") cancels SolvingNet to Idle
+    handle_msg(mut app, Msg.StepNet, mut cmds)
+    assert app.run_mode is .SolvingNet { .. }
+    let _ = cmds.pop()
+    handle_msg(mut app, Msg.TogglePlay, mut cmds)
+    assert app.run_mode == .Idle
+    assert cmds.len() == 0
+
+    // 5. StepMicro cancels active SolveAll to Idle and steps once
+    handle_msg(mut app, Msg.SolveAll, mut cmds)
+    let _ = cmds.pop()
+    handle_msg(mut app, Msg.StepMicro, mut cmds)
+    assert app.run_mode == .Idle
+    assert app.router.total_expansions > 0
+
+    // 6. Reset cancels active SolveAll to Idle and clears router
+    handle_msg(mut app, Msg.SolveAll, mut cmds)
+    let _ = cmds.pop()
+    handle_msg(mut app, Msg.Reset, mut cmds)
+    assert app.run_mode == .Idle
+    assert app.router.total_expansions == 0
+
+    // 7. SelectAlgo cancels active SolveAll to Idle
+    handle_msg(mut app, Msg.SolveAll, mut cmds)
+    let _ = cmds.pop()
+    handle_msg(mut app, Msg.SelectAlgo(.PathFinder), mut cmds)
+    assert app.run_mode == .Idle
+    assert app.router.algo == .PathFinder
+
+    // 8. SelectBoard cancels active SolveAll to Idle
+    handle_msg(mut app, Msg.SolveAll, mut cmds)
+    let _ = cmds.pop()
+    handle_msg(mut app, Msg.SelectBoard(0), mut cmds)
+    assert app.run_mode == .Idle
+    assert app.pending_board == .Some(0)
+}
+
+test "SolvingNet 1M and SolvingAll 50M expansion safety guards halt cleanly" {
+    // 1M safety guard on SolvingNet
+    let net_app = loaded_paused_app(wide_inline_pcb(), .Lee)
+    let cmds = ui.Cmds.new<Msg>()
+    handle_msg(mut net_app, Msg.StepNet, mut cmds)
+    let net_gen = net_app.tick_gen
+    let _ = cmds.pop()
+    net_app.run_mode = .SolvingNet { start_q: 0, start_iter: 1, spent: 999_000 }
+    handle_msg(mut net_app, Msg.Tick(net_gen), mut cmds)
+    assert net_app.router.total_expansions == 1_000
+    assert net_app.run_mode == .Idle
+    assert net_app.tick_gen == net_gen + 1
+    assert cmds.len() == 0
+
+    // 50M safety guard on SolvingAll
+    let all_app = loaded_paused_app(wide_inline_pcb(), .Lee)
+    handle_msg(mut all_app, Msg.SolveAll, mut cmds)
+    let all_gen = all_app.tick_gen
+    let _ = cmds.pop()
+    all_app.run_mode = .SolvingAll { spent: 49_999_000 }
+    handle_msg(mut all_app, Msg.Tick(all_gen), mut cmds)
+    assert all_app.router.total_expansions == 1_000
+    assert all_app.run_mode == .Idle
+    assert all_app.tick_gen == all_gen + 1
+    assert cmds.len() == 0
+}
+
+test "build_board_tris clamps safely inside narrow and tiny canvases" {
+    let app = loaded_paused_app(sample_inline_pcb(), .PathFinder)
+
+    // Non-positive dimensions produce no geometry
+    assert build_board_tris(app, 0.0, 240.0).len() == 0
+    assert build_board_tris(app, 30.0, 0.0).len() == 0
+
+    // Narrow 30x240 canvas (corresponding to 320x240 viewport minus 290px sidebar)
+    let narrow_tris = build_board_tris(app, 30.0, 240.0)
+    assert narrow_tris.len() > 2
+    // First two tris are the background rect [0..30, 0..240]; next two are board substrate inside [0..30, 0..240]
+    let sub0 = narrow_tris[2]
+    let sub1 = narrow_tris[3]
+    let ax0 = std.simd.f32x2.lane(sub0.a, 0)
+    let ay0 = std.simd.f32x2.lane(sub0.a, 1)
+    let bx0 = std.simd.f32x2.lane(sub0.b, 0)
+    let cy1 = std.simd.f32x2.lane(sub1.c, 1)
+    assert ax0 >= 0.0 && ax0 <= 30.0
+    assert bx0 >= 0.0 && bx0 <= 30.0
+    assert ay0 >= 0.0 && ay0 <= 240.0
+    assert cy1 >= 0.0 && cy1 <= 240.0
+
+    // Extreme 1x240 canvas (viewport <= 290px wide) still stays inside [0..1]
+    let tiny_tris = build_board_tris(app, 1.0, 240.0)
+    assert tiny_tris.len() > 2
+    let tiny_sub = tiny_tris[2]
+    let tax = std.simd.f32x2.lane(tiny_sub.a, 0)
+    let tbx = std.simd.f32x2.lane(tiny_sub.b, 0)
+    assert tax >= 0.0 && tax <= 1.0
+    assert tbx >= 0.0 && tbx <= 1.0
+}
+
+fn assert_viewport_lints_clean(move state: AppState, w: f32, h: f32) {
+    let app = CoreTestApp { state: move state }
+    let scene = ui.Scene.open<Msg>(1024, w, h)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = scene.step(app, mut shell, text)
+    assert shell.presented == 1
+    assert shell.quads > 0
+    let findings = ui.lint_layout(scene, ui.LayoutLintConfig {})
+    assert findings.len() == 0
+}
+
+test "headless ui.Scene and ui.lint_layout pass across desktop, floor, and narrow viewports" {
+    // Desktop 1280x820 (Idle)
+    let desk_state = loaded_paused_app(sample_inline_pcb(), .PathFinder)
+    assert_viewport_lints_clean(move desk_state, 1280.0, 820.0)
+
+    // Floor 640x480 (SolvingAll -> shows "Pause" and "Stop")
+    let floor_state = loaded_paused_app(sample_inline_pcb(), .PathFinder)
+    let cmds = ui.Cmds.new<Msg>()
+    handle_msg(mut floor_state, Msg.SolveAll, mut cmds)
+    assert_viewport_lints_clean(move floor_state, 640.0, 480.0)
+
+    // Narrow 320x240 (SolvingNet -> shows "Pause" and highlighted "Net")
+    let narrow_state = loaded_paused_app(sample_inline_pcb(), .PathFinder)
+    handle_msg(mut narrow_state, Msg.StepNet, mut cmds)
+    assert_viewport_lints_clean(move narrow_state, 320.0, 240.0)
+}

@@ -1,0 +1,209 @@
+namespace pcbviz
+
+// Headless UI wrapper implementing ui.App<pcbviz.core.Msg> so we can step ui.Scene and lint layout in tests
+struct TestApp {
+    state: pcbviz.core.AppState
+}
+
+impl ui.App<pcbviz.core.Msg> for TestApp {
+    fn draw(a: TestApp, mut v: ui.View<pcbviz.core.Msg>) {
+        pcbviz.core.draw(a.state, mut v)
+    }
+
+    fn on(mut a: TestApp, msg: pcbviz.core.Msg, mut cmds: ui.Cmds<pcbviz.core.Msg>) {
+        pcbviz.core.handle_msg(mut a.state, move msg, mut cmds)
+    }
+}
+
+fn boot_desktop_app() -> (pcbviz.core.AppState, ui.Cmds<pcbviz.core.Msg>) needs { std.sys.Fs } {
+    let app = pcbviz.core.init_app()
+    let cmds = ui.Cmds.new<pcbviz.core.Msg>()
+    fulfill_pending_board(mut app, mut cmds)
+    (move app, move cmds)
+}
+
+fn drive_active_ticks(mut app: pcbviz.core.AppState, max_ticks: u64) -> u64 {
+    let ticks: u64 = 0
+    while app.run_mode != .Idle && ticks < max_ticks {
+        let tick_cmds = ui.Cmds.new<pcbviz.core.Msg>()
+        pcbviz.core.handle_msg(mut app, pcbviz.core.Msg.Tick(app.tick_gen), mut tick_cmds)
+        ticks += 1
+        if app.run_mode != .Idle {
+            assert tick_cmds.len() == 1
+        }
+    }
+    ticks
+}
+
+test "all listed KiCad fixtures parse cleanly" {
+    provide { std.sys.Host } {
+        let names = pcbviz.core.fixture_names()
+        for name in names {
+            let src = load_board_source_by_name(name)?
+            let b = pcbviz.core.parse_kicad_pcb(name, src)?
+            assert b.pads.len() > 0
+            assert b.nets.len() > 1
+            assert b.bounds.width() > 0.0
+            assert b.bounds.height() > 0.0
+        }
+    }
+}
+
+test "startup loads kick_drum with auto-play enabled and subsequent switches land paused" {
+    provide { std.sys.Host } {
+        let (app, boot_cmds) = boot_desktop_app()
+        assert app.board.name == "kick_drum"
+        assert app.board_idx == pcbviz.core.default_board_idx()
+        assert app.pending_board == .None
+        assert app.run_mode == .Playing
+        assert !app.auto_play_on_load
+        assert boot_cmds.len() == 1
+
+        // Switching to drum_sequencer_riser (index 0) pauses and loads synchronously
+        let cmds = ui.Cmds.new<pcbviz.core.Msg>()
+        pcbviz.core.handle_msg(mut app, pcbviz.core.Msg.SelectBoard(0), mut cmds)
+        assert app.run_mode == .Idle
+        assert app.pending_board == .Some(0)
+        assert app.board.name == "kick_drum"
+
+        fulfill_pending_board(mut app, mut cmds)
+        assert app.board.name == "drum_sequencer_riser"
+        assert app.board_idx == 0
+        assert app.pending_board == .None
+        assert app.run_mode == .Idle
+        assert cmds.len() == 0
+    }
+}
+
+test "step_micro expands wavefront incrementally and grows rendered triangle mesh" {
+    provide { std.sys.Host } {
+        let (app, _) = boot_desktop_app()
+        let tris_initial = pcbviz.core.build_board_tris(app, 960.0, 800.0).len()
+        assert app.router.total_expansions == 0
+        assert app.router.phase == .Searching
+
+        let cmds = ui.Cmds.new<pcbviz.core.Msg>()
+        pcbviz.core.handle_msg(mut app, pcbviz.core.Msg.StepMicro, mut cmds)
+        assert app.router.total_expansions > 0
+        let tris_after_step = pcbviz.core.build_board_tris(app, 960.0, 800.0).len()
+        assert tris_after_step > tris_initial
+    }
+}
+
+test "play schedules timer ticks and routes board to completion" {
+    provide { std.sys.Host } {
+        let (app, _) = boot_desktop_app()
+        let cmds = ui.Cmds.new<pcbviz.core.Msg>()
+        // Switch to drum_sequencer_riser (index 0) for fast full-tick completion
+        pcbviz.core.handle_msg(mut app, pcbviz.core.Msg.SelectBoard(0), mut cmds)
+        fulfill_pending_board(mut app, mut cmds)
+        assert app.run_mode == .Idle
+
+        pcbviz.core.handle_msg(mut app, pcbviz.core.Msg.TogglePlay, mut cmds)
+        assert app.run_mode == .Playing
+        assert cmds.len() == 1
+
+        // Drive Tick messages until solved
+        let _ = drive_active_ticks(mut app, 2000)
+        assert app.run_mode == .Idle
+        assert app.router.phase == .Done
+        assert app.router.routed_count == app.router.conns.len()
+        assert app.router.overuse_cells == 0
+    }
+}
+
+test "switching boards and algorithms resets router cleanly" {
+    provide { std.sys.Host } {
+        let (app, _) = boot_desktop_app()
+        let cmds = ui.Cmds.new<pcbviz.core.Msg>()
+
+        // Switch to drum_sequencer_riser (index 0)
+        pcbviz.core.handle_msg(mut app, pcbviz.core.Msg.SelectBoard(0), mut cmds)
+        fulfill_pending_board(mut app, mut cmds)
+        assert app.board.name == "drum_sequencer_riser"
+        assert app.board.pads.len() > 10
+        assert app.router.conns.len() > 3
+
+        // Solve with A*
+        pcbviz.core.handle_msg(mut app, pcbviz.core.Msg.SelectAlgo(.AStar), mut cmds)
+        assert app.router.algo == .AStar
+        pcbviz.core.handle_msg(mut app, pcbviz.core.Msg.SolveAll, mut cmds)
+        assert app.run_mode is .SolvingAll { .. }
+        let _ = drive_active_ticks(mut app, 500)
+        assert app.run_mode == .Idle
+        assert app.router.routed_count > 0
+        assert app.router.total_wirelength_mm > 0.0
+
+        // Reset clears routed tracks
+        pcbviz.core.handle_msg(mut app, pcbviz.core.Msg.Reset, mut cmds)
+        assert app.router.routed_count == 0
+        assert app.router.total_expansions == 0
+    }
+}
+
+test "headless UI scene renders frames and dispatches interactions cleanly" {
+    provide { std.sys.Host } {
+        let (state, _) = boot_desktop_app()
+        let app = TestApp { state: move state }
+        let scene = ui.Scene.open<pcbviz.core.Msg>(1024, 1280.0, 820.0)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+
+        // Render initial frame
+        let _ = scene.step(app, mut shell, text)
+        assert shell.presented == 1
+        assert shell.quads > 0
+        assert shell.hits > 10
+
+        // Check layout lint findings (ensure no dropped geometry, overlaps, or zero-size hits)
+        let findings = ui.lint_layout(scene, ui.LayoutLintConfig {})
+        assert findings.len() == 0
+
+        // Dispatch StepMicro through ui.dispatch and re-render
+        ui.dispatch(mut scene, mut app, pcbviz.core.Msg.StepMicro)
+        let _ = scene.step(app, mut shell, text)
+        assert app.state.router.total_expansions > 0
+        assert shell.presented >= 2
+
+        // Dispatch SolveAll through ui.dispatch, drive chunked ticks, and re-render
+        ui.dispatch(mut scene, mut app, pcbviz.core.Msg.SolveAll)
+        assert app.state.run_mode is .SolvingAll { .. }
+        let ticks: u64 = 0
+        while app.state.run_mode != .Idle && ticks < 2000 {
+            ui.dispatch(mut scene, mut app, pcbviz.core.Msg.Tick(app.state.tick_gen))
+            ticks += 1
+        }
+        let _ = scene.step(app, mut shell, text)
+        assert app.state.run_mode == .Idle
+        assert app.state.router.phase == .Done
+        assert app.state.router.routed_count == app.state.router.conns.len()
+    }
+}
+
+test "routed boards render round vias and pads with true-scale traces" {
+    provide { std.sys.Host } {
+        let (app, _) = boot_desktop_app()
+        let cmds = ui.Cmds.new<pcbviz.core.Msg>()
+        // Switch to envelope_follower (index 1) which has circle/oval/roundrect/rect pads and routed vias
+        pcbviz.core.handle_msg(mut app, pcbviz.core.Msg.SelectBoard(1), mut cmds)
+        fulfill_pending_board(mut app, mut cmds)
+        assert app.board.name == "envelope_follower"
+        assert app.board.edge_lines.len() == 4
+        assert app.board.keepouts.len() > 0
+
+        let tris_before = pcbviz.core.build_board_tris(app, 960.0, 800.0).len()
+        pcbviz.core.handle_msg(mut app, pcbviz.core.Msg.SolveAll, mut cmds)
+        assert app.run_mode is .SolvingAll { .. }
+        let _ = drive_active_ticks(mut app, 2000)
+        assert app.run_mode == .Idle
+        assert app.router.phase == .Done
+        assert app.router.total_vias > 0
+        let tris_after = pcbviz.core.build_board_tris(app, 960.0, 800.0).len()
+        assert tris_after > tris_before
+
+        // Toggling reference PCB adds ref tracks and circular ref vias
+        pcbviz.core.handle_msg(mut app, pcbviz.core.Msg.ToggleRefTracks, mut cmds)
+        let tris_with_ref = pcbviz.core.build_board_tris(app, 960.0, 800.0).len()
+        assert tris_with_ref > tris_after
+    }
+}

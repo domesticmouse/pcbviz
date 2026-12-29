@@ -1,0 +1,245 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  web-and-checks:
+    name: Web, Checks & Tests (Linux)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Parse pinned Blood toolchain from workspace.blood
+        id: toolchain
+        run: |
+          VER="$(awk '/^[[:space:]]*toolchain:[[:space:]]*"/ { sub(/^[[:space:]]*toolchain:[[:space:]]*"/, ""); sub(/".*$/, ""); print; exit }' workspace.blood)"
+          if [ -z "$VER" ]; then
+            echo "error: failed to parse toolchain version from workspace.blood" >&2
+            exit 1
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Install lld (wasm-ld)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -yqq --no-install-recommends lld
+
+      - name: Cache Blood toolchain
+        id: cache-blood-toolchain
+        uses: actions/cache@v6
+        with:
+          path: ~/.blood
+          key: blood-toolchain-${{ steps.toolchain.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install Blood ${{ steps.toolchain.outputs.version }}
+        if: steps.cache-blood-toolchain.outputs.cache-hit != 'true'
+        env:
+          BLOOD_VERSION: ${{ steps.toolchain.outputs.version }}
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/install-blood.sh
+          sh /tmp/install-blood.sh --version "${BLOOD_VERSION}"
+
+      - name: Configure Blood environment
+        run: |
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          echo "BLOOD_CACHE_DIR=$HOME/.cache/blood" >> "$GITHUB_ENV"
+
+      - name: Cache Blood packages and build cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/blood
+          key: blood-cache-${{ steps.toolchain.outputs.version }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-cache-${{ steps.toolchain.outputs.version }}-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Verify toolchain
+        run: |
+          blood --version
+          clang --version | head -1
+          wasm-ld --version | head -1
+
+      - name: Fetch locked Blood packages
+        run: blood pkg fetch
+
+      - name: Check and lint workspace
+        run: |
+          blood check --frozen
+          blood lint --frozen
+          blood lint --dead --frozen
+
+      - name: Run Blood tests (dev, release, seeded)
+        run: |
+          blood test --frozen
+          blood test --release --skip-tag fuzz --frozen
+          blood test --tag seeded --seeds 0:64 --frozen
+
+      - name: Build headless Linux desktop binary
+        run: blood build pcbviz.main --frozen -o /tmp/pcbviz
+
+      - name: Build and stage WASM web bundle
+        run: ./web/build.sh
+
+      - name: Cache Playwright browsers
+        id: cache-playwright
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('web/smoke/package-lock.json') }}
+
+      - name: Install Playwright smoke dependencies
+        working-directory: web/smoke
+        run: |
+          node --version
+          npm --version
+          npm ci
+          npx playwright install-deps chromium
+
+      - name: Install Playwright Chromium browser
+        if: steps.cache-playwright.outputs.cache-hit != 'true'
+        working-directory: web/smoke
+        run: npx playwright install chromium
+
+      - name: Run Playwright web smoke tests
+        working-directory: web/smoke
+        run: npm test
+
+      - name: Upload Pages artifact
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: dist
+
+  desktop-macos:
+    name: Desktop Build & Tests (macOS)
+    runs-on: macos-15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Parse pinned Blood toolchain from workspace.blood
+        id: toolchain
+        run: |
+          VER="$(awk '/^[[:space:]]*toolchain:[[:space:]]*"/ { sub(/^[[:space:]]*toolchain:[[:space:]]*"/, ""); sub(/".*$/, ""); print; exit }' workspace.blood)"
+          if [ -z "$VER" ]; then
+            echo "error: failed to parse toolchain version from workspace.blood" >&2
+            exit 1
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Blood toolchain
+        id: cache-blood-toolchain
+        uses: actions/cache@v6
+        with:
+          path: ~/.blood
+          key: blood-toolchain-${{ steps.toolchain.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install Blood ${{ steps.toolchain.outputs.version }}
+        if: steps.cache-blood-toolchain.outputs.cache-hit != 'true'
+        env:
+          BLOOD_VERSION: ${{ steps.toolchain.outputs.version }}
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/install-blood.sh
+          sh /tmp/install-blood.sh --version "${BLOOD_VERSION}"
+
+      - name: Configure Blood environment
+        run: |
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          echo "BLOOD_CACHE_DIR=$HOME/.cache/blood" >> "$GITHUB_ENV"
+
+      - name: Cache Blood packages and build cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/blood
+          key: blood-cache-${{ steps.toolchain.outputs.version }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-cache-${{ steps.toolchain.outputs.version }}-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Verify toolchain
+        run: blood --version
+
+      - name: Fetch locked Blood packages
+        run: blood pkg fetch
+
+      - name: Test and build macOS desktop binary
+        run: |
+          blood test --frozen
+          blood build pcbviz.main --frozen -o /tmp/pcbviz
+
+  deploy:
+    name: Deploy to GitHub Pages
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: [web-and-checks, desktop-macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Configure Pages
+        uses: actions/configure-pages@v6
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
+
+      - name: Verify deployed Pages bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE_URL="https://domesticmouse.github.io/pcbviz"
+
+          check_asset() {
+            local url="$1"
+            local expected_ct="$2"
+            local tmp_body="/tmp/pages-check-body"
+            local meta status size ct ct_lc
+
+            for attempt in 1 2 3 4 5 6; do
+              rm -f "$tmp_body"
+              if meta="$(curl -fsSL -o "$tmp_body" -w '%{http_code}\t%{size_download}\t%{content_type}' "$url" 2>/dev/null)"; then
+                IFS=$'\t' read -r status size ct <<< "$meta"
+                ct_lc="$(printf '%s' "$ct" | tr '[:upper:]' '[:lower:]')"
+                if [ "$status" = "200" ] && [ "${size:-0}" -gt 0 ] && { [ -z "$expected_ct" ] || [[ "$ct_lc" == *"$expected_ct"* ]]; }; then
+                  echo "OK ($attempt/6): $url [HTTP $status, ${size} B, Content-Type: $ct]"
+                  return 0
+                fi
+                echo "Attempt $attempt/6 mismatch for $url: HTTP=$status size=$size Content-Type=$ct (expected: ${expected_ct:-any})"
+              else
+                echo "Attempt $attempt/6 curl failed for $url"
+              fi
+              if [ "$attempt" -lt 6 ]; then
+                sleep 10
+              fi
+            done
+            echo "ERROR: post-deploy check failed for $url after 6 attempts" >&2
+            return 1
+          }
+
+          check_asset "$BASE_URL/" "text/html"
+          check_asset "$BASE_URL/surface.wasm" "application/wasm"
+          check_asset "$BASE_URL/host.js" "javascript"
+          check_asset "$BASE_URL/render.js" "javascript"
+          check_asset "$BASE_URL/ui.wgsl" ""
+          check_asset "$BASE_URL/fixtures/kicad/kick_drum.kicad_pcb.gz" ""

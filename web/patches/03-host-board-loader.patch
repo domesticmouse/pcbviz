@@ -1,0 +1,238 @@
+--- a/host.js
++++ b/host.js
+@@ -199,6 +199,75 @@
+ const press = A11Y_ACT.press, focus = A11Y_ACT.focus
+ const el = id => document.getElementById(id)
+ const setText = (id, text) => { const n = el(id); if (n) n.textContent = text }
++
++function hideSplash() {
++  const splash = el('splash')
++  if (splash) splash.hidden = true
++}
++
++function resetSplash(message = 'Loading KiCad board...') {
++  const splash = el('splash')
++  if (!splash) return
++  splash.hidden = false
++  const msg = el('splash-msg')
++  if (msg) {
++    msg.hidden = false
++    msg.textContent = message
++  }
++  const errEl = el('splash-error')
++  if (errEl) {
++    errEl.hidden = true
++    errEl.textContent = ''
++  }
++  const retryBtn = el('splash-retry')
++  if (retryBtn) {
++    retryBtn.hidden = true
++    retryBtn.onclick = null
++  }
++}
++
++function showSplashError(message, onRetry = null) {
++  const splash = el('splash')
++  if (!splash) return
++  splash.hidden = false
++  const msg = el('splash-msg')
++  if (msg) msg.hidden = true
++  const errEl = el('splash-error')
++  if (errEl) {
++    errEl.hidden = false
++    errEl.textContent = message
++  }
++  const retryBtn = el('splash-retry')
++  if (retryBtn) {
++    retryBtn.hidden = !onRetry
++    retryBtn.onclick = onRetry
++  }
++}
++
++async function fetchBoardBytes(url, signal) {
++  const res = await fetch(url, { signal })
++  if (!res.ok) throw Error(`HTTP ${res.status}`)
++  const raw = new Uint8Array(await res.arrayBuffer())
++  if (signal.aborted) {
++    const abortErr = Error('Aborted')
++    abortErr.name = 'AbortError'
++    throw abortErr
++  }
++  if (raw.length >= 2 && raw[0] === 0x1f && raw[1] === 0x8b) {
++    if (typeof DecompressionStream !== 'function') {
++      throw Error('Browser lacks DecompressionStream(gzip)')
++    }
++    const stream = new Response(raw).body.pipeThrough(new DecompressionStream('gzip'))
++    const decompressed = new Uint8Array(await new Response(stream).arrayBuffer())
++    if (signal.aborted) {
++      const abortErr = Error('Aborted')
++      abortErr.name = 'AbortError'
++      throw abortErr
++    }
++    return decompressed
++  }
++  return raw
++}
+ const posFinite = v => Number.isFinite(v) && v > 0 ? v : 0
+ const clampI32 = v => v > 0x7fffffff ? 0x7fffffff : v < -0x80000000 ? -0x80000000 : (Math.round(v) || 0)
+ const isInputElement = node => !!node && (typeof HTMLInputElement !== 'undefined' ? node instanceof HTMLInputElement : node.tagName === 'INPUT')
+@@ -871,6 +940,9 @@
+   let scale = 1, serial = 0, sendSeq = 0, raf = 0, timer = 0, pointer = null, pointerCaptured = false
+   let detachWindowPointer = null, observer = null, sync = null, tornDown = false
+   let lastInputWasPointer = false, lastFrame = null, lastStepNow = 0
++  const boardCache = new Map()
++  let boardReqSeq = 0, activeBoardIdx = -1, activeBoardController = null
++  let initialBoardLoaded = false, lastInitialBoardIdx = -1
+   let showShapes = el('back-toggle')?.checked !== false, showLabels = el('labels-toggle')?.checked !== false, lastInterleaved = false
+   function applyShapesVis() {
+     const vis = showShapes ? 'visible' : 'hidden'
+@@ -938,9 +1010,117 @@
+     } catch {}
+   }
+ 
++  function abortBoardFetch() {
++    boardReqSeq++
++    if (activeBoardController) {
++      activeBoardController.abort()
++      activeBoardController = null
++    }
++    activeBoardIdx = -1
++  }
++
++  function retryInitialLoad() {
++    if (tornDown || ui.dead || lastInitialBoardIdx < 0) return
++    const name = ui.readBoardName?.(lastInitialBoardIdx) || 'board'
++    resetSplash(`Loading ${name}...`)
++    requestBoardLoad(lastInitialBoardIdx)
++  }
++
++  function requestBoardLoad(idx) {
++    if (tornDown || ui.dead || idx < 0) return
++    if (!initialBoardLoaded) lastInitialBoardIdx = idx
++    if (activeBoardController && activeBoardIdx === idx) return
++    abortBoardFetch()
++    const seq = boardReqSeq
++    const cached = boardCache.get(idx)
++    if (cached) {
++      let ok = false
++      try {
++        ok = ui.loadBoardSource?.(idx, cached) ?? false
++      } catch (err) {
++        failRuntime(err)
++        return
++      }
++      if (ok) {
++        if (!initialBoardLoaded) {
++          initialBoardLoaded = true
++          hideSplash()
++        }
++      } else if (!initialBoardLoaded) {
++        const name = ui.readBoardName?.(idx) || 'board'
++        showSplashError(`Failed to parse ${name}`, retryInitialLoad)
++      }
++      send()
++      return
++    }
++    const name = ui.readBoardName?.(idx) ?? ''
++    if (!name) {
++      try {
++        ui.loadBoardError?.('unknown board')
++      } catch (err) {
++        failRuntime(err)
++        return
++      }
++      if (!initialBoardLoaded) showSplashError('Failed to load board: unknown board', retryInitialLoad)
++      send()
++      return
++    }
++    const controller = new AbortController()
++    activeBoardController = controller
++    activeBoardIdx = idx
++    const url = `./fixtures/kicad/${encodeURIComponent(name)}.kicad_pcb.gz`
++    fetchBoardBytes(url, controller.signal).then(bytes => {
++      if (tornDown || ui.dead || seq !== boardReqSeq) return
++      activeBoardController = null
++      activeBoardIdx = -1
++      let ok = false
++      try {
++        ok = ui.loadBoardSource?.(idx, bytes) ?? false
++      } catch (err) {
++        failRuntime(err)
++        return
++      }
++      if (ok) {
++        boardCache.set(idx, bytes)
++        if (!initialBoardLoaded) {
++          initialBoardLoaded = true
++          hideSplash()
++        }
++      } else if (!initialBoardLoaded) {
++        showSplashError(`Failed to parse ${name}`, retryInitialLoad)
++      }
++      send()
++    }, err => {
++      if (tornDown || ui.dead || seq !== boardReqSeq) return
++      if (err?.name === 'AbortError' || controller.signal.aborted) return
++      activeBoardController = null
++      activeBoardIdx = -1
++      const reason = err?.message ?? String(err)
++      try {
++        ui.loadBoardError?.(reason)
++      } catch (loadErr) {
++        failRuntime(loadErr)
++        return
++      }
++      if (!initialBoardLoaded) {
++        showSplashError(`Failed to load ${name}: ${reason}`, retryInitialLoad)
++      }
++      send()
++    })
++  }
++
++  function pollPendingBoard() {
++    if (tornDown || ui.dead) return
++    const idx = ui.takePendingBoard?.() ?? -1
++    if (idx < 0) return
++    if (activeBoardController && activeBoardIdx === idx) return
++    requestBoardLoad(idx)
++  }
++
+   function teardown() {
+     if (tornDown) return
+     tornDown = true
++    abortBoardFetch()
+     lastFrame = null
+     lastInterleaved = false
+     releasePointer()
+@@ -999,7 +1179,8 @@
+       const waitMs = clampTimeoutMs(frame.wakeup.deadline - performance.now())
+       timer = setTimeout(() => { timer = 0; send() }, waitMs)
+     }
+-    return frame
++    pollPendingBoard()
++    return lastFrame ?? frame
+   }
+ 
+   function repaintIfInterleaved() {
+@@ -1259,12 +1440,20 @@
+ }
+ 
+ function fail(err) {
++  const message = err?.message ?? String(err)
+   setText('status', 'Preview unavailable')
+   const errEl = el('error')
+   if (errEl) {
+     errEl.hidden = false
+-    errEl.textContent = err?.message ?? String(err)
++    errEl.textContent = message
+   }
++  const splash = el('splash')
++  if (splash && !splash.hidden) {
++    showSplashError(`Failed to initialize: ${message}`, () => {
++      resetSplash('Retrying...')
++      start().catch(fail)
++    })
++  }
+ }
+ 
+ if (typeof document !== 'undefined' && document.getElementById('surface')) {
