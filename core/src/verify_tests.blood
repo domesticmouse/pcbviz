@@ -629,17 +629,11 @@ fn build_synth_board(spec: SynthBoardSpec) -> Board {
         EdgeLine { x1: 0.0, y1: bh, x2: 0.0, y2: 0.0 }
     ]
 
-    let keepouts: Vec<KeepoutRect> = []
+    let keepouts: Vec<Keepout> = []
     if spec.has_keepout {
         let kx = spec.ko_gx.to_f64() * pitch
         let ky = spec.ko_gy.to_f64() * pitch
-        keepouts.push(KeepoutRect {
-            min_x: kx
-            min_y: ky
-            max_x: kx + pitch
-            max_y: ky + pitch
-            layer_mask: 1
-        })
+        keepouts.push(Keepout.from_rect(kx, ky, kx + pitch, ky + pitch, 1))
     }
 
     Board {
@@ -784,7 +778,7 @@ fn make_mutation_fixture_board() -> Board {
         edge_circles: []
         keepouts: [
             // Keepout on F.Cu covering cell (5, 1)
-            KeepoutRect { min_x: 5.0 * pitch, min_y: 1.0 * pitch, max_x: 6.0 * pitch, max_y: 2.0 * pitch, layer_mask: 1 }
+            Keepout.from_rect(5.0 * pitch, 1.0 * pitch, 6.0 * pitch, 2.0 * pitch, 1)
         ]
         ref_tracks: []
         ref_vias: []

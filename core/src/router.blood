@@ -371,19 +371,28 @@ pub fn init_router(b: Board, algo: Algo) -> RouterState {
     let blocked = Vec.filled<u8>(total, 0)
     let pad_net = Vec.filled<u64>(total, 0)
 
-    // Rasterize keepouts
+    // Rasterize keepouts (AABB-prefiltered ray-casting point-in-polygon on cell centers)
     for ko in b.keepouts {
-        let x0 = world_to_grid(ko.min_x, origin_x, pitch, cols)
-        let x1 = world_to_grid(ko.max_x, origin_x, pitch, cols)
-        let y0 = world_to_grid(ko.min_y, origin_y, pitch, rows)
-        let y1 = world_to_grid(ko.max_y, origin_y, pitch, rows)
-        for l in 0..layers {
-            if (ko.layer_mask & (1u32 << l.to_u32())) != 0 {
-                for y in y0..=y1 {
-                    for x in x0..=x1 {
-                        let wx = origin_x + (x.to_f64() + 0.5) * pitch
-                        let wy = origin_y + (y.to_f64() + 0.5) * pitch
-                        if wx >= ko.min_x && wx <= ko.max_x && wy >= ko.min_y && wy <= ko.max_y {
+        if ko.pts.len() < 3 {
+            continue
+        }
+        let x0 = world_to_grid(ko.bounds.min_x, origin_x, pitch, cols)
+        let x1 = world_to_grid(ko.bounds.max_x, origin_x, pitch, cols)
+        let y0 = world_to_grid(ko.bounds.min_y, origin_y, pitch, rows)
+        let y1 = world_to_grid(ko.bounds.max_y, origin_y, pitch, rows)
+        for y in y0..=y1 {
+            let wy = origin_y + (y.to_f64() + 0.5) * pitch
+            if wy < ko.bounds.min_y || wy > ko.bounds.max_y {
+                continue
+            }
+            for x in x0..=x1 {
+                let wx = origin_x + (x.to_f64() + 0.5) * pitch
+                if wx < ko.bounds.min_x || wx > ko.bounds.max_x {
+                    continue
+                }
+                if point_in_polygon(ko.pts, wx, wy) {
+                    for l in 0..layers {
+                        if (ko.layer_mask & (1u32 << l.to_u32())) != 0 {
                             blocked[cell_idx(cols, rows, l, x, y)] = 1
                         }
                     }
@@ -392,22 +401,25 @@ pub fn init_router(b: Board, algo: Algo) -> RouterState {
         }
     }
 
-    // Rasterize circular cutouts (Edge.Cuts circles)
-    for c in b.edge_circles {
-        let x0 = world_to_grid(c.cx - c.r, origin_x, pitch, cols)
-        let x1 = world_to_grid(c.cx + c.r, origin_x, pitch, cols)
-        let y0 = world_to_grid(c.cy - c.r, origin_y, pitch, rows)
-        let y1 = world_to_grid(c.cy + c.r, origin_y, pitch, rows)
-        let r2 = (c.r + pitch * 0.4) * (c.r + pitch * 0.4)
-        for y in y0..=y1 {
-            for x in x0..=x1 {
-                let wx = origin_x + (x.to_f64() + 0.5) * pitch
-                let wy = origin_y + (y.to_f64() + 0.5) * pitch
-                let dx = wx - c.cx
-                let dy = wy - c.cy
-                if dx * dx + dy * dy <= r2 {
-                    for l in 0..layers {
-                        blocked[cell_idx(cols, rows, l, x, y)] = 1
+    // Rasterize circular cutouts (Edge.Cuts circles) only when an outer outline exists;
+    // a circular board defined solely by an Edge.Cuts circle must not be blocked solid.
+    if b.edge_lines.len() > 0 {
+        for c in b.edge_circles {
+            let x0 = world_to_grid(c.cx - c.r, origin_x, pitch, cols)
+            let x1 = world_to_grid(c.cx + c.r, origin_x, pitch, cols)
+            let y0 = world_to_grid(c.cy - c.r, origin_y, pitch, rows)
+            let y1 = world_to_grid(c.cy + c.r, origin_y, pitch, rows)
+            let r2 = (c.r + pitch * 0.4) * (c.r + pitch * 0.4)
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let wx = origin_x + (x.to_f64() + 0.5) * pitch
+                    let wy = origin_y + (y.to_f64() + 0.5) * pitch
+                    let dx = wx - c.cx
+                    let dy = wy - c.cy
+                    if dx * dx + dy * dy <= r2 {
+                        for l in 0..layers {
+                            blocked[cell_idx(cols, rows, l, x, y)] = 1
+                        }
                     }
                 }
             }

@@ -11,6 +11,22 @@ pub struct Bounds {
 pub fn Bounds.width(b: Bounds) -> f64 { b.max_x - b.min_x }
 pub fn Bounds.height(b: Bounds) -> f64 { b.max_y - b.min_y }
 
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub x: f64
+    pub y: f64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Tri2D {
+    pub ax: f64
+    pub ay: f64
+    pub bx: f64
+    pub by: f64
+    pub cx: f64
+    pub cy: f64
+}
+
 @derive(Show)
 pub struct Net {
     pub id: u64
@@ -56,12 +72,11 @@ pub struct EdgeCircle {
     pub r: f64
 }
 
-@derive(Copy, Show)
-pub struct KeepoutRect {
-    pub min_x: f64
-    pub min_y: f64
-    pub max_x: f64
-    pub max_y: f64
+@derive(Show)
+pub struct Keepout {
+    pub pts: Vec<Point>
+    pub bounds: Bounds
+    pub tris: Vec<Tri2D>
     pub layer_mask: u32
 }
 
@@ -92,7 +107,7 @@ pub struct Board {
     pub pads: Vec<Pad>
     pub edge_lines: Vec<EdgeLine>
     pub edge_circles: Vec<EdgeCircle>
-    pub keepouts: Vec<KeepoutRect>
+    pub keepouts: Vec<Keepout>
     pub ref_tracks: Vec<TrackSeg>
     pub ref_vias: Vec<Via>
     pub bounds: Bounds
@@ -102,8 +117,324 @@ pub fn Board.layer_count(b: Board) -> u64 {
     if b.copper_layers.len() > 0 { b.copper_layers.len() } else { 2 }
 }
 
-fn parse_f64_or(s: str, fallback: f64) -> f64 {
-    std.num.parse_f64(s) ?? fallback
+fn cross2d(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> f64 {
+    (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+}
+
+fn signed_area2(pts: Vec<Point>) -> f64 {
+    let n = pts.len()
+    if n < 3 {
+        return 0.0
+    }
+    let sum = 0.0
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        sum += a.x * b.y - b.x * a.y
+    }
+    sum
+}
+
+fn orient_sign(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> i64 {
+    let v = cross2d(ax, ay, bx, by, cx, cy)
+    if v > 1e-12 {
+        1
+    } else if v < -1e-12 {
+        -1
+    } else {
+        0
+    }
+}
+
+fn segments_properly_intersect(a: Point, b: Point, c: Point, d: Point) -> bool {
+    let o1 = orient_sign(a.x, a.y, b.x, b.y, c.x, c.y)
+    let o2 = orient_sign(a.x, a.y, b.x, b.y, d.x, d.y)
+    let o3 = orient_sign(c.x, c.y, d.x, d.y, a.x, a.y)
+    let o4 = orient_sign(c.x, c.y, d.x, d.y, b.x, b.y)
+    o1 * o2 < 0 && o3 * o4 < 0
+}
+
+fn polygon_self_intersects(pts: Vec<Point>) -> bool {
+    let n = pts.len()
+    if n < 4 || n > 256 {
+        return false
+    }
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        let j = i + 2
+        while j < n {
+            if !(i == 0 && j == n - 1) {
+                let c = pts[j]
+                let d = pts[(j + 1) % n]
+                if segments_properly_intersect(a, b, c, d) {
+                    return true
+                }
+            }
+            j += 1
+        }
+    }
+    false
+}
+
+fn point_in_tri_pos(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> bool {
+    let c1 = cross2d(ax, ay, bx, by, px, py)
+    let c2 = cross2d(bx, by, cx, cy, px, py)
+    let c3 = cross2d(cx, cy, ax, ay, px, py)
+    c1 >= -1e-12 && c2 >= -1e-12 && c3 >= -1e-12
+}
+
+fn remove_u64_at(mut v: Vec<u64>, idx: u64) {
+    let n = v.len()
+    if idx >= n {
+        return
+    }
+    let i = idx
+    while i + 1 < n {
+        v[i] = v[i + 1]
+        i += 1
+    }
+    let _ = v.pop() catch { NotFound { .. } => 0 }
+}
+
+fn aabb_fallback_tris(bounds: Bounds) -> Vec<Tri2D> {
+    let out: Vec<Tri2D> = []
+    if bounds.max_x > bounds.min_x && bounds.max_y > bounds.min_y {
+        out.push(Tri2D {
+            ax: bounds.min_x
+            ay: bounds.min_y
+            bx: bounds.max_x
+            by: bounds.min_y
+            cx: bounds.max_x
+            cy: bounds.max_y
+        })
+        out.push(Tri2D {
+            ax: bounds.min_x
+            ay: bounds.min_y
+            bx: bounds.max_x
+            by: bounds.max_y
+            cx: bounds.min_x
+            cy: bounds.max_y
+        })
+    }
+    out
+}
+
+fn triangulate_polygon(pts: Vec<Point>, bounds: Bounds) -> Vec<Tri2D> {
+    // Deduplicate consecutive identical vertices (and closing vertex equal to first)
+    let verts: Vec<Point> = []
+    for p in pts {
+        if verts.len() == 0 {
+            verts.push(p)
+        } else {
+            let prev = verts[verts.len() - 1]
+            if (p.x - prev.x).abs() > 1e-12 || (p.y - prev.y).abs() > 1e-12 {
+                verts.push(p)
+            }
+        }
+    }
+    while verts.len() >= 2 {
+        let first = verts[0]
+        let last = verts[verts.len() - 1]
+        if (last.x - first.x).abs() <= 1e-12 && (last.y - first.y).abs() <= 1e-12 {
+            let _ = verts.pop() catch { NotFound { .. } => first }
+        } else {
+            break
+        }
+    }
+    if verts.len() < 3 {
+        return aabb_fallback_tris(bounds)
+    }
+
+    let area2 = signed_area2(verts)
+    if !area2.is_finite() || area2.abs() <= 1e-12 {
+        return aabb_fallback_tris(bounds)
+    }
+    if area2 < 0.0 {
+        let lo: u64 = 0
+        let hi = verts.len() - 1
+        while lo < hi {
+            let tmp = verts[lo]
+            verts[lo] = verts[hi]
+            verts[hi] = tmp
+            lo += 1
+            hi -= 1
+        }
+    }
+    if polygon_self_intersects(verts) {
+        return aabb_fallback_tris(bounds)
+    }
+
+    let idxs: Vec<u64> = []
+    for i in 0..verts.len() {
+        idxs.push(i)
+    }
+    let tris: Vec<Tri2D> = []
+    while idxs.len() > 3 {
+        let m = idxs.len()
+        let clipped = for i in 0..m {
+            let prev_i = if i == 0 { m - 1 } else { i - 1 }
+            let next_i = (i + 1) % m
+            let a = verts[idxs[prev_i]]
+            let b = verts[idxs[i]]
+            let c = verts[idxs[next_i]]
+            if cross2d(a.x, a.y, b.x, b.y, c.x, c.y) <= 1e-12 {
+                continue
+            }
+            let has_inside = for k in 0..m {
+                if k == prev_i || k == i || k == next_i {
+                    continue
+                }
+                let p = verts[idxs[k]]
+                if point_in_tri_pos(p.x, p.y, a.x, a.y, b.x, b.y, c.x, c.y) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !has_inside {
+                tris.push(Tri2D {
+                    ax: a.x
+                    ay: a.y
+                    bx: b.x
+                    by: b.y
+                    cx: c.x
+                    cy: c.y
+                })
+                remove_u64_at(mut idxs, i)
+                break true
+            }
+        } else {
+            false
+        }
+        if !clipped {
+            // Drop a collinear vertex if one exists so ear-clipping can continue
+            let dropped = for i in 0..m {
+                let prev_i = if i == 0 { m - 1 } else { i - 1 }
+                let next_i = (i + 1) % m
+                let a = verts[idxs[prev_i]]
+                let b = verts[idxs[i]]
+                let c = verts[idxs[next_i]]
+                if cross2d(a.x, a.y, b.x, b.y, c.x, c.y).abs() <= 1e-12 {
+                    remove_u64_at(mut idxs, i)
+                    break true
+                }
+            } else {
+                false
+            }
+            if !dropped {
+                return aabb_fallback_tris(bounds)
+            }
+        }
+    }
+    if idxs.len() == 3 {
+        let a = verts[idxs[0]]
+        let b = verts[idxs[1]]
+        let c = verts[idxs[2]]
+        if cross2d(a.x, a.y, b.x, b.y, c.x, c.y) > 1e-12 {
+            tris.push(Tri2D {
+                ax: a.x
+                ay: a.y
+                bx: b.x
+                by: b.y
+                cx: c.x
+                cy: c.y
+            })
+        }
+    }
+    if tris.len() == 0 {
+        return aabb_fallback_tris(bounds)
+    }
+    tris
+}
+
+pub fn Keepout.from_polygon(move pts: Vec<Point>, layer_mask: u32) -> Option<Keepout> {
+    if pts.len() < 3 {
+        return .None
+    }
+    let p0 = pts[0]
+    if !p0.x.is_finite() || !p0.y.is_finite() {
+        return .None
+    }
+    let min_x = p0.x
+    let max_x = p0.x
+    let min_y = p0.y
+    let max_y = p0.y
+    for i in 1..pts.len() {
+        let p = pts[i]
+        if !p.x.is_finite() || !p.y.is_finite() {
+            return .None
+        }
+        if p.x < min_x { min_x = p.x }
+        if p.x > max_x { max_x = p.x }
+        if p.y < min_y { min_y = p.y }
+        if p.y > max_y { max_y = p.y }
+    }
+    let bounds = Bounds { min_x, min_y, max_x, max_y }
+    if !bounds.width().is_finite() || !bounds.height().is_finite() {
+        return .None
+    }
+    let tris = triangulate_polygon(pts, bounds)
+    .Some(Keepout {
+        pts: move pts
+        bounds
+        tris: move tris
+        layer_mask
+    })
+}
+
+pub fn Keepout.from_rect(min_x: f64, min_y: f64, max_x: f64, max_y: f64, layer_mask: u32) -> Keepout {
+    let pts: Vec<Point> = [
+        Point { x: min_x, y: min_y },
+        Point { x: max_x, y: min_y },
+        Point { x: max_x, y: max_y },
+        Point { x: min_x, y: max_y }
+    ]
+    let bounds = Bounds { min_x, min_y, max_x, max_y }
+    let tris = aabb_fallback_tris(bounds)
+    Keepout {
+        pts: move pts
+        bounds
+        tris: move tris
+        layer_mask
+    }
+}
+
+pub fn point_in_polygon(pts: Vec<Point>, px: f64, py: f64) -> bool {
+    let n = pts.len()
+    if n < 3 {
+        return false
+    }
+    let inside = false
+    let j = n - 1
+    for i in 0..n {
+        let xi = pts[i].x
+        let yi = pts[i].y
+        let xj = pts[j].x
+        let yj = pts[j].y
+        if (yi > py) != (yj > py) {
+            let x_intersect = xi + (py - yi) * (xj - xi) / (yj - yi)
+            if px < x_intersect {
+                inside = !inside
+            }
+        }
+        j = i
+    }
+    inside
+}
+
+fn check_finite(v: f64, label: str) -> f64 fails { ParseError } {
+    if !v.is_finite() {
+        fail ParseError { message: "non-finite $label", pos: 0 }
+    }
+    v
+}
+
+fn parse_finite_f64_or(s: str, fallback: f64, label: str) -> f64 fails { ParseError } {
+    match try std.num.parse_f64(s) {
+        .Ok(v) => check_finite(v, label)?
+        .Err(_) => fallback
+    }
 }
 
 fn parse_u64_or(s: str, fallback: u64) -> u64 {
@@ -118,9 +449,9 @@ fn atom_at(items: Vec<SExpr>, idx: u64) -> Option<str> {
     }
 }
 
-fn f64_at(items: Vec<SExpr>, idx: u64, fallback: f64) -> f64 {
+fn f64_at(items: Vec<SExpr>, idx: u64, fallback: f64, label: str) -> f64 fails { ParseError } {
     match atom_at(items, idx) {
-        .Some(s) => parse_f64_or(s, fallback)
+        .Some(s) => parse_finite_f64_or(s, fallback, label)?
         .None => fallback
     }
 }
@@ -133,24 +464,16 @@ fn u64_at(items: Vec<SExpr>, idx: u64, fallback: u64) -> u64 {
 }
 
 fn cos_sin_deg(deg: f64) -> (f64, f64) {
-    // Normalize to [-180, 180] in O(1), guarding against NaN/Inf/huge floats
-    if !(deg >= -1000000.0 && deg <= 1000000.0) {
+    if !deg.is_finite() {
         return (1.0, 0.0)
     }
-    let turns = (deg / 360.0).to_i64()
-    let d = deg - turns.to_f64() * 360.0
-    if d > 180.0 { d -= 360.0 }
-    if d < -180.0 { d += 360.0 }
-    if d == 0.0 { return (1.0, 0.0) }
+    let d = deg.rem_euclid(360.0)
+    if d == 0.0 || d == 360.0 { return (1.0, 0.0) }
     if d == 90.0 { return (0.0, 1.0) }
-    if d == -90.0 { return (0.0, -1.0) }
-    if d == 180.0 || d == -180.0 { return (-1.0, 0.0) }
-    let pi = 3.14159265358979323846
-    let r = d * pi / 180.0
-    let r2 = r * r
-    // 7-term Taylor approximation (accurate across [-pi, pi])
-    let c = 1.0 - r2 / 2.0 + (r2 * r2) / 24.0 - (r2 * r2 * r2) / 720.0 + (r2 * r2 * r2 * r2) / 40320.0 - (r2 * r2 * r2 * r2 * r2) / 3628800.0
-    let s = r - (r * r2) / 6.0 + (r * r2 * r2) / 120.0 - (r * r2 * r2 * r2) / 5040.0 + (r * r2 * r2 * r2 * r2) / 362880.0 - (r * r2 * r2 * r2 * r2 * r2) / 39916800.0
+    if d == 180.0 { return (-1.0, 0.0) }
+    if d == 270.0 { return (0.0, -1.0) }
+    let rad = d * (std.f64.PI / 180.0)
+    let (s, c) = std.f64.sin_cos(rad)
     (c, s)
 }
 
@@ -182,14 +505,14 @@ fn layer_mask_for_name(copper_layers: Vec<str>, name: str) -> u32 {
     0
 }
 
-fn find_child_xy(items: Vec<SExpr>, tag: str) -> Option<(f64, f64, f64)> {
+fn find_child_xy(items: Vec<SExpr>, tag: str) -> Option<(f64, f64, f64)> fails { ParseError } {
     for child in items {
         if child.is_tag(tag) {
             match child {
                 .List(sub) => {
-                    let x = f64_at(sub, 1, 0.0)
-                    let y = f64_at(sub, 2, 0.0)
-                    let rot = f64_at(sub, 3, 0.0)
+                    let x = f64_at(sub, 1, 0.0, "$tag.x")?
+                    let y = f64_at(sub, 2, 0.0, "$tag.y")?
+                    let rot = f64_at(sub, 3, 0.0, "$tag.rot")?
                     return .Some((x, y, rot))
                 }
                 .Atom(_) => {}
@@ -211,11 +534,11 @@ fn find_child_str(items: Vec<SExpr>, tag: str) -> Option<str> {
     .None
 }
 
-fn find_child_f64(items: Vec<SExpr>, tag: str, fallback: f64) -> f64 {
+fn find_child_f64(items: Vec<SExpr>, tag: str, fallback: f64) -> f64 fails { ParseError } {
     for child in items {
         if child.is_tag(tag) {
             match child {
-                .List(sub) => return f64_at(sub, 1, fallback)
+                .List(sub) => return f64_at(sub, 1, fallback, tag)?
                 .Atom(_) => {}
             }
         }
@@ -223,13 +546,30 @@ fn find_child_f64(items: Vec<SExpr>, tag: str, fallback: f64) -> f64 {
     fallback
 }
 
-fn sqrt_f64(x: f64) -> f64 {
-    if !(x > 0.0) || x > 1.0e150 { return 0.0 }
-    let g = x
-    for _ in 0..16 {
-        g = 0.5 * (g + x / g)
+fn parse_pts_from_container(items: Vec<SExpr>, label: str) -> Vec<Point> fails { ParseError } {
+    let out: Vec<Point> = []
+    for child in items {
+        if child.is_tag("pts") {
+            match child {
+                .List(pts) => {
+                    for pi in 1..pts.len() {
+                        if pts[pi].is_tag("xy") {
+                            match pts[pi] {
+                                .List(xy) => {
+                                    let px = f64_at(xy, 1, 0.0, "$label.x")?
+                                    let py = f64_at(xy, 2, 0.0, "$label.y")?
+                                    out.push(Point { x: px, y: py })
+                                }
+                                .Atom(_) => {}
+                            }
+                        }
+                    }
+                }
+                .Atom(_) => {}
+            }
+        }
     }
-    g
+    out
 }
 
 fn parse_pad_shape(s: str) -> PadShape {
@@ -245,28 +585,25 @@ fn parse_pad_shape(s: str) -> PadShape {
 }
 
 fn is_quarter_turn(deg: f64) -> bool {
-    if !(deg >= -1000000.0 && deg <= 1000000.0) {
+    if !deg.is_finite() {
         return false
     }
-    let turns = (deg / 180.0).to_i64()
-    let d = deg - turns.to_f64() * 180.0
-    if d >= 180.0 { d -= 180.0 }
-    if d < 0.0 { d += 180.0 }
+    let d = deg.rem_euclid(180.0)
     d > 45.0 && d < 135.0
 }
 
-fn find_pad_drill(items: Vec<SExpr>) -> (f64, f64) {
+fn find_pad_drill(items: Vec<SExpr>) -> (f64, f64) fails { ParseError } {
     for child in items {
         if child.is_tag("drill") {
             match child {
                 .List(sub) => {
                     let arg1 = atom_at(sub, 1) ?? ""
                     if arg1 == "oval" {
-                        let dw = f64_at(sub, 2, 0.0)
-                        let dh = f64_at(sub, 3, dw)
+                        let dw = f64_at(sub, 2, 0.0, "drill.w")?
+                        let dh = f64_at(sub, 3, dw, "drill.h")?
                         return (dw, dh)
                     } else {
-                        let d = f64_at(sub, 1, 0.0)
+                        let d = f64_at(sub, 1, 0.0, "drill")?
                         return (d, d)
                     }
                 }
@@ -277,7 +614,7 @@ fn find_pad_drill(items: Vec<SExpr>) -> (f64, f64) {
     (0.0, 0.0)
 }
 
-fn parse_keepout_zone(xs: Vec<SExpr>, copper_layers: Vec<str>, mut keepouts: Vec<KeepoutRect>) {
+fn parse_keepout_zone(xs: Vec<SExpr>, copper_layers: Vec<str>, mut keepouts: Vec<Keepout>) fails { ParseError } {
     let blocks_tracks = false
     for child in xs {
         if child.is_tag("keepout") {
@@ -327,52 +664,16 @@ fn parse_keepout_zone(xs: Vec<SExpr>, copper_layers: Vec<str>, mut keepouts: Vec
             }
         }
     }
+    let mask = if lmask == 0 { 1u32 } else { lmask }
     for child in xs {
         if child.is_tag("polygon") {
             match child {
                 .List(pitems) => {
-                    for psub in pitems {
-                        if psub.is_tag("pts") {
-                            match psub {
-                                .List(pts) => {
-                                    let has_pt = false
-                                    let kmin_x = 0.0
-                                    let kmin_y = 0.0
-                                    let kmax_x = 0.0
-                                    let kmax_y = 0.0
-                                    for pi in 1..pts.len() {
-                                        match pts[pi] {
-                                            .List(xy) => {
-                                                let px = f64_at(xy, 1, 0.0)
-                                                let py = f64_at(xy, 2, 0.0)
-                                                if !has_pt {
-                                                    kmin_x = px
-                                                    kmax_x = px
-                                                    kmin_y = py
-                                                    kmax_y = py
-                                                    has_pt = true
-                                                } else {
-                                                    if px < kmin_x { kmin_x = px }
-                                                    if px > kmax_x { kmax_x = px }
-                                                    if py < kmin_y { kmin_y = py }
-                                                    if py > kmax_y { kmax_y = py }
-                                                }
-                                            }
-                                            .Atom(_) => {}
-                                        }
-                                    }
-                                    if has_pt {
-                                        keepouts.push(KeepoutRect {
-                                            min_x: kmin_x
-                                            min_y: kmin_y
-                                            max_x: kmax_x
-                                            max_y: kmax_y
-                                            layer_mask: if lmask == 0 { 1 } else { lmask }
-                                        })
-                                    }
-                                }
-                                .Atom(_) => {}
-                            }
+                    let poly_pts = parse_pts_from_container(pitems, "keepout")?
+                    if poly_pts.len() >= 3 {
+                        match Keepout.from_polygon(move poly_pts, mask) {
+                            .Some(ko) => keepouts.push(move ko)
+                            .None => fail ParseError { message: "non-finite keepout polygon bounds", pos: 0 }
                         }
                     }
                 }
@@ -382,7 +683,32 @@ fn parse_keepout_zone(xs: Vec<SExpr>, copper_layers: Vec<str>, mut keepouts: Vec
     }
 }
 
-fn resolve_net_id(mut nets: Vec<Net>, mut name_to_id: Map<str, u64>, items: Vec<SExpr>) -> u64 {
+struct NetTable {
+    nets: Vec<Net>
+    name_to_id: Map<str, u64>
+    known_ids: Set<u64>
+    next_net_id: u64
+    has_top_level_nets: bool
+}
+
+fn register_numeric_net(mut tbl: NetTable, id: u64, nname: str) {
+    if id == 0 {
+        return
+    }
+    if id < std.u64.MAX && id + 1 > tbl.next_net_id {
+        tbl.next_net_id = id + 1
+    }
+    if nname.len() > 0 && !tbl.name_to_id.contains(nname) {
+        tbl.name_to_id.insert(nname.clone(), id)
+    }
+    if !tbl.known_ids.contains(id) {
+        let _ = tbl.known_ids.insert(id)
+        let label = if nname.len() > 0 { nname.clone() } else { "NET_$id" }
+        tbl.nets.push(Net { id, name: move label })
+    }
+}
+
+fn resolve_net_id(mut tbl: NetTable, items: Vec<SExpr>) -> u64 {
     for child in items {
         if child.is_tag("net") {
             match child {
@@ -391,26 +717,24 @@ fn resolve_net_id(mut nets: Vec<Net>, mut name_to_id: Map<str, u64>, items: Vec<
                     if arg1.len() == 0 {
                         return 0
                     }
-                    // KiCad 8: (net 1 "SDA") or (net 1)
-                    let parsed_num = std.num.parse_u64(arg1) ?? 999999999
-                    if parsed_num != 999999999 {
-                        let id = parsed_num
-                        if id > 0 {
-                            if atom_at(sub, 2) is .Some(nname) {
-                                if nname.len() > 0 && !name_to_id.contains(nname) {
-                                    name_to_id.insert(nname.clone(), id)
-                                }
-                            }
+                    // KiCad 8 numeric net ID: (net 1 "SDA") or top-level-declared (net 1)
+                    if sub.len() >= 3 || tbl.has_top_level_nets {
+                        let parsed: Option<u64> = try std.num.parse_u64(arg1)
+                        if parsed is .Some(id) {
+                            let nname = atom_at(sub, 2) ?? ""
+                            register_numeric_net(mut tbl, id, nname)
+                            return id
                         }
-                        return id
                     }
-                    // KiCad 10: (net "+12V")
-                    match name_to_id.lookup(arg1) {
+                    // KiCad 10 string net name: (net "+12V"), (net "0"), (net "1")
+                    match tbl.name_to_id.lookup(arg1) {
                         .Some(existing_id) => return existing_id
                         .None => {
-                            let new_id = nets.len() + 1
-                            name_to_id.insert(arg1.clone(), new_id)
-                            nets.push(Net { id: new_id, name: arg1.clone() })
+                            let new_id = tbl.next_net_id
+                            tbl.next_net_id += 1
+                            let _ = tbl.known_ids.insert(new_id)
+                            tbl.name_to_id.insert(arg1.clone(), new_id)
+                            tbl.nets.push(Net { id: new_id, name: arg1.clone() })
                             return new_id
                         }
                     }
@@ -424,13 +748,21 @@ fn resolve_net_id(mut nets: Vec<Net>, mut name_to_id: Map<str, u64>, items: Vec<
 
 pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
     let root = parse_sexpr(src)?
+    if !root.is_tag("kicad_pcb") {
+        fail ParseError { message: "expected (kicad_pcb ...)", pos: 0 }
+    }
     let copper_layers: Vec<str> = []
-    let nets: Vec<Net> = []
-    let name_to_id: Map<str, u64> = Map.new()
+    let tbl = NetTable {
+        nets: []
+        name_to_id: Map.new()
+        known_ids: Set.new()
+        next_net_id: 1
+        has_top_level_nets: false
+    }
     let pads: Vec<Pad> = []
     let edge_lines: Vec<EdgeLine> = []
     let edge_circles: Vec<EdgeCircle> = []
-    let keepouts: Vec<KeepoutRect> = []
+    let keepouts: Vec<Keepout> = []
     let ref_tracks: Vec<TrackSeg> = []
     let ref_vias: Vec<Via> = []
 
@@ -462,12 +794,19 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
         } else if item.is_tag("net") {
             match item {
                 .List(ns) => {
+                    tbl.has_top_level_nets = true
                     let id = u64_at(ns, 1, 0)
                     let nname = atom_at(ns, 2) ?? ""
-                    if nname.len() > 0 {
-                        name_to_id.insert(nname.clone(), id)
+                    if id < std.u64.MAX && id + 1 > tbl.next_net_id {
+                        tbl.next_net_id = id + 1
                     }
-                    nets.push(Net { id, name: move nname })
+                    if nname.len() > 0 {
+                        tbl.name_to_id.insert(nname.clone(), id)
+                    }
+                    if !tbl.known_ids.contains(id) {
+                        let _ = tbl.known_ids.insert(id)
+                        tbl.nets.push(Net { id, name: move nname })
+                    }
                 }
                 .Atom(_) => {}
             }
@@ -487,8 +826,8 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
                     .List(xs) => {
                         let layer = find_child_str(xs, "layer") ?? ""
                         if layer == "Edge.Cuts" {
-                            if find_child_xy(xs, "start") is .Some((x1, y1, _)) {
-                                if find_child_xy(xs, "end") is .Some((x2, y2, _)) {
+                            if find_child_xy(xs, "start")? is .Some((x1, y1, _)) {
+                                if find_child_xy(xs, "end")? is .Some((x2, y2, _)) {
                                     edge_lines.push(EdgeLine { x1, y1, x2, y2 })
                                 }
                             }
@@ -502,8 +841,8 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
                     .List(xs) => {
                         let layer = find_child_str(xs, "layer") ?? ""
                         if layer == "Edge.Cuts" {
-                            if find_child_xy(xs, "start") is .Some((x1, y1, _)) {
-                                if find_child_xy(xs, "end") is .Some((x2, y2, _)) {
+                            if find_child_xy(xs, "start")? is .Some((x1, y1, _)) {
+                                if find_child_xy(xs, "end")? is .Some((x2, y2, _)) {
                                     edge_lines.push(EdgeLine { x1, y1, x2, y2: y1 })
                                     edge_lines.push(EdgeLine { x1: x2, y1, x2, y2 })
                                     edge_lines.push(EdgeLine { x1: x2, y1: y2, x2: x1, y2 })
@@ -520,12 +859,31 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
                     .List(xs) => {
                         let layer = find_child_str(xs, "layer") ?? ""
                         if layer == "Edge.Cuts" {
-                            if find_child_xy(xs, "start") is .Some((x1, y1, _)) {
-                                if find_child_xy(xs, "mid") is .Some((xm, ym, _)) {
-                                    if find_child_xy(xs, "end") is .Some((x2, y2, _)) {
+                            if find_child_xy(xs, "start")? is .Some((x1, y1, _)) {
+                                if find_child_xy(xs, "mid")? is .Some((xm, ym, _)) {
+                                    if find_child_xy(xs, "end")? is .Some((x2, y2, _)) {
                                         edge_lines.push(EdgeLine { x1, y1, x2: xm, y2: ym })
                                         edge_lines.push(EdgeLine { x1: xm, y1: ym, x2, y2 })
                                     }
+                                }
+                            }
+                        }
+                    }
+                    .Atom(_) => {}
+                }
+            }
+            .Some("gr_poly") => {
+                match item {
+                    .List(xs) => {
+                        let layer = find_child_str(xs, "layer") ?? ""
+                        if layer == "Edge.Cuts" {
+                            let poly_pts = parse_pts_from_container(xs, "gr_poly")?
+                            let n = poly_pts.len()
+                            if n >= 3 {
+                                for i in 0..n {
+                                    let a = poly_pts[i]
+                                    let b = poly_pts[(i + 1) % n]
+                                    edge_lines.push(EdgeLine { x1: a.x, y1: a.y, x2: b.x, y2: b.y })
                                 }
                             }
                         }
@@ -538,11 +896,11 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
                     .List(xs) => {
                         let layer = find_child_str(xs, "layer") ?? ""
                         if layer == "Edge.Cuts" {
-                            if find_child_xy(xs, "center") is .Some((cx, cy, _)) {
-                                if find_child_xy(xs, "end") is .Some((ex, ey, _)) {
-                                    let dx = ex - cx
-                                    let dy = ey - cy
-                                    let r = sqrt_f64(dx * dx + dy * dy)
+                            if find_child_xy(xs, "center")? is .Some((cx, cy, _)) {
+                                if find_child_xy(xs, "end")? is .Some((ex, ey, _)) {
+                                    let dx = check_finite(ex - cx, "gr_circle.dx")?
+                                    let dy = check_finite(ey - cy, "gr_circle.dy")?
+                                    let r = check_finite(std.f64.hypot(dx, dy), "gr_circle.r")?
                                     edge_circles.push(EdgeCircle { cx, cy, r })
                                 }
                             }
@@ -554,7 +912,7 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
             .Some("footprint") => {
                 match item {
                     .List(xs) => {
-                        let (fx, fy, frot) = find_child_xy(xs, "at") ?? (0.0, 0.0, 0.0)
+                        let (fx, fy, frot) = find_child_xy(xs, "at")? ?? (0.0, 0.0, 0.0)
                         // KiCad rotates footprint local coords counterclockwise by -frot in screen Y-down coords
                         let (cos_r, sin_r) = cos_sin_deg(-frot)
                         let fp_ref = ""
@@ -579,17 +937,17 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
                                         let ptype = atom_at(ps, 2) ?? ""
                                         let pshape_str = atom_at(ps, 3) ?? "rect"
                                         let shape = parse_pad_shape(pshape_str)
-                                        let (lx, ly, prot) = find_child_xy(ps, "at") ?? (0.0, 0.0, 0.0)
-                                        let (raw_w, raw_h, _) = find_child_xy(ps, "size") ?? (1.0, 1.0, 0.0)
-                                        let (raw_dw, raw_dh) = find_pad_drill(ps)
+                                        let (lx, ly, prot) = find_child_xy(ps, "at")? ?? (0.0, 0.0, 0.0)
+                                        let (raw_w, raw_h, _) = find_child_xy(ps, "size")? ?? (1.0, 1.0, 0.0)
+                                        let (raw_dw, raw_dh) = find_pad_drill(ps)?
                                         let quarter = is_quarter_turn(prot)
                                         let pw = if quarter { raw_h } else { raw_w }
                                         let ph = if quarter { raw_w } else { raw_h }
                                         let drill_w = if quarter { raw_dh } else { raw_dw }
                                         let drill_h = if quarter { raw_dw } else { raw_dh }
-                                        let wx = fx + lx * cos_r - ly * sin_r
-                                        let wy = fy + lx * sin_r + ly * cos_r
-                                        let net_id = resolve_net_id(mut nets, mut name_to_id, ps)
+                                        let wx = check_finite(fx + lx * cos_r - ly * sin_r, "pad.x")?
+                                        let wy = check_finite(fy + lx * sin_r + ly * cos_r, "pad.y")?
+                                        let net_id = resolve_net_id(mut tbl, ps)
                                         let is_thru = ptype == "thru_hole" || ptype == "np_thru_hole"
                                         let lmask: u32 = 0
                                         for pchild in ps {
@@ -628,7 +986,7 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
                                 }
                             } else if child.is_tag("zone") {
                                 match child {
-                                    .List(zs) => parse_keepout_zone(zs, copper_layers, mut keepouts)
+                                    .List(zs) => parse_keepout_zone(zs, copper_layers, mut keepouts)?
                                     .Atom(_) => {}
                                 }
                             }
@@ -639,19 +997,19 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
             }
             .Some("zone") => {
                 match item {
-                    .List(xs) => parse_keepout_zone(xs, copper_layers, mut keepouts)
+                    .List(xs) => parse_keepout_zone(xs, copper_layers, mut keepouts)?
                     .Atom(_) => {}
                 }
             }
             .Some("segment") => {
                 match item {
                     .List(xs) => {
-                        if find_child_xy(xs, "start") is .Some((x1, y1, _)) {
-                            if find_child_xy(xs, "end") is .Some((x2, y2, _)) {
-                                let w = find_child_f64(xs, "width", 0.25)
+                        if find_child_xy(xs, "start")? is .Some((x1, y1, _)) {
+                            if find_child_xy(xs, "end")? is .Some((x2, y2, _)) {
+                                let w = find_child_f64(xs, "width", 0.25)?
                                 let lname = find_child_str(xs, "layer") ?? "F.Cu"
                                 let layer = layer_index(copper_layers, lname)
-                                let net_id = resolve_net_id(mut nets, mut name_to_id, xs)
+                                let net_id = resolve_net_id(mut tbl, xs)
                                 ref_tracks.push(TrackSeg { x1, y1, x2, y2, width: w, layer, net_id })
                             }
                         }
@@ -662,13 +1020,13 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
             .Some("arc") => {
                 match item {
                     .List(xs) => {
-                        if find_child_xy(xs, "start") is .Some((x1, y1, _)) {
-                            if find_child_xy(xs, "mid") is .Some((xm, ym, _)) {
-                                if find_child_xy(xs, "end") is .Some((x2, y2, _)) {
-                                    let w = find_child_f64(xs, "width", 0.25)
+                        if find_child_xy(xs, "start")? is .Some((x1, y1, _)) {
+                            if find_child_xy(xs, "mid")? is .Some((xm, ym, _)) {
+                                if find_child_xy(xs, "end")? is .Some((x2, y2, _)) {
+                                    let w = find_child_f64(xs, "width", 0.25)?
                                     let lname = find_child_str(xs, "layer") ?? "F.Cu"
                                     let layer = layer_index(copper_layers, lname)
-                                    let net_id = resolve_net_id(mut nets, mut name_to_id, xs)
+                                    let net_id = resolve_net_id(mut tbl, xs)
                                     ref_tracks.push(TrackSeg { x1, y1, x2: xm, y2: ym, width: w, layer, net_id })
                                     ref_tracks.push(TrackSeg { x1: xm, y1: ym, x2, y2, width: w, layer, net_id })
                                 }
@@ -681,10 +1039,10 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
             .Some("via") => {
                 match item {
                     .List(xs) => {
-                        if find_child_xy(xs, "at") is .Some((x, y, _)) {
-                            let size = find_child_f64(xs, "size", 0.6)
-                            let drill = find_child_f64(xs, "drill", 0.3)
-                            let net_id = resolve_net_id(mut nets, mut name_to_id, xs)
+                        if find_child_xy(xs, "at")? is .Some((x, y, _)) {
+                            let size = find_child_f64(xs, "size", 0.6)?
+                            let drill = find_child_f64(xs, "drill", 0.3)?
+                            let net_id = resolve_net_id(mut tbl, xs)
                             ref_vias.push(Via { x, y, size, drill, net_id })
                         }
                     }
@@ -695,7 +1053,7 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
         }
     }
 
-    // Compute bounds from Edge.Cuts (fallback to pads)
+    // Compute bounds from Edge.Cuts lines and circles (fallback to pads)
     let has_bounds = false
     let min_x = 0.0
     let min_y = 0.0
@@ -719,19 +1077,41 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
         if e.y2 < min_y { min_y = e.y2 }
         if e.y2 > max_y { max_y = e.y2 }
     }
+    for c in edge_circles {
+        let cmin_x = check_finite(c.cx - c.r, "edge_circle.min_x")?
+        let cmax_x = check_finite(c.cx + c.r, "edge_circle.max_x")?
+        let cmin_y = check_finite(c.cy - c.r, "edge_circle.min_y")?
+        let cmax_y = check_finite(c.cy + c.r, "edge_circle.max_y")?
+        if !has_bounds {
+            min_x = cmin_x
+            max_x = cmax_x
+            min_y = cmin_y
+            max_y = cmax_y
+            has_bounds = true
+        } else {
+            if cmin_x < min_x { min_x = cmin_x }
+            if cmax_x > max_x { max_x = cmax_x }
+            if cmin_y < min_y { min_y = cmin_y }
+            if cmax_y > max_y { max_y = cmax_y }
+        }
+    }
     if !has_bounds {
         for p in pads {
+            let pmin_x = check_finite(p.x - 2.0, "pad_bounds.min_x")?
+            let pmax_x = check_finite(p.x + 2.0, "pad_bounds.max_x")?
+            let pmin_y = check_finite(p.y - 2.0, "pad_bounds.min_y")?
+            let pmax_y = check_finite(p.y + 2.0, "pad_bounds.max_y")?
             if !has_bounds {
-                min_x = p.x - 2.0
-                max_x = p.x + 2.0
-                min_y = p.y - 2.0
-                max_y = p.y + 2.0
+                min_x = pmin_x
+                max_x = pmax_x
+                min_y = pmin_y
+                max_y = pmax_y
                 has_bounds = true
             } else {
-                if p.x - 2.0 < min_x { min_x = p.x - 2.0 }
-                if p.x + 2.0 > max_x { max_x = p.x + 2.0 }
-                if p.y - 2.0 < min_y { min_y = p.y - 2.0 }
-                if p.y + 2.0 > max_y { max_y = p.y + 2.0 }
+                if pmin_x < min_x { min_x = pmin_x }
+                if pmax_x > max_x { max_x = pmax_x }
+                if pmin_y < min_y { min_y = pmin_y }
+                if pmax_y > max_y { max_y = pmax_y }
             }
         }
     }
@@ -742,17 +1122,26 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
         max_y = 50.0
     }
 
+    let bounds = Bounds { min_x, min_y, max_x, max_y }
+    if !bounds.min_x.is_finite() || !bounds.min_y.is_finite()
+        || !bounds.max_x.is_finite() || !bounds.max_y.is_finite()
+        || bounds.max_x < bounds.min_x || bounds.max_y < bounds.min_y
+        || !bounds.width().is_finite() || !bounds.height().is_finite()
+    {
+        fail ParseError { message: "non-finite or invalid board bounds", pos: 0 }
+    }
+
     Board {
         name: name.clone()
         copper_layers: move copper_layers
-        nets: move nets
+        nets: move tbl.nets
         pads: move pads
         edge_lines: move edge_lines
         edge_circles: move edge_circles
         keepouts: move keepouts
         ref_tracks: move ref_tracks
         ref_vias: move ref_vias
-        bounds: Bounds { min_x, min_y, max_x, max_y }
+        bounds
     }
 }
 
@@ -794,10 +1183,265 @@ test "parse inline kicad_pcb board" {
     assert b.edge_lines.len() == 4
     assert b.edge_circles.len() == 1
     assert b.keepouts.len() == 1
+    assert b.keepouts[0].pts.len() == 4
+    assert b.keepouts[0].tris.len() == 2
     assert b.ref_tracks.len() == 1
     assert b.ref_vias.len() == 1
     assert b.bounds.min_x == 100.0
     assert b.bounds.max_x == 124.0
     assert b.bounds.min_y == 50.0
     assert b.bounds.max_y == 66.0
+}
+
+test "parse_kicad_pcb rejects non-kicad_pcb roots and non-finite geometry" {
+    assert (try parse_kicad_pcb("wrong_root", "(foo (bar 1))")).is_err()
+    assert (try parse_kicad_pcb("empty_list", "()")).is_err()
+    assert (try parse_kicad_pcb("trailing", "(kicad_pcb) )))")).is_err()
+
+    // Non-finite coordinates, dimensions, radii, and overflowing spans
+    assert (try parse_kicad_pcb("nan_edge", "(kicad_pcb (gr_line (start nan 0) (end 10 10) (layer \"Edge.Cuts\")))")).is_err()
+    assert (try parse_kicad_pcb("inf_edge", "(kicad_pcb (gr_line (start inf 0) (end 10 10) (layer \"Edge.Cuts\")))")).is_err()
+    assert (try parse_kicad_pcb("inf_span", "(kicad_pcb (gr_line (start -1e308 0) (end 1e308 10) (layer \"Edge.Cuts\")))")).is_err()
+    assert (try parse_kicad_pcb("nan_pad", "(kicad_pcb (footprint \"R\" (at 0 0) (pad \"1\" smd rect (at 0 0) (size nan 1) (layers \"F.Cu\"))))")).is_err()
+    assert (try parse_kicad_pcb("inf_circle", "(kicad_pcb (gr_circle (center 0 0) (end 1e308 1e308) (layer \"Edge.Cuts\")))")).is_err()
+    assert (try parse_kicad_pcb("nan_keepout", "(kicad_pcb (zone (layer \"F.Cu\") (keepout (tracks not_allowed)) (polygon (pts (xy 0 0) (xy nan 0) (xy 1 1)))))")).is_err()
+
+    // Large finite boards remain valid at parse time
+    let large = parse_kicad_pcb("large_finite", "(kicad_pcb (gr_rect (start 0 0) (end 1e9 1e9) (layer \"Edge.Cuts\")))")?
+    assert large.bounds.width() == 1e9
+}
+
+test "KiCad 8 non-contiguous net IDs and KiCad 10 numeric net names resolve cleanly" {
+    // KiCad 8 with non-contiguous net IDs (0, 2, 10) + undeclared numeric ID 15 + string net
+    let k8 = """
+(kicad_pcb
+  (version 20240108)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (net 0 "")
+  (net 2 "VCC")
+  (net 10 "GND")
+  (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+  (footprint "R1" (at 2 5)
+    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 2 "VCC"))
+    (pad "2" smd rect (at 4 0) (size 1 1) (layers "F.Cu") (net 10 "GND"))
+    (pad "3" smd rect (at 8 0) (size 1 1) (layers "F.Cu") (net 15 "EXTRA"))
+    (pad "4" smd rect (at 12 0) (size 1 1) (layers "F.Cu") (net "STR_NET"))
+  )
+  (footprint "R2" (at 2 8)
+    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 15 "EXTRA"))
+    (pad "2" smd rect (at 4 0) (size 1 1) (layers "F.Cu") (net "STR_NET"))
+  )
+)
+"""
+    let b8 = parse_kicad_pcb("k8", k8)?
+    assert b8.pads[0].net_id == 2
+    assert b8.pads[1].net_id == 10
+    assert b8.pads[2].net_id == 15
+    assert b8.pads[3].net_id == 16
+    assert b8.pads[4].net_id == 15
+    assert b8.pads[5].net_id == 16
+    // Both undeclared net 15 and string net 16 must be registered in b8.nets and produce ratsnest edges
+    let st8 = init_router(b8, .PathFinder)
+    assert st8.conns.len() == 2
+
+    // KiCad 10 with numeric string net names "0" and "1" (no top-level net declarations)
+    let k10 = """
+(kicad_pcb
+  (version 20260206)
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+  (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+  (footprint "U1" (at 2 2)
+    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "0"))
+    (pad "2" smd rect (at 0 4) (size 1 1) (layers "F.Cu") (net "1"))
+  )
+  (footprint "U2" (at 16 2)
+    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "0"))
+    (pad "2" smd rect (at 0 4) (size 1 1) (layers "F.Cu") (net "1"))
+  )
+)
+"""
+    let b10 = parse_kicad_pcb("k10", k10)?
+    assert b10.nets.len() == 2
+    assert b10.pads[0].net_id > 0
+    assert b10.pads[1].net_id > 0
+    assert b10.pads[0].net_id == b10.pads[2].net_id
+    assert b10.pads[1].net_id == b10.pads[3].net_id
+    assert b10.pads[0].net_id != b10.pads[1].net_id
+    let st10 = init_router(b10, .PathFinder)
+    assert st10.conns.len() == 2
+}
+
+test "Edge.Cuts gr_poly decomposes to edge_lines and circular-only board is not blocked solid" {
+    let poly_src = """
+(kicad_pcb
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (gr_poly
+    (pts (xy 0 0) (xy 20 0) (xy 20 10) (xy 10 15) (xy 0 10))
+    (layer "Edge.Cuts")
+  )
+)
+"""
+    let bp = parse_kicad_pcb("poly_edge", poly_src)?
+    assert bp.edge_lines.len() == 5
+    assert bp.bounds.min_x == 0.0
+    assert bp.bounds.max_x == 20.0
+    assert bp.bounds.min_y == 0.0
+    assert bp.bounds.max_y == 15.0
+
+    // Circular-only board defined solely by Edge.Cuts circle
+    let circ_src = """
+(kicad_pcb
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (gr_circle (center 10 10) (end 20 10) (layer "Edge.Cuts"))
+  (footprint "J1" (at 6 10)
+    (pad "1" thru_hole circle (at 0 0) (size 1.2 1.2) (drill 0.6) (layers "*.Cu") (net "SIG"))
+  )
+  (footprint "J2" (at 14 10)
+    (pad "1" thru_hole circle (at 0 0) (size 1.2 1.2) (drill 0.6) (layers "*.Cu") (net "SIG"))
+  )
+)
+"""
+    let bc = parse_kicad_pcb("circ_only", circ_src)?
+    assert bc.edge_lines.len() == 0
+    assert bc.edge_circles.len() == 1
+    assert bc.bounds.min_x == 0.0
+    assert bc.bounds.max_x == 20.0
+    assert bc.bounds.min_y == 0.0
+    assert bc.bounds.max_y == 20.0
+    let stc = init_router(bc, .PathFinder)
+    // Center cell (10, 10) must NOT be blocked on a circular-only board
+    let mid_x = world_to_grid(10.0, stc.origin_x, stc.pitch, stc.cols)
+    let mid_y = world_to_grid(10.0, stc.origin_y, stc.pitch, stc.rows)
+    assert stc.blocked[cell_idx(stc.cols, stc.rows, 0, mid_x, mid_y)] == 0
+    run_to_end(mut stc)
+    assert stc.phase == .Done
+
+    // Internal circular cutout inside a rectangular Edge.Cuts outline MUST remain blocked
+    let cutout_src = """
+(kicad_pcb
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+  (gr_circle (center 10 10) (end 12 10) (layer "Edge.Cuts"))
+)
+"""
+    let bcut = parse_kicad_pcb("cutout", cutout_src)?
+    let stcut = init_router(bcut, .PathFinder)
+    let cx = world_to_grid(10.0, stcut.origin_x, stcut.pitch, stcut.cols)
+    let cy = world_to_grid(10.0, stcut.origin_y, stcut.pitch, stcut.rows)
+    assert stcut.blocked[cell_idx(stcut.cols, stcut.rows, 0, cx, cy)] == 1
+}
+
+test "polygon Keepout ear-clipping triangulation and concave/circular rasterization" {
+    // 1. L-shaped concave keepout polygon covering [2,10]x[2,10] minus [6,10]x[2,6]
+    let l_pts: Vec<Point> = [
+        Point { x: 2.0, y: 2.0 },
+        Point { x: 6.0, y: 2.0 },
+        Point { x: 6.0, y: 6.0 },
+        Point { x: 10.0, y: 6.0 },
+        Point { x: 10.0, y: 10.0 },
+        Point { x: 2.0, y: 10.0 }
+    ]
+    let l_ko = match Keepout.from_polygon(move l_pts, 1u32) {
+        .Some(k) => k
+        .None => {
+            assert false
+            Keepout.from_rect(0.0, 0.0, 1.0, 1.0, 1u32)
+        }
+    }
+    assert l_ko.tris.len() == 4
+    // Every pre-triangulated triangle must have positive/clockwise screen-space winding and sum to exact L area (48.0)
+    let total_area2 = 0.0
+    for t in l_ko.tris {
+        let a2 = cross2d(t.ax, t.ay, t.bx, t.by, t.cx, t.cy)
+        assert a2 > 0.0
+        total_area2 += a2
+    }
+    assert (total_area2 * 0.5 - 48.0).abs() < 1e-6
+
+    // Rasterize L-shape: (4, 4) and (8, 8) inside -> blocked; (8, 4) in concave notch -> NOT blocked
+    let lb = Board {
+        name: "l_keepout"
+        copper_layers: ["F.Cu", "B.Cu"]
+        nets: []
+        pads: []
+        edge_lines: [EdgeLine { x1: 0.0, y1: 0.0, x2: 12.0, y2: 12.0 }]
+        edge_circles: []
+        keepouts: [move l_ko]
+        ref_tracks: []
+        ref_vias: []
+        bounds: Bounds { min_x: 0.0, min_y: 0.0, max_x: 12.0, max_y: 12.0 }
+    }
+    let st_l = init_router(lb, .PathFinder)
+    let gx_in1 = world_to_grid(4.0, st_l.origin_x, st_l.pitch, st_l.cols)
+    let gy_in1 = world_to_grid(4.0, st_l.origin_y, st_l.pitch, st_l.rows)
+    let gx_in2 = world_to_grid(8.0, st_l.origin_x, st_l.pitch, st_l.cols)
+    let gy_in2 = world_to_grid(8.0, st_l.origin_y, st_l.pitch, st_l.rows)
+    let gx_out = world_to_grid(8.0, st_l.origin_x, st_l.pitch, st_l.cols)
+    let gy_out = world_to_grid(4.0, st_l.origin_y, st_l.pitch, st_l.rows)
+    assert st_l.blocked[cell_idx(st_l.cols, st_l.rows, 0, gx_in1, gy_in1)] == 1
+    assert st_l.blocked[cell_idx(st_l.cols, st_l.rows, 0, gx_in2, gy_in2)] == 1
+    assert st_l.blocked[cell_idx(st_l.cols, st_l.rows, 0, gx_out, gy_out)] == 0
+
+    // 2. Circular 16-gon keepout centered at (6, 6), radius 3: center blocked, AABB corner (3.2, 3.2) NOT blocked
+    let c_pts: Vec<Point> = []
+    for i in 0..16 {
+        let ang = i.to_f64() * (2.0 * std.f64.PI / 16.0)
+        let (s, c) = std.f64.sin_cos(ang)
+        c_pts.push(Point { x: 6.0 + 3.0 * c, y: 6.0 + 3.0 * s })
+    }
+    let c_ko = match Keepout.from_polygon(move c_pts, 1u32) {
+        .Some(k) => k
+        .None => {
+            assert false
+            Keepout.from_rect(0.0, 0.0, 1.0, 1.0, 1u32)
+        }
+    }
+    assert c_ko.tris.len() == 14
+    assert point_in_polygon(c_ko.pts, 6.0, 6.0)
+    assert !point_in_polygon(c_ko.pts, 3.2, 3.2)
+
+    // 3. Degenerate (< 3 vertices) keepout is dropped
+    assert Keepout.from_polygon([Point { x: 0.0, y: 0.0 }, Point { x: 1.0, y: 1.0 }], 1u32).is_none()
+
+    // 4. Self-intersecting bowtie polygon falls back cleanly to 2 positive-winding AABB triangles
+    let bowtie: Vec<Point> = [
+        Point { x: 0.0, y: 0.0 },
+        Point { x: 10.0, y: 10.0 },
+        Point { x: 10.0, y: 0.0 },
+        Point { x: 0.0, y: 10.0 }
+    ]
+    let b_ko = match Keepout.from_polygon(move bowtie, 1u32) {
+        .Some(k) => k
+        .None => {
+            assert false
+            Keepout.from_rect(0.0, 0.0, 1.0, 1.0, 1u32)
+        }
+    }
+    assert b_ko.tris.len() == 2
+    for t in b_ko.tris {
+        assert cross2d(t.ax, t.ay, t.bx, t.by, t.cx, t.cy) > 0.0
+    }
+}
+
+test "stdlib math sqrt, hypot, and cos_sin_deg accuracy on large inputs" {
+    // Large-magnitude f32 sqrt (previously diverged in 10-iter hand-rolled Newton loop)
+    let s32 = std.f32.sqrt(4_000_000.0f32)
+    assert (s32 - 2000.0f32).abs() < 0.01f32
+
+    // Large-magnitude f64 hypot
+    let h64 = std.f64.hypot(3.0e100, 4.0e100)
+    assert ((h64 - 5.0e100) / 5.0e100).abs() < 1e-12
+
+    // cos_sin_deg accuracy near ±180 and at large angles
+    let (c180, s180) = cos_sin_deg(180.0)
+    assert c180 == -1.0 && s180 == 0.0
+    let (cm180, sm180) = cos_sin_deg(-180.0)
+    assert cm180 == -1.0 && sm180 == 0.0
+    let (c179, s179) = cos_sin_deg(179.0)
+    let rad179 = 179.0 * (std.f64.PI / 180.0)
+    assert (c179 - std.f64.cos(rad179)).abs() < 1e-12
+    assert (s179 - std.f64.sin(rad179)).abs() < 1e-12
+    let (cbig, sbig) = cos_sin_deg(360000090.0)
+    assert cbig.abs() < 1e-12
+    assert (sbig - 1.0).abs() < 1e-12
 }
