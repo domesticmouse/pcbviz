@@ -1,0 +1,789 @@
+namespace pcbviz
+
+@derive(Copy, Eq, Show)
+pub struct Pt2 {
+    pub x: f64
+    pub y: f64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Bounds {
+    pub min_x: f64
+    pub min_y: f64
+    pub max_x: f64
+    pub max_y: f64
+}
+
+pub fn Bounds.width(b: Bounds) -> f64 { b.max_x - b.min_x }
+pub fn Bounds.height(b: Bounds) -> f64 { b.max_y - b.min_y }
+
+@derive(Show)
+pub struct Net {
+    pub id: u64
+    pub name: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum PadShape {
+    Circle
+    Oval
+    Rect
+    RoundRect
+}
+
+@derive(Show)
+pub struct Pad {
+    pub fp_ref: str
+    pub number: str
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub shape: PadShape
+    pub drill_w: f64
+    pub drill_h: f64
+    pub net_id: u64
+    pub is_thru: bool
+    pub layer_mask: u32
+}
+
+@derive(Copy, Show)
+pub struct EdgeLine {
+    pub x1: f64
+    pub y1: f64
+    pub x2: f64
+    pub y2: f64
+}
+
+@derive(Copy, Show)
+pub struct EdgeCircle {
+    pub cx: f64
+    pub cy: f64
+    pub r: f64
+}
+
+@derive(Copy, Show)
+pub struct KeepoutRect {
+    pub min_x: f64
+    pub min_y: f64
+    pub max_x: f64
+    pub max_y: f64
+    pub layer_mask: u32
+}
+
+@derive(Copy, Show)
+pub struct TrackSeg {
+    pub x1: f64
+    pub y1: f64
+    pub x2: f64
+    pub y2: f64
+    pub width: f64
+    pub layer: u32
+    pub net_id: u64
+}
+
+@derive(Copy, Show)
+pub struct Via {
+    pub x: f64
+    pub y: f64
+    pub size: f64
+    pub drill: f64
+    pub net_id: u64
+}
+
+pub struct Board {
+    pub name: str
+    pub copper_layers: Vec<str>
+    pub nets: Vec<Net>
+    pub pads: Vec<Pad>
+    pub edge_lines: Vec<EdgeLine>
+    pub edge_circles: Vec<EdgeCircle>
+    pub keepouts: Vec<KeepoutRect>
+    pub ref_tracks: Vec<TrackSeg>
+    pub ref_vias: Vec<Via>
+    pub bounds: Bounds
+}
+
+pub fn Board.layer_count(b: Board) -> u64 {
+    if b.copper_layers.len() > 0 { b.copper_layers.len() } else { 2 }
+}
+
+pub fn Board.net_name(b: Board, net_id: u64) -> str {
+    for n in b.nets {
+        if n.id == net_id {
+            return n.name.clone()
+        }
+    }
+    "net_$net_id"
+}
+
+fn parse_f64_or(s: str, fallback: f64) -> f64 {
+    std.num.parse_f64(s) ?? fallback
+}
+
+fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    std.num.parse_u64(s) ?? fallback
+}
+
+fn atom_at(items: Vec<SExpr>, idx: u64) -> Option<str> {
+    if idx < items.len() {
+        items[idx].as_atom()
+    } else {
+        .None
+    }
+}
+
+fn f64_at(items: Vec<SExpr>, idx: u64, fallback: f64) -> f64 {
+    match atom_at(items, idx) {
+        .Some(s) => parse_f64_or(s, fallback)
+        .None => fallback
+    }
+}
+
+fn u64_at(items: Vec<SExpr>, idx: u64, fallback: u64) -> u64 {
+    match atom_at(items, idx) {
+        .Some(s) => parse_u64_or(s, fallback)
+        .None => fallback
+    }
+}
+
+fn cos_sin_deg(deg: f64) -> (f64, f64) {
+    // Normalize to [-180, 180]
+    let d = deg
+    while d > 180.0 { d -= 360.0 }
+    while d < -180.0 { d += 360.0 }
+    if d == 0.0 { return (1.0, 0.0) }
+    if d == 90.0 { return (0.0, 1.0) }
+    if d == -90.0 { return (0.0, -1.0) }
+    if d == 180.0 || d == -180.0 { return (-1.0, 0.0) }
+    let pi = 3.14159265358979323846
+    let r = d * pi / 180.0
+    let r2 = r * r
+    // 7-term Taylor approximation (accurate across [-pi, pi])
+    let c = 1.0 - r2 / 2.0 + (r2 * r2) / 24.0 - (r2 * r2 * r2) / 720.0 + (r2 * r2 * r2 * r2) / 40320.0 - (r2 * r2 * r2 * r2 * r2) / 3628800.0
+    let s = r - (r * r2) / 6.0 + (r * r2 * r2) / 120.0 - (r * r2 * r2 * r2) / 5040.0 + (r * r2 * r2 * r2 * r2) / 362880.0 - (r * r2 * r2 * r2 * r2 * r2) / 39916800.0
+    (c, s)
+}
+
+fn layer_index(copper_layers: Vec<str>, name: str) -> u32 {
+    for i in 0..copper_layers.len() {
+        if copper_layers[i] == name {
+            return i.to_u32()
+        }
+    }
+    if name == "B.Cu" { 1 } else { 0 }
+}
+
+fn layer_mask_for_name(copper_layers: Vec<str>, name: str) -> u32 {
+    if name == "*.Cu" {
+        let n = if copper_layers.len() > 0 { copper_layers.len() } else { 2 }
+        let mask: u32 = 0
+        for i in 0..n {
+            mask = mask | (1u32 << i.to_u32())
+        }
+        return mask
+    }
+    for i in 0..copper_layers.len() {
+        if copper_layers[i] == name {
+            return 1u32 << i.to_u32()
+        }
+    }
+    0
+}
+
+fn find_child_xy(items: Vec<SExpr>, tag: str) -> Option<(f64, f64, f64)> {
+    for child in items {
+        if child.is_tag(tag) {
+            match child {
+                .List(sub) => {
+                    let x = f64_at(sub, 1, 0.0)
+                    let y = f64_at(sub, 2, 0.0)
+                    let rot = f64_at(sub, 3, 0.0)
+                    return .Some((x, y, rot))
+                }
+                .Atom(_) => {}
+            }
+        }
+    }
+    .None
+}
+
+fn find_child_str(items: Vec<SExpr>, tag: str) -> Option<str> {
+    for child in items {
+        if child.is_tag(tag) {
+            match child {
+                .List(sub) => return atom_at(sub, 1)
+                .Atom(_) => {}
+            }
+        }
+    }
+    .None
+}
+
+fn find_child_f64(items: Vec<SExpr>, tag: str, fallback: f64) -> f64 {
+    for child in items {
+        if child.is_tag(tag) {
+            match child {
+                .List(sub) => return f64_at(sub, 1, fallback)
+                .Atom(_) => {}
+            }
+        }
+    }
+    fallback
+}
+
+fn find_child_u64(items: Vec<SExpr>, tag: str, fallback: u64) -> u64 {
+    for child in items {
+        if child.is_tag(tag) {
+            match child {
+                .List(sub) => return u64_at(sub, 1, fallback)
+                .Atom(_) => {}
+            }
+        }
+    }
+    fallback
+}
+
+fn sqrt_f64(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let g = x
+    for _ in 0..16 {
+        g = 0.5 * (g + x / g)
+    }
+    g
+}
+
+fn parse_pad_shape(s: str) -> PadShape {
+    if s == "circle" {
+        .Circle
+    } else if s == "oval" {
+        .Oval
+    } else if s == "roundrect" {
+        .RoundRect
+    } else {
+        .Rect
+    }
+}
+
+fn is_quarter_turn(deg: f64) -> bool {
+    let d = deg
+    while d >= 180.0 { d -= 180.0 }
+    while d < 0.0 { d += 180.0 }
+    d > 45.0 && d < 135.0
+}
+
+fn find_pad_drill(items: Vec<SExpr>) -> (f64, f64) {
+    for child in items {
+        if child.is_tag("drill") {
+            match child {
+                .List(sub) => {
+                    let arg1 = atom_at(sub, 1) ?? ""
+                    if arg1 == "oval" {
+                        let dw = f64_at(sub, 2, 0.0)
+                        let dh = f64_at(sub, 3, dw)
+                        return (dw, dh)
+                    } else {
+                        let d = f64_at(sub, 1, 0.0)
+                        return (d, d)
+                    }
+                }
+                .Atom(_) => {}
+            }
+        }
+    }
+    (0.0, 0.0)
+}
+
+fn parse_keepout_zone(xs: Vec<SExpr>, copper_layers: Vec<str>, mut keepouts: Vec<KeepoutRect>) {
+    let blocks_tracks = false
+    for child in xs {
+        if child.is_tag("keepout") {
+            match child {
+                .List(ks) => {
+                    let saw_tracks = false
+                    for kc in ks {
+                        if kc.is_tag("tracks") {
+                            saw_tracks = true
+                            match kc {
+                                .List(ts) => {
+                                    let val = atom_at(ts, 1) ?? ""
+                                    if val == "not_allowed" {
+                                        blocks_tracks = true
+                                    }
+                                }
+                                .Atom(_) => {}
+                            }
+                        }
+                    }
+                    if !saw_tracks {
+                        blocks_tracks = true
+                    }
+                }
+                .Atom(_) => {}
+            }
+        }
+    }
+    if !blocks_tracks {
+        return
+    }
+    let lmask: u32 = 0
+    if find_child_str(xs, "layer") is .Some(lname) {
+        lmask = lmask | layer_mask_for_name(copper_layers, lname)
+    }
+    for child in xs {
+        if child.is_tag("layers") {
+            match child {
+                .List(ls) => {
+                    for li in 1..ls.len() {
+                        if atom_at(ls, li) is .Some(lname) {
+                            lmask = lmask | layer_mask_for_name(copper_layers, lname)
+                        }
+                    }
+                }
+                .Atom(_) => {}
+            }
+        }
+    }
+    for child in xs {
+        if child.is_tag("polygon") {
+            match child {
+                .List(pitems) => {
+                    for psub in pitems {
+                        if psub.is_tag("pts") {
+                            match psub {
+                                .List(pts) => {
+                                    let has_pt = false
+                                    let kmin_x = 0.0
+                                    let kmin_y = 0.0
+                                    let kmax_x = 0.0
+                                    let kmax_y = 0.0
+                                    for pi in 1..pts.len() {
+                                        match pts[pi] {
+                                            .List(xy) => {
+                                                let px = f64_at(xy, 1, 0.0)
+                                                let py = f64_at(xy, 2, 0.0)
+                                                if !has_pt {
+                                                    kmin_x = px
+                                                    kmax_x = px
+                                                    kmin_y = py
+                                                    kmax_y = py
+                                                    has_pt = true
+                                                } else {
+                                                    if px < kmin_x { kmin_x = px }
+                                                    if px > kmax_x { kmax_x = px }
+                                                    if py < kmin_y { kmin_y = py }
+                                                    if py > kmax_y { kmax_y = py }
+                                                }
+                                            }
+                                            .Atom(_) => {}
+                                        }
+                                    }
+                                    if has_pt {
+                                        keepouts.push(KeepoutRect {
+                                            min_x: kmin_x
+                                            min_y: kmin_y
+                                            max_x: kmax_x
+                                            max_y: kmax_y
+                                            layer_mask: if lmask == 0 { 1 } else { lmask }
+                                        })
+                                    }
+                                }
+                                .Atom(_) => {}
+                            }
+                        }
+                    }
+                }
+                .Atom(_) => {}
+            }
+        }
+    }
+}
+
+fn resolve_net_id(mut nets: Vec<Net>, mut name_to_id: Map<str, u64>, items: Vec<SExpr>) -> u64 {
+    for child in items {
+        if child.is_tag("net") {
+            match child {
+                .List(sub) => {
+                    let arg1 = atom_at(sub, 1) ?? ""
+                    if arg1.len() == 0 {
+                        return 0
+                    }
+                    // KiCad 8: (net 1 "SDA") or (net 1)
+                    let parsed_num = std.num.parse_u64(arg1) ?? 999999999
+                    if parsed_num != 999999999 {
+                        let id = parsed_num
+                        if id > 0 {
+                            if atom_at(sub, 2) is .Some(nname) {
+                                if nname.len() > 0 && !name_to_id.contains(nname) {
+                                    name_to_id.insert(nname.clone(), id)
+                                }
+                            }
+                        }
+                        return id
+                    }
+                    // KiCad 10: (net "+12V")
+                    match name_to_id.lookup(arg1) {
+                        .Some(existing_id) => return existing_id
+                        .None => {
+                            let new_id = nets.len() + 1
+                            name_to_id.insert(arg1.clone(), new_id)
+                            nets.push(Net { id: new_id, name: arg1.clone() })
+                            return new_id
+                        }
+                    }
+                }
+                .Atom(_) => {}
+            }
+        }
+    }
+    0
+}
+
+pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
+    let root = parse_sexpr(src)?
+    let copper_layers: Vec<str> = []
+    let nets: Vec<Net> = []
+    let name_to_id: Map<str, u64> = Map.new()
+    let pads: Vec<Pad> = []
+    let edge_lines: Vec<EdgeLine> = []
+    let edge_circles: Vec<EdgeCircle> = []
+    let keepouts: Vec<KeepoutRect> = []
+    let ref_tracks: Vec<TrackSeg> = []
+    let ref_vias: Vec<Via> = []
+
+    let top_items = match root {
+        .List(xs) => xs
+        .Atom(_) => fail ParseError { message: "expected (kicad_pcb ...)", pos: 0 }
+    }
+
+    // Pass 1: layers and KiCad 8 top-level nets
+    for item in top_items {
+        if item.is_tag("layers") {
+            match item {
+                .List(ls) => {
+                    for i in 1..ls.len() {
+                        match ls[i] {
+                            .List(ldef) => {
+                                let lname = atom_at(ldef, 1) ?? ""
+                                let lkind = atom_at(ldef, 2) ?? ""
+                                if lkind == "signal" || lkind == "power" || lkind == "mixed" {
+                                    copper_layers.push(move lname)
+                                }
+                            }
+                            .Atom(_) => {}
+                        }
+                    }
+                }
+                .Atom(_) => {}
+            }
+        } else if item.is_tag("net") {
+            match item {
+                .List(ns) => {
+                    let id = u64_at(ns, 1, 0)
+                    let nname = atom_at(ns, 2) ?? ""
+                    if nname.len() > 0 {
+                        name_to_id.insert(nname.clone(), id)
+                    }
+                    nets.push(Net { id, name: move nname })
+                }
+                .Atom(_) => {}
+            }
+        }
+    }
+
+    if copper_layers.len() == 0 {
+        copper_layers.push("F.Cu")
+        copper_layers.push("B.Cu")
+    }
+
+    // Pass 2: geometry, footprints, zones, tracks, vias
+    for item in top_items {
+        match item.tag() {
+            .Some("gr_line") => {
+                match item {
+                    .List(xs) => {
+                        let layer = find_child_str(xs, "layer") ?? ""
+                        if layer == "Edge.Cuts" {
+                            if find_child_xy(xs, "start") is .Some((x1, y1, _)) {
+                                if find_child_xy(xs, "end") is .Some((x2, y2, _)) {
+                                    edge_lines.push(EdgeLine { x1, y1, x2, y2 })
+                                }
+                            }
+                        }
+                    }
+                    .Atom(_) => {}
+                }
+            }
+            .Some("gr_rect") => {
+                match item {
+                    .List(xs) => {
+                        let layer = find_child_str(xs, "layer") ?? ""
+                        if layer == "Edge.Cuts" {
+                            if find_child_xy(xs, "start") is .Some((x1, y1, _)) {
+                                if find_child_xy(xs, "end") is .Some((x2, y2, _)) {
+                                    edge_lines.push(EdgeLine { x1, y1, x2, y2: y1 })
+                                    edge_lines.push(EdgeLine { x1: x2, y1, x2, y2 })
+                                    edge_lines.push(EdgeLine { x1: x2, y1: y2, x2: x1, y2 })
+                                    edge_lines.push(EdgeLine { x1, y1: y2, x2: x1, y2: y1 })
+                                }
+                            }
+                        }
+                    }
+                    .Atom(_) => {}
+                }
+            }
+            .Some("gr_arc") => {
+                match item {
+                    .List(xs) => {
+                        let layer = find_child_str(xs, "layer") ?? ""
+                        if layer == "Edge.Cuts" {
+                            if find_child_xy(xs, "start") is .Some((x1, y1, _)) {
+                                if find_child_xy(xs, "mid") is .Some((xm, ym, _)) {
+                                    if find_child_xy(xs, "end") is .Some((x2, y2, _)) {
+                                        edge_lines.push(EdgeLine { x1, y1, x2: xm, y2: ym })
+                                        edge_lines.push(EdgeLine { x1: xm, y1: ym, x2, y2 })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .Atom(_) => {}
+                }
+            }
+            .Some("gr_circle") => {
+                match item {
+                    .List(xs) => {
+                        let layer = find_child_str(xs, "layer") ?? ""
+                        if layer == "Edge.Cuts" {
+                            if find_child_xy(xs, "center") is .Some((cx, cy, _)) {
+                                if find_child_xy(xs, "end") is .Some((ex, ey, _)) {
+                                    let dx = ex - cx
+                                    let dy = ey - cy
+                                    let r = sqrt_f64(dx * dx + dy * dy)
+                                    edge_circles.push(EdgeCircle { cx, cy, r })
+                                }
+                            }
+                        }
+                    }
+                    .Atom(_) => {}
+                }
+            }
+            .Some("footprint") => {
+                match item {
+                    .List(xs) => {
+                        let (fx, fy, frot) = find_child_xy(xs, "at") ?? (0.0, 0.0, 0.0)
+                        // KiCad rotates footprint local coords counterclockwise by -frot in screen Y-down coords
+                        let (cos_r, sin_r) = cos_sin_deg(-frot)
+                        let fp_ref = ""
+                        for child in xs {
+                            if child.is_tag("property") {
+                                match child {
+                                    .List(ps) => {
+                                        let key = atom_at(ps, 1) ?? ""
+                                        if key == "Reference" {
+                                            fp_ref = atom_at(ps, 2) ?? ""
+                                        }
+                                    }
+                                    .Atom(_) => {}
+                                }
+                            }
+                        }
+                        for child in xs {
+                            if child.is_tag("pad") {
+                                match child {
+                                    .List(ps) => {
+                                        let pnum = atom_at(ps, 1) ?? ""
+                                        let ptype = atom_at(ps, 2) ?? ""
+                                        let pshape_str = atom_at(ps, 3) ?? "rect"
+                                        let shape = parse_pad_shape(pshape_str)
+                                        let (lx, ly, prot) = find_child_xy(ps, "at") ?? (0.0, 0.0, 0.0)
+                                        let (raw_w, raw_h, _) = find_child_xy(ps, "size") ?? (1.0, 1.0, 0.0)
+                                        let (raw_dw, raw_dh) = find_pad_drill(ps)
+                                        let quarter = is_quarter_turn(prot)
+                                        let pw = if quarter { raw_h } else { raw_w }
+                                        let ph = if quarter { raw_w } else { raw_h }
+                                        let drill_w = if quarter { raw_dh } else { raw_dw }
+                                        let drill_h = if quarter { raw_dw } else { raw_dh }
+                                        let wx = fx + lx * cos_r - ly * sin_r
+                                        let wy = fy + lx * sin_r + ly * cos_r
+                                        let net_id = resolve_net_id(mut nets, mut name_to_id, ps)
+                                        let is_thru = ptype == "thru_hole" || ptype == "np_thru_hole"
+                                        let lmask: u32 = 0
+                                        for pchild in ps {
+                                            if pchild.is_tag("layers") {
+                                                match pchild {
+                                                    .List(ls) => {
+                                                        for li in 1..ls.len() {
+                                                            if atom_at(ls, li) is .Some(lname) {
+                                                                lmask = lmask | layer_mask_for_name(copper_layers, lname)
+                                                            }
+                                                        }
+                                                    }
+                                                    .Atom(_) => {}
+                                                }
+                                            }
+                                        }
+                                        if lmask == 0 {
+                                            lmask = if is_thru { layer_mask_for_name(copper_layers, "*.Cu") } else { 1 }
+                                        }
+                                        pads.push(Pad {
+                                            fp_ref: fp_ref.clone()
+                                            number: move pnum
+                                            x: wx
+                                            y: wy
+                                            w: pw
+                                            h: ph
+                                            shape
+                                            drill_w
+                                            drill_h
+                                            net_id
+                                            is_thru
+                                            layer_mask: lmask
+                                        })
+                                    }
+                                    .Atom(_) => {}
+                                }
+                            } else if child.is_tag("zone") {
+                                match child {
+                                    .List(zs) => parse_keepout_zone(zs, copper_layers, mut keepouts)
+                                    .Atom(_) => {}
+                                }
+                            }
+                        }
+                    }
+                    .Atom(_) => {}
+                }
+            }
+            .Some("zone") => {
+                match item {
+                    .List(xs) => parse_keepout_zone(xs, copper_layers, mut keepouts)
+                    .Atom(_) => {}
+                }
+            }
+            .Some("segment") => {
+                match item {
+                    .List(xs) => {
+                        if find_child_xy(xs, "start") is .Some((x1, y1, _)) {
+                            if find_child_xy(xs, "end") is .Some((x2, y2, _)) {
+                                let w = find_child_f64(xs, "width", 0.25)
+                                let lname = find_child_str(xs, "layer") ?? "F.Cu"
+                                let layer = layer_index(copper_layers, lname)
+                                let net_id = resolve_net_id(mut nets, mut name_to_id, xs)
+                                ref_tracks.push(TrackSeg { x1, y1, x2, y2, width: w, layer, net_id })
+                            }
+                        }
+                    }
+                    .Atom(_) => {}
+                }
+            }
+            .Some("arc") => {
+                match item {
+                    .List(xs) => {
+                        if find_child_xy(xs, "start") is .Some((x1, y1, _)) {
+                            if find_child_xy(xs, "mid") is .Some((xm, ym, _)) {
+                                if find_child_xy(xs, "end") is .Some((x2, y2, _)) {
+                                    let w = find_child_f64(xs, "width", 0.25)
+                                    let lname = find_child_str(xs, "layer") ?? "F.Cu"
+                                    let layer = layer_index(copper_layers, lname)
+                                    let net_id = resolve_net_id(mut nets, mut name_to_id, xs)
+                                    ref_tracks.push(TrackSeg { x1, y1, x2: xm, y2: ym, width: w, layer, net_id })
+                                    ref_tracks.push(TrackSeg { x1: xm, y1: ym, x2, y2, width: w, layer, net_id })
+                                }
+                            }
+                        }
+                    }
+                    .Atom(_) => {}
+                }
+            }
+            .Some("via") => {
+                match item {
+                    .List(xs) => {
+                        if find_child_xy(xs, "at") is .Some((x, y, _)) {
+                            let size = find_child_f64(xs, "size", 0.6)
+                            let drill = find_child_f64(xs, "drill", 0.3)
+                            let net_id = resolve_net_id(mut nets, mut name_to_id, xs)
+                            ref_vias.push(Via { x, y, size, drill, net_id })
+                        }
+                    }
+                    .Atom(_) => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Compute bounds from Edge.Cuts (fallback to pads)
+    let has_bounds = false
+    let min_x = 0.0
+    let min_y = 0.0
+    let max_x = 0.0
+    let max_y = 0.0
+
+    for e in edge_lines {
+        if !has_bounds {
+            min_x = e.x1
+            max_x = e.x1
+            min_y = e.y1
+            max_y = e.y1
+            has_bounds = true
+        }
+        if e.x1 < min_x { min_x = e.x1 }
+        if e.x1 > max_x { max_x = e.x1 }
+        if e.y1 < min_y { min_y = e.y1 }
+        if e.y1 > max_y { max_y = e.y1 }
+        if e.x2 < min_x { min_x = e.x2 }
+        if e.x2 > max_x { max_x = e.x2 }
+        if e.y2 < min_y { min_y = e.y2 }
+        if e.y2 > max_y { max_y = e.y2 }
+    }
+    if !has_bounds {
+        for p in pads {
+            if !has_bounds {
+                min_x = p.x - 2.0
+                max_x = p.x + 2.0
+                min_y = p.y - 2.0
+                max_y = p.y + 2.0
+                has_bounds = true
+            } else {
+                if p.x - 2.0 < min_x { min_x = p.x - 2.0 }
+                if p.x + 2.0 > max_x { max_x = p.x + 2.0 }
+                if p.y - 2.0 < min_y { min_y = p.y - 2.0 }
+                if p.y + 2.0 > max_y { max_y = p.y + 2.0 }
+            }
+        }
+    }
+    if !has_bounds {
+        min_x = 0.0
+        min_y = 0.0
+        max_x = 50.0
+        max_y = 50.0
+    }
+
+    Board {
+        name: name.clone()
+        copper_layers: move copper_layers
+        nets: move nets
+        pads: move pads
+        edge_lines: move edge_lines
+        edge_circles: move edge_circles
+        keepouts: move keepouts
+        ref_tracks: move ref_tracks
+        ref_vias: move ref_vias
+        bounds: Bounds { min_x, min_y, max_x, max_y }
+    }
+}
+
+test "parse sample_breakout fixture" {
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("fixtures/kicad/sample_breakout.kicad_pcb")?
+        let b = parse_kicad_pcb("sample_breakout", src)?
+        assert b.copper_layers.len() == 2
+        assert b.nets.len() == 4
+        assert b.pads.len() == 6
+        assert b.keepouts.len() == 1
+        assert b.ref_tracks.len() == 7
+        assert b.ref_vias.len() == 2
+        assert b.bounds.min_x == 100.0
+        assert b.bounds.max_x == 124.0
+    }
+}

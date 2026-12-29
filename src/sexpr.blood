@@ -1,0 +1,154 @@
+namespace pcbviz
+
+@derive(Show, Eq)
+pub struct ParseError {
+    pub message: str
+    pub pos: u64
+}
+
+pub enum SExpr {
+    Atom(str)
+    List(Vec<SExpr>)
+}
+
+pub fn SExpr.as_atom(e: SExpr) -> Option<str> {
+    match e {
+        .Atom(s) => .Some(s.clone())
+        .List(_) => .None
+    }
+}
+
+pub fn SExpr.is_tag(e: SExpr, tag: str) -> bool {
+    match e {
+        .List(items) => {
+            if items.len() == 0 {
+                false
+            } else {
+                match items[0] {
+                    .Atom(s) => s == tag
+                    .List(_) => false
+                }
+            }
+        }
+        .Atom(_) => false
+    }
+}
+
+pub fn SExpr.tag(e: SExpr) -> Option<str> {
+    match e {
+        .List(items) => {
+            if items.len() == 0 {
+                .None
+            } else {
+                match items[0] {
+                    .Atom(s) => .Some(s.clone())
+                    .List(_) => .None
+                }
+            }
+        }
+        .Atom(_) => .None
+    }
+}
+
+fn is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn skip_ws(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let pos = start
+    while pos < n && is_ws(src.byte(pos)) {
+        pos += 1
+    }
+    pos
+}
+
+fn parse_string(src: str, start: u64) -> (str, u64) fails { ParseError } {
+    let n = src.len()
+    let i: u64 = start + 1
+    let out = std.bytes.Bytes.new()
+    while i < n {
+        let b = src.byte(i)
+        if b == 34 {
+            let s = out.to_str() catch {
+                std.Malformed { .. } => fail ParseError { message: "invalid utf-8 in string", pos: start }
+            }
+            return (s, i + 1)
+        }
+        if b == 92 && i + 1 < n {
+            let next = src.byte(i + 1)
+            if next == 110 {
+                out.push_byte(10)
+            } else if next == 116 {
+                out.push_byte(9)
+            } else if next == 114 {
+                out.push_byte(13)
+            } else {
+                out.push_byte(next)
+            }
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    fail ParseError { message: "unterminated string", pos: start }
+}
+
+fn parse_node(src: str, start: u64) -> (SExpr, u64) fails { ParseError } {
+    let pos = skip_ws(src, start)
+    let n = src.len()
+    if pos >= n {
+        fail ParseError { message: "unexpected end of input", pos }
+    }
+    let b = src.byte(pos)
+    if b == 40 {
+        // '('
+        let items: Vec<SExpr> = []
+        let cur = skip_ws(src, pos + 1)
+        while cur < n && src.byte(cur) != 41 {
+            let (child, next_pos) = parse_node(src, cur)?
+            items.push(move child)
+            cur = skip_ws(src, next_pos)
+        }
+        if cur >= n {
+            fail ParseError { message: "unterminated list", pos }
+        }
+        return (.List(move items), cur + 1)
+    }
+    if b == 41 {
+        fail ParseError { message: "unexpected ')'", pos }
+    }
+    if b == 34 {
+        let (s, next_pos) = parse_string(src, pos)?
+        return (.Atom(move s), next_pos)
+    }
+    let end = pos
+    while end < n {
+        let c = src.byte(end)
+        if is_ws(c) || c == 40 || c == 41 {
+            break
+        }
+        end += 1
+    }
+    let atom = src[pos..end].clone()
+    (.Atom(move atom), end)
+}
+
+pub fn parse_sexpr(src: str) -> SExpr fails { ParseError } {
+    let (node, _) = parse_node(src, 0)?
+    node
+}
+
+test "parse simple sexpr" {
+    let node = parse_sexpr("(kicad_pcb (version 20240108) (net 1 \"SDA\"))")?
+    assert node.is_tag("kicad_pcb")
+    match node {
+        .List(items) => {
+            assert items.len() == 3
+            assert items[1].is_tag("version")
+            assert items[2].is_tag("net")
+        }
+        .Atom(_) => assert false
+    }
+}
