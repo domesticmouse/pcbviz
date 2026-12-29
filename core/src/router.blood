@@ -93,6 +93,8 @@ pub struct RouterState {
     pub owner_xor: Vec<u64>
     pub cell_net_refs: Map<NetCellKey, u32>
     pub history: Vec<f64>
+    pub heatmap_cells: Vec<u64>
+    pub heatmap_seen: Vec<u8>
 
     // Diagonal edge tracking per (layer, min_x, min_y) square to forbid X-crossings
     pub diag_fwd_occ: Vec<u32>
@@ -632,6 +634,8 @@ fn init_router_with_max_cells(b: Board, algo: Algo, max_cells: u64) -> RouterSta
         owner_xor: Vec.filled<u64>(total, 0)
         cell_net_refs: Map.new()
         history: Vec.filled<f64>(total, 0.0)
+        heatmap_cells: Vec.with_capacity<u64>(256)
+        heatmap_seen: Vec.filled<u8>(cols * rows, 0)
         diag_fwd_occ: Vec.filled<u32>(total, 0)
         diag_fwd_xor: Vec.filled<u64>(total, 0)
         diag_fwd_refs: Map.new()
@@ -679,6 +683,11 @@ fn add_cell_occ(mut st: RouterState, idx: u64, net_id: u64) {
         st.owner_xor[idx] = st.owner_xor[idx] ^ net_id
         if prev_occ == 1 {
             st.overuse_cells += 1
+            let xy = idx % (st.cols * st.rows)
+            if st.heatmap_seen[xy] == 0 {
+                st.heatmap_seen[xy] = 1
+                st.heatmap_cells.push(xy)
+            }
         }
     }
 }
@@ -992,13 +1001,16 @@ fn finish_iteration(mut st: RouterState) {
             st.phase = if st.overuse_cells == 0 && st.routed_count == st.conns.len() { .Done } else { .Failed }
             return
         }
-        // Update history on overused cells and ramp present congestion penalty
-        let total = st.cols * st.rows * st.layers
+        // Update history on overused cells (via sparse 2D heatmap index) and ramp present congestion penalty
+        let plane = st.cols * st.rows
         let hist_inc = 1.0 + st.pf_iter.to_f64() * 0.25
-        for i in 0..total {
-            if st.occupancy[i] > 1 {
-                let excess = (st.occupancy[i] - 1).to_f64()
-                st.history[i] = st.history[i] + hist_inc * excess
+        for xy in st.heatmap_cells {
+            for l in 0..st.layers {
+                let i = l * plane + xy
+                if st.occupancy[i] > 1 {
+                    let excess = (st.occupancy[i] - 1).to_f64()
+                    st.history[i] = st.history[i] + hist_inc * excess
+                }
             }
         }
         // Targeted rip-up: only re-route connections touching an overused cell (or unrouted)

@@ -27,7 +27,7 @@ pub fn fulfill_pending_board(mut s: pcbviz.core.AppState, mut cmds: ui.Cmds<pcbv
             return
         }
     }
-    pcbviz.core.apply_board_source(mut s, idx, src, mut cmds)
+    let _ = pcbviz.core.apply_board_source(mut s, idx, src, mut cmds)
 }
 
 pub fn main() -> u8 {

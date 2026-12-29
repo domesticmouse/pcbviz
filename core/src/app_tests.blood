@@ -80,7 +80,7 @@ fn loaded_paused_app(src: str, algo: Algo) -> AppState {
     let app = init_app()
     let def_idx = default_board_idx()
     let cmds = ui.Cmds.new<Msg>()
-    apply_board_source(mut app, def_idx, src, mut cmds)
+    assert apply_board_source(mut app, def_idx, src, mut cmds)
     let algo_cmds = ui.Cmds.new<Msg>()
     handle_msg(mut app, Msg.SelectAlgo(algo), mut algo_cmds)
     assert app.run_mode == .Idle
@@ -113,7 +113,7 @@ test "initial apply_board_source auto-plays once while subsequent board switches
     let def_idx = default_board_idx()
     let cmds = ui.Cmds.new<Msg>()
 
-    apply_board_source(mut app, def_idx, sample_inline_pcb(), mut cmds)
+    assert apply_board_source(mut app, def_idx, sample_inline_pcb(), mut cmds)
     assert app.board_idx == def_idx
     assert app.pending_board == .None
     assert !app.auto_play_on_load
@@ -135,7 +135,7 @@ test "initial apply_board_source auto-plays once while subsequent board switches
 
     // Applying the newly selected board lands paused with no auto-scheduled ticks
     let next_cmds = ui.Cmds.new<Msg>()
-    apply_board_source(mut app, 0, sample_inline_pcb(), mut next_cmds)
+    assert apply_board_source(mut app, 0, sample_inline_pcb(), mut next_cmds)
     assert app.board_idx == 0
     assert app.pending_board == .None
     assert app.run_mode == .Idle
@@ -147,7 +147,7 @@ test "apply_board_error and malformed source preserve current board and board_id
     let app = init_app()
     let def_idx = default_board_idx()
     let cmds = ui.Cmds.new<Msg>()
-    apply_board_source(mut app, def_idx, sample_inline_pcb(), mut cmds)
+    assert apply_board_source(mut app, def_idx, sample_inline_pcb(), mut cmds)
 
     let sel_cmds = ui.Cmds.new<Msg>()
     handle_msg(mut app, Msg.SelectBoard(5), mut sel_cmds)
@@ -163,7 +163,7 @@ test "apply_board_error and malformed source preserve current board and board_id
     // Malformed KiCad source also leaves the current board intact
     handle_msg(mut app, Msg.SelectBoard(1), mut sel_cmds)
     let bad_cmds = ui.Cmds.new<Msg>()
-    apply_board_source(mut app, 1, "not_a_list", mut bad_cmds)
+    assert !apply_board_source(mut app, 1, "not_a_list", mut bad_cmds)
     assert app.pending_board == .None
     assert app.board_idx == def_idx
     assert app.board.name == "kick_drum"
@@ -516,7 +516,7 @@ test "RouterPhase.Idle vs RunMode.Idle across Reset, SelectAlgo, SelectBoard, Pa
 
     // SelectBoard + apply_board_source returns both RunMode.Idle and RouterPhase.Idle
     handle_msg(mut app, Msg.SelectBoard(0), mut cmds)
-    apply_board_source(mut app, 0, wide_inline_pcb(), mut cmds)
+    assert apply_board_source(mut app, 0, wide_inline_pcb(), mut cmds)
     assert app.run_mode == .Idle
     assert app.router.phase == .Idle
 
@@ -544,4 +544,218 @@ test "RouterPhase.Idle vs RunMode.Idle across Reset, SelectAlgo, SelectBoard, Pa
     handle_msg(mut iter_app, Msg.Tick(igen), mut icmds)
     assert iter_app.router.total_expansions == 4096
     assert iter_app.run_mode == .SolvingNet { start_q: 0, start_iter: 1, spent: 4096 }
+}
+
+fn tri_signed_area2(t: ui.engine.TriInst) -> f32 {
+    let ax = std.simd.f32x2.lane(t.a, 0)
+    let ay = std.simd.f32x2.lane(t.a, 1)
+    let bx = std.simd.f32x2.lane(t.b, 0)
+    let by = std.simd.f32x2.lane(t.b, 1)
+    let cx = std.simd.f32x2.lane(t.c, 0)
+    let cy = std.simd.f32x2.lane(t.c, 1)
+    (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+}
+
+test "pad geometry counts and consistent clockwise winding across all triangle emitters" {
+    let col = ui.Color.srgb(234, 179, 8, 0.95)
+
+    // push_round_rect: 3 non-overlapping rects (6 tris) + 4 quarter-discs (16 tris) = 22 tris
+    let rr: Vec<ui.engine.TriInst> = []
+    push_round_rect(mut rr, 50.0, 40.0, 24.0, 16.0, col)
+    assert rr.len() == 22
+    for t in rr {
+        assert tri_signed_area2(t) > 0.0
+    }
+
+    // push_capsule (horizontal and vertical): 1 central rect (2 tris) + 2 half-discs (16 tris) = 18 tris
+    let cap_h: Vec<ui.engine.TriInst> = []
+    push_capsule(mut cap_h, 50.0, 40.0, 30.0, 12.0, col)
+    assert cap_h.len() == 18
+    for t in cap_h {
+        assert tri_signed_area2(t) > 0.0
+    }
+
+    let cap_v: Vec<ui.engine.TriInst> = []
+    push_capsule(mut cap_v, 50.0, 40.0, 12.0, 30.0, col)
+    assert cap_v.len() == 18
+    for t in cap_v {
+        assert tri_signed_area2(t) > 0.0
+    }
+
+    // push_rect, push_line (all directions), push_disc, push_ring all emit positive/clockwise winding
+    let misc: Vec<ui.engine.TriInst> = []
+    push_rect(mut misc, 10.0, 10.0, 20.0, 15.0, col)
+    push_line(mut misc, 0.0, 0.0, 20.0, 0.0, 4.0, col)
+    push_line(mut misc, 20.0, 0.0, 0.0, 0.0, 4.0, col)
+    push_line(mut misc, 5.0, 5.0, 15.0, 25.0, 3.0, col)
+    push_line(mut misc, 15.0, 25.0, 5.0, 5.0, 3.0, col)
+    push_disc(mut misc, 30.0, 30.0, 10.0, col)
+    push_ring(mut misc, 60.0, 60.0, 12.0, 2.0, col)
+    assert misc.len() == 2 + 8 + 16 + 32
+    for t in misc {
+        assert tri_signed_area2(t) > 0.0
+    }
+
+    // End-to-end build_board_tris with keepout polygon + all pad shapes has positive winding everywhere
+    let src = """
+(kicad_pcb
+  (version 20260101)
+  (layers
+    (0 "F.Cu" signal)
+    (31 "B.Cu" signal)
+  )
+  (gr_rect (start 0 0) (end 24 16) (layer "Edge.Cuts"))
+  (gr_circle (center 12 8) (end 14 8) (layer "Edge.Cuts"))
+  (zone
+    (layer "F.Cu")
+    (keepout (tracks not_allowed))
+    (polygon (pts (xy 8 2) (xy 16 2) (xy 16 5) (xy 11 5) (xy 11 7) (xy 8 7)))
+  )
+  (footprint "U1" (at 4 4)
+    (pad "1" smd roundrect (at 0 0) (size 2.0 1.4) (layers "F.Cu") (net "SIG_A"))
+    (pad "2" thru_hole oval (at 0 6) (size 2.2 1.2) (drill oval 1.2 0.6) (layers "*.Cu") (net "SIG_B"))
+  )
+  (footprint "U2" (at 20 4)
+    (pad "1" smd rect (at 0 6) (size 2.0 1.4) (layers "F.Cu") (net "SIG_A"))
+    (pad "2" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 0.8) (layers "*.Cu") (net "SIG_B"))
+  )
+)
+"""
+    let app = loaded_paused_app(src, .PathFinder)
+    run_to_end(mut app.router)
+    let tris = build_board_tris(app, 800.0, 600.0)
+    assert tris.len() > 80
+    for t in tris {
+        assert tri_signed_area2(t) > 0.0
+    }
+}
+
+test "sparse heatmap_cells matches full-grid history and occupancy after multi-iteration routing" {
+    let pitch = 0.40
+    let conflict_board = Board {
+        name: "heatmap_parity"
+        copper_layers: ["F.Cu", "B.Cu"]
+        nets: [
+            Net { id: 1, name: "N1" },
+            Net { id: 2, name: "N2" },
+            Net { id: 3, name: "N3" }
+        ]
+        pads: [
+            Pad { fp_ref: "P1", number: "1", x: 1.5 * pitch, y: 1.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 1, is_thru: false, layer_mask: 1 },
+            Pad { fp_ref: "P2", number: "1", x: 8.5 * pitch, y: 8.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 1, is_thru: false, layer_mask: 1 },
+            Pad { fp_ref: "P3", number: "1", x: 1.5 * pitch, y: 8.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 2, is_thru: false, layer_mask: 1 },
+            Pad { fp_ref: "P4", number: "1", x: 8.5 * pitch, y: 1.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 2, is_thru: false, layer_mask: 1 },
+            Pad { fp_ref: "P5", number: "1", x: 1.5 * pitch, y: 5.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 3, is_thru: false, layer_mask: 1 },
+            Pad { fp_ref: "P6", number: "1", x: 8.5 * pitch, y: 5.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 3, is_thru: false, layer_mask: 1 }
+        ]
+        edge_lines: []
+        edge_circles: []
+        keepouts: []
+        ref_tracks: []
+        ref_vias: []
+        bounds: Bounds { min_x: 0.0, min_y: 0.0, max_x: 10.0 * pitch, max_y: 10.0 * pitch }
+    }
+    let app = init_app()
+    app.auto_play_on_load = false
+    app.pending_board = .None
+    app.board = move conflict_board
+    app.router = init_router(app.board, .PathFinder)
+    run_to_end(mut app.router)
+    assert app.router.phase == .Done
+    assert app.router.pf_iter > 1
+    assert app.router.heatmap_cells.len() > 0
+
+    let cols = app.router.cols
+    let rows = app.router.rows
+    let layers = app.router.layers
+    let plane = cols * rows
+
+    // Verify heatmap_cells has no duplicates and matches heatmap_seen exactly
+    let seen_count: u64 = 0
+    for xy in 0..plane {
+        if app.router.heatmap_seen[xy] != 0 {
+            seen_count += 1
+        }
+    }
+    assert seen_count == app.router.heatmap_cells.len()
+    for xy in app.router.heatmap_cells {
+        assert xy < plane
+        assert app.router.heatmap_seen[xy] == 1
+    }
+
+    // Every 2D cell with non-zero history or overuse on any layer must be tracked in heatmap_cells
+    let full_grid_active: u64 = 0
+    for y in 0..rows {
+        for x in 0..cols {
+            let max_h: f64 = 0.0
+            let max_occ: u32 = 0
+            for l in 0..layers {
+                let idx = cell_idx(cols, rows, l, x, y)
+                if app.router.history[idx] > max_h { max_h = app.router.history[idx] }
+                if app.router.occupancy[idx] > max_occ { max_occ = app.router.occupancy[idx] }
+            }
+            if max_h > 0.01 || max_occ > 1 {
+                let xy = y * cols + x
+                assert app.router.heatmap_seen[xy] == 1
+                full_grid_active += 1
+            }
+        }
+    }
+    assert full_grid_active > 0
+
+    // Toggling show_heatmap changes build_board_tris by exactly 2 * full_grid_active triangles
+    app.show_heatmap = true
+    let with_hm = build_board_tris(app, 600.0, 600.0)
+    app.show_heatmap = false
+    let without_hm = build_board_tris(app, 600.0, 600.0)
+    assert with_hm.len() == without_hm.len() + full_grid_active * 2
+}
+
+test "UI polish: apply_board_source bool, active-board re-click no-op, ZoomIn clamp, format_f64_1 rounding" {
+    // 1. apply_board_source bool return for valid, out-of-bounds, and malformed inputs
+    let app = init_app()
+    let def_idx = default_board_idx()
+    let cmds = ui.Cmds.new<Msg>()
+    assert !apply_board_source(mut app, 999, sample_inline_pcb(), mut cmds)
+    assert !apply_board_source(mut app, def_idx, "(broken", mut cmds)
+    assert apply_board_source(mut app, def_idx, sample_inline_pcb(), mut cmds)
+
+    // 2. Re-clicking the currently active board is a complete no-op
+    let tick_cmds = ui.Cmds.new<Msg>()
+    let gen_before = app.tick_gen
+    let mode_before = app.run_mode
+    let status_before = app.status_msg.clone()
+    let _ = step_micro(mut app.router, 10)
+    let exp_before = app.router.total_expansions
+    assert exp_before > 0
+
+    handle_msg(mut app, Msg.SelectBoard(def_idx), mut tick_cmds)
+    assert app.pending_board.is_none()
+    assert app.tick_gen == gen_before
+    assert app.run_mode == mode_before
+    assert app.status_msg == status_before
+    assert app.router.total_expansions == exp_before
+    assert tick_cmds.len() == 0
+
+    // 3. Msg.ZoomIn upper clamp prevents f32 overflow to Infinity
+    for _ in 0..200 {
+        handle_msg(mut app, Msg.ZoomIn, mut tick_cmds)
+    }
+    assert app.zoom.is_finite()
+    assert app.zoom == 50.0
+    for _ in 0..200 {
+        handle_msg(mut app, Msg.ZoomOut, mut tick_cmds)
+    }
+    assert app.zoom == 0.2
+
+    // 4. format_f64_1 rounds instead of truncating
+    assert format_f64_1(0.0) == "0.0"
+    assert format_f64_1(-1.5) == "0.0"
+    assert format_f64_1(std.f64.NAN) == "0.0"
+    assert format_f64_1(0.4) == "0.4"
+    assert format_f64_1(1.94) == "1.9"
+    assert format_f64_1(1.95) == "2.0"
+    assert format_f64_1(1.99) == "2.0"
+    assert format_f64_1(12.349) == "12.3"
+    assert format_f64_1(12.35) == "12.4"
 }
