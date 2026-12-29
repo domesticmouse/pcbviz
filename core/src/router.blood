@@ -1591,6 +1591,10 @@ fn make_bounds_test_board(bounds: Bounds, layers: u64) -> Board {
         keepouts: []
         ref_tracks: []
         ref_vias: []
+        graphic_lines: []
+        graphic_circles: []
+        graphic_tris: []
+        texts: []
         bounds
     }
 }
@@ -1677,6 +1681,10 @@ test "init_router bounds safety: NaN, Inf, inverted, huge, and extreme aspect ra
         ]
         ref_tracks: []
         ref_vias: []
+        graphic_lines: []
+        graphic_circles: []
+        graphic_tris: []
+        texts: []
         bounds: Bounds { min_x: 0.0, min_y: 0.0, max_x: 10.0, max_y: 10.0 }
     }
     let dirty_st = init_router(dirty, .PathFinder)
@@ -1752,6 +1760,10 @@ test "4-layer through-via barrel stamps intermediate layers in same_net_gen" {
         keepouts: []
         ref_tracks: []
         ref_vias: []
+        graphic_lines: []
+        graphic_circles: []
+        graphic_tris: []
+        texts: []
         bounds: Bounds { min_x: 0.0, min_y: 0.0, max_x: 10.0 * pitch, max_y: 6.0 * pitch }
     }
     let st = init_router(b, .PathFinder)
@@ -1894,6 +1906,10 @@ test "RouterPhase.Idle lifecycle, step_micro budget=0/N, and step_net transition
         keepouts: []
         ref_tracks: []
         ref_vias: []
+        graphic_lines: []
+        graphic_circles: []
+        graphic_tris: []
+        texts: []
         bounds: Bounds { min_x: 0.0, min_y: 0.0, max_x: 8.0 * pitch, max_y: 8.0 * pitch }
     }
     let pf_a = init_router(conflict_board, .PathFinder)

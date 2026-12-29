@@ -100,6 +100,73 @@ pub struct Via {
     pub net_id: u64
 }
 
+@derive(Copy, Eq, Show)
+pub enum GraphicLayer {
+    FSilkS
+    BSilkS
+    FFab
+    BFab
+    FCrtYd
+    BCrtYd
+    DwgsUser
+    CmtsUser
+    Eco1User
+    Eco2User
+    UserOther
+}
+
+@derive(Copy, Show)
+pub struct GraphicLine {
+    pub x1: f64
+    pub y1: f64
+    pub x2: f64
+    pub y2: f64
+    pub width: f64
+    pub layer: GraphicLayer
+}
+
+@derive(Copy, Show)
+pub struct GraphicCircle {
+    pub cx: f64
+    pub cy: f64
+    pub r: f64
+    pub width: f64
+    pub filled: bool
+    pub layer: GraphicLayer
+}
+
+@derive(Copy, Show)
+pub struct GraphicTri {
+    pub ax: f64
+    pub ay: f64
+    pub bx: f64
+    pub by: f64
+    pub cx: f64
+    pub cy: f64
+    pub layer: GraphicLayer
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextAlign {
+    Center
+    Left
+    Right
+}
+
+@derive(Show)
+pub struct BoardText {
+    pub text: str
+    pub x: f64
+    pub y: f64
+    pub rot_deg: f64
+    pub size_x: f64
+    pub size_y: f64
+    pub thickness: f64
+    pub mirror: bool
+    pub align: TextAlign
+    pub layer: GraphicLayer
+}
+
 pub struct Board {
     pub name: str
     pub copper_layers: Vec<str>
@@ -110,6 +177,10 @@ pub struct Board {
     pub keepouts: Vec<Keepout>
     pub ref_tracks: Vec<TrackSeg>
     pub ref_vias: Vec<Via>
+    pub graphic_lines: Vec<GraphicLine>
+    pub graphic_circles: Vec<GraphicCircle>
+    pub graphic_tris: Vec<GraphicTri>
+    pub texts: Vec<BoardText>
     pub bounds: Bounds
 }
 
@@ -505,6 +576,285 @@ fn layer_mask_for_name(copper_layers: Vec<str>, name: str) -> u32 {
     0
 }
 
+fn parse_graphic_layer(name: str) -> Option<GraphicLayer> {
+    if name == "F.SilkS" || name == "F.Silkscreen" {
+        .Some(.FSilkS)
+    } else if name == "B.SilkS" || name == "B.Silkscreen" {
+        .Some(.BSilkS)
+    } else if name == "F.Fab" {
+        .Some(.FFab)
+    } else if name == "B.Fab" {
+        .Some(.BFab)
+    } else if name == "F.CrtYd" || name == "F.Courtyard" {
+        .Some(.FCrtYd)
+    } else if name == "B.CrtYd" || name == "B.Courtyard" {
+        .Some(.BCrtYd)
+    } else if name == "Dwgs.User" || name == "User.Drawings" {
+        .Some(.DwgsUser)
+    } else if name == "Cmts.User" || name == "User.Comments" {
+        .Some(.CmtsUser)
+    } else if name == "Eco1.User" || name == "User.Eco1" {
+        .Some(.Eco1User)
+    } else if name == "Eco2.User" || name == "User.Eco2" {
+        .Some(.Eco2User)
+    } else if name.starts_with("User.") {
+        .Some(.UserOther)
+    } else {
+        .None
+    }
+}
+
+fn find_stroke_width(items: Vec<SExpr>, fallback: f64) -> f64 fails { ParseError } {
+    for child in items {
+        if child.is_tag("stroke") {
+            match child {
+                .List(sub) => {
+                    let w = find_child_f64(sub, "width", fallback)?
+                    return w
+                }
+                .Atom(_) => {}
+            }
+        }
+    }
+    find_child_f64(items, "width", fallback)?
+}
+
+fn find_is_filled(items: Vec<SExpr>) -> bool {
+    match find_child_str(items, "fill") {
+        .Some(v) => v == "yes" || v == "solid"
+        .None => false
+    }
+}
+
+fn is_hide_node(node: SExpr) -> bool {
+    match node {
+        .Atom(s) => s == "hide"
+        .List(sub) => {
+            if sub.len() > 0 && sub[0].as_atom() == .Some("hide") {
+                if sub.len() == 1 {
+                    true
+                } else {
+                    atom_at(sub, 1) != .Some("no")
+                }
+            } else {
+                false
+            }
+        }
+    }
+}
+
+fn find_is_hidden(items: Vec<SExpr>) -> bool {
+    for i in 1..items.len() {
+        if is_hide_node(items[i]) {
+            return true
+        }
+        if items[i].is_tag("effects") {
+            match items[i] {
+                .List(es) => {
+                    for ei in 1..es.len() {
+                        if is_hide_node(es[ei]) {
+                            return true
+                        }
+                    }
+                }
+                .Atom(_) => {}
+            }
+        }
+    }
+    false
+}
+
+fn parse_text_effects(items: Vec<SExpr>) -> (f64, f64, f64, bool, TextAlign) fails { ParseError } {
+    let size_x = 1.0
+    let size_y = 1.0
+    let thickness = 0.15
+    let mirror = false
+    let align = TextAlign.Center
+    for child in items {
+        if child.is_tag("effects") {
+            match child {
+                .List(es) => {
+                    for ec in es {
+                        if ec.is_tag("font") {
+                            match ec {
+                                .List(fs) => {
+                                    if find_child_xy(fs, "size")? is .Some((sx, sy, _)) {
+                                        if sx > 0.0 { size_x = sx }
+                                        if sy > 0.0 { size_y = sy }
+                                    }
+                                    let th = find_child_f64(fs, "thickness", thickness)?
+                                    if th > 0.0 { thickness = th }
+                                }
+                                .Atom(_) => {}
+                            }
+                        } else if ec.is_tag("justify") {
+                            match ec {
+                                .List(js) => {
+                                    for ji in 1..js.len() {
+                                        match atom_at(js, ji) {
+                                            .Some("mirror") => mirror = true
+                                            .Some("left") => align = .Left
+                                            .Some("right") => align = .Right
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                .Atom(_) => {}
+                            }
+                        }
+                    }
+                }
+                .Atom(_) => {}
+            }
+        }
+    }
+    (size_x, size_y, thickness, mirror, align)
+}
+
+fn transform_fp_pt(fx: f64, fy: f64, cos_r: f64, sin_r: f64, lx: f64, ly: f64) -> (f64, f64) fails { ParseError } {
+    let wx = check_finite(fx + lx * cos_r - ly * sin_r, "fp.x")?
+    let wy = check_finite(fy + lx * sin_r + ly * cos_r, "fp.y")?
+    (wx, wy)
+}
+
+fn push_positive_graphic_tri(
+    mut out: Vec<GraphicTri>,
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    cx: f64,
+    cy: f64,
+    layer: GraphicLayer,
+) {
+    let area2 = cross2d(ax, ay, bx, by, cx, cy)
+    if !area2.is_finite() || area2.abs() <= 1e-12 {
+        return
+    }
+    if area2 > 0.0 {
+        out.push(GraphicTri { ax, ay, bx, by, cx, cy, layer })
+    } else {
+        out.push(GraphicTri { ax, ay, bx: cx, by: cy, cx: bx, cy: by, layer })
+    }
+}
+
+fn push_graphic_quad(
+    mut lines: Vec<GraphicLine>,
+    mut tris: Vec<GraphicTri>,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    x3: f64,
+    y3: f64,
+    width: f64,
+    filled: bool,
+    layer: GraphicLayer,
+) {
+    if filled {
+        push_positive_graphic_tri(mut tris, x0, y0, x1, y1, x2, y2, layer)
+        push_positive_graphic_tri(mut tris, x0, y0, x2, y2, x3, y3, layer)
+    }
+    if !filled || width > 0.0 {
+        let w = if width > 0.0 { width } else { 0.12 }
+        lines.push(GraphicLine { x1: x0, y1: y0, x2: x1, y2: y1, width: w, layer })
+        lines.push(GraphicLine { x1: x1, y1: y1, x2: x2, y2: y2, width: w, layer })
+        lines.push(GraphicLine { x1: x2, y1: y2, x2: x3, y2: y3, width: w, layer })
+        lines.push(GraphicLine { x1: x3, y1: y3, x2: x0, y2: y0, width: w, layer })
+    }
+}
+
+fn push_graphic_poly(
+    mut lines: Vec<GraphicLine>,
+    mut tris: Vec<GraphicTri>,
+    pts: Vec<Point>,
+    width: f64,
+    filled: bool,
+    layer: GraphicLayer,
+) {
+    let n = pts.len()
+    if n < 2 {
+        return
+    }
+    if filled && n >= 3 {
+        let min_x = pts[0].x
+        let max_x = pts[0].x
+        let min_y = pts[0].y
+        let max_y = pts[0].y
+        for i in 1..n {
+            if pts[i].x < min_x { min_x = pts[i].x }
+            if pts[i].x > max_x { max_x = pts[i].x }
+            if pts[i].y < min_y { min_y = pts[i].y }
+            if pts[i].y > max_y { max_y = pts[i].y }
+        }
+        let bounds = Bounds { min_x, min_y, max_x, max_y }
+        let poly_tris = triangulate_polygon(pts, bounds)
+        for t in poly_tris {
+            push_positive_graphic_tri(mut tris, t.ax, t.ay, t.bx, t.by, t.cx, t.cy, layer)
+        }
+    }
+    if !filled || width > 0.0 {
+        let w = if width > 0.0 { width } else { 0.12 }
+        for i in 0..n {
+            let a = pts[i]
+            let b = pts[(i + 1) % n]
+            lines.push(GraphicLine { x1: a.x, y1: a.y, x2: b.x, y2: b.y, width: w, layer })
+        }
+    }
+}
+
+fn push_graphic_arc(
+    mut lines: Vec<GraphicLine>,
+    x1: f64,
+    y1: f64,
+    xm: f64,
+    ym: f64,
+    x2: f64,
+    y2: f64,
+    width: f64,
+    layer: GraphicLayer,
+) {
+    let w = if width > 0.0 { width } else { 0.12 }
+    let d = 2.0 * (x1 * (ym - y2) + xm * (y2 - y1) + x2 * (y1 - ym))
+    if !d.is_finite() || d.abs() < 1e-9 {
+        lines.push(GraphicLine { x1, y1, x2: xm, y2: ym, width: w, layer })
+        lines.push(GraphicLine { x1: xm, y1: ym, x2, y2, width: w, layer })
+        return
+    }
+    let s1 = x1 * x1 + y1 * y1
+    let sm = xm * xm + ym * ym
+    let s2 = x2 * x2 + y2 * y2
+    let cx = (s1 * (ym - y2) + sm * (y2 - y1) + s2 * (y1 - ym)) / d
+    let cy = (s1 * (x2 - xm) + sm * (x1 - x2) + s2 * (xm - x1)) / d
+    let r = std.f64.hypot(x1 - cx, y1 - cy)
+    if !cx.is_finite() || !cy.is_finite() || !r.is_finite() || r <= 1e-6 || r > 1e6 {
+        lines.push(GraphicLine { x1, y1, x2: xm, y2: ym, width: w, layer })
+        lines.push(GraphicLine { x1: xm, y1: ym, x2, y2, width: w, layer })
+        return
+    }
+    let a1 = std.f64.atan2(y1 - cy, x1 - cx)
+    let am = std.f64.atan2(ym - cy, xm - cx)
+    let a2 = std.f64.atan2(y2 - cy, x2 - cx)
+    let two_pi = 2.0 * std.f64.PI
+    let dm = (am - a1).rem_euclid(two_pi)
+    let d2 = (a2 - a1).rem_euclid(two_pi)
+    let sweep = if dm <= d2 { d2 } else { d2 - two_pi }
+    let steps: u64 = 10
+    let px = x1
+    let py = y1
+    for i in 1..=steps {
+        let ang = a1 + sweep * (i.to_f64() / steps.to_f64())
+        let (sa, ca) = std.f64.sin_cos(ang)
+        let nx = if i == steps { x2 } else { cx + r * ca }
+        let ny = if i == steps { y2 } else { cy + r * sa }
+        lines.push(GraphicLine { x1: px, y1: py, x2: nx, y2: ny, width: w, layer })
+        px = nx
+        py = ny
+    }
+}
+
 fn find_child_xy(items: Vec<SExpr>, tag: str) -> Option<(f64, f64, f64)> fails { ParseError } {
     for child in items {
         if child.is_tag(tag) {
@@ -765,6 +1115,10 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
     let keepouts: Vec<Keepout> = []
     let ref_tracks: Vec<TrackSeg> = []
     let ref_vias: Vec<Via> = []
+    let graphic_lines: Vec<GraphicLine> = []
+    let graphic_circles: Vec<GraphicCircle> = []
+    let graphic_tris: Vec<GraphicTri> = []
+    let texts: Vec<BoardText> = []
 
     let top_items = match root {
         .List(xs) => xs
@@ -831,6 +1185,13 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
                                     edge_lines.push(EdgeLine { x1, y1, x2, y2 })
                                 }
                             }
+                        } else if parse_graphic_layer(layer) is .Some(gl) {
+                            if find_child_xy(xs, "start")? is .Some((x1, y1, _)) {
+                                if find_child_xy(xs, "end")? is .Some((x2, y2, _)) {
+                                    let w = find_stroke_width(xs, 0.12)?
+                                    graphic_lines.push(GraphicLine { x1, y1, x2, y2, width: w, layer: gl })
+                                }
+                            }
                         }
                     }
                     .Atom(_) => {}
@@ -849,6 +1210,21 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
                                     edge_lines.push(EdgeLine { x1, y1: y2, x2: x1, y2: y1 })
                                 }
                             }
+                        } else if parse_graphic_layer(layer) is .Some(gl) {
+                            if find_child_xy(xs, "start")? is .Some((x1, y1, _)) {
+                                if find_child_xy(xs, "end")? is .Some((x2, y2, _)) {
+                                    let w = find_stroke_width(xs, 0.12)?
+                                    let filled = find_is_filled(xs)
+                                    push_graphic_quad(
+                                        mut graphic_lines,
+                                        mut graphic_tris,
+                                        x1, y1, x2, y1, x2, y2, x1, y2,
+                                        w,
+                                        filled,
+                                        gl,
+                                    )
+                                }
+                            }
                         }
                     }
                     .Atom(_) => {}
@@ -864,6 +1240,15 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
                                     if find_child_xy(xs, "end")? is .Some((x2, y2, _)) {
                                         edge_lines.push(EdgeLine { x1, y1, x2: xm, y2: ym })
                                         edge_lines.push(EdgeLine { x1: xm, y1: ym, x2, y2 })
+                                    }
+                                }
+                            }
+                        } else if parse_graphic_layer(layer) is .Some(gl) {
+                            if find_child_xy(xs, "start")? is .Some((x1, y1, _)) {
+                                if find_child_xy(xs, "mid")? is .Some((xm, ym, _)) {
+                                    if find_child_xy(xs, "end")? is .Some((x2, y2, _)) {
+                                        let w = find_stroke_width(xs, 0.12)?
+                                        push_graphic_arc(mut graphic_lines, x1, y1, xm, ym, x2, y2, w, gl)
                                     }
                                 }
                             }
@@ -886,6 +1271,11 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
                                     edge_lines.push(EdgeLine { x1: a.x, y1: a.y, x2: b.x, y2: b.y })
                                 }
                             }
+                        } else if parse_graphic_layer(layer) is .Some(gl) {
+                            let poly_pts = parse_pts_from_container(xs, "gr_poly")?
+                            let w = find_stroke_width(xs, 0.12)?
+                            let filled = find_is_filled(xs)
+                            push_graphic_poly(mut graphic_lines, mut graphic_tris, poly_pts, w, filled, gl)
                         }
                     }
                     .Atom(_) => {}
@@ -904,6 +1294,45 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
                                     edge_circles.push(EdgeCircle { cx, cy, r })
                                 }
                             }
+                        } else if parse_graphic_layer(layer) is .Some(gl) {
+                            if find_child_xy(xs, "center")? is .Some((cx, cy, _)) {
+                                if find_child_xy(xs, "end")? is .Some((ex, ey, _)) {
+                                    let dx = check_finite(ex - cx, "gr_circle.dx")?
+                                    let dy = check_finite(ey - cy, "gr_circle.dy")?
+                                    let r = check_finite(std.f64.hypot(dx, dy), "gr_circle.r")?
+                                    let w = find_stroke_width(xs, 0.12)?
+                                    let filled = find_is_filled(xs)
+                                    graphic_circles.push(GraphicCircle { cx, cy, r, width: w, filled, layer: gl })
+                                }
+                            }
+                        }
+                    }
+                    .Atom(_) => {}
+                }
+            }
+            .Some("gr_text") => {
+                match item {
+                    .List(xs) => {
+                        let txt = atom_at(xs, 1) ?? ""
+                        if !txt.is_empty() && !find_is_hidden(xs) {
+                            let layer = find_child_str(xs, "layer") ?? ""
+                            if parse_graphic_layer(layer) is .Some(gl) {
+                                if find_child_xy(xs, "at")? is .Some((tx, ty, trot)) {
+                                    let (sx, sy, th, mirror, align) = parse_text_effects(xs)?
+                                    texts.push(BoardText {
+                                        text: move txt
+                                        x: tx
+                                        y: ty
+                                        rot_deg: trot
+                                        size_x: sx
+                                        size_y: sy
+                                        thickness: th
+                                        mirror
+                                        align
+                                        layer: gl
+                                    })
+                                }
+                            }
                         }
                     }
                     .Atom(_) => {}
@@ -916,6 +1345,7 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
                         // KiCad rotates footprint local coords counterclockwise by -frot in screen Y-down coords
                         let (cos_r, sin_r) = cos_sin_deg(-frot)
                         let fp_ref = ""
+                        let fp_val = ""
                         for child in xs {
                             if child.is_tag("property") {
                                 match child {
@@ -923,6 +1353,8 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
                                         let key = atom_at(ps, 1) ?? ""
                                         if key == "Reference" {
                                             fp_ref = atom_at(ps, 2) ?? ""
+                                        } else if key == "Value" {
+                                            fp_val = atom_at(ps, 2) ?? ""
                                         }
                                     }
                                     .Atom(_) => {}
@@ -987,6 +1419,175 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
                             } else if child.is_tag("zone") {
                                 match child {
                                     .List(zs) => parse_keepout_zone(zs, copper_layers, mut keepouts)?
+                                    .Atom(_) => {}
+                                }
+                            } else if child.is_tag("fp_line") {
+                                match child {
+                                    .List(fs) => {
+                                        let layer = find_child_str(fs, "layer") ?? ""
+                                        if parse_graphic_layer(layer) is .Some(gl) {
+                                            if find_child_xy(fs, "start")? is .Some((lx1, ly1, _)) {
+                                                if find_child_xy(fs, "end")? is .Some((lx2, ly2, _)) {
+                                                    let (x1, y1) = transform_fp_pt(fx, fy, cos_r, sin_r, lx1, ly1)?
+                                                    let (x2, y2) = transform_fp_pt(fx, fy, cos_r, sin_r, lx2, ly2)?
+                                                    let w = find_stroke_width(fs, 0.12)?
+                                                    graphic_lines.push(GraphicLine { x1, y1, x2, y2, width: w, layer: gl })
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .Atom(_) => {}
+                                }
+                            } else if child.is_tag("fp_rect") {
+                                match child {
+                                    .List(fs) => {
+                                        let layer = find_child_str(fs, "layer") ?? ""
+                                        if parse_graphic_layer(layer) is .Some(gl) {
+                                            if find_child_xy(fs, "start")? is .Some((lx1, ly1, _)) {
+                                                if find_child_xy(fs, "end")? is .Some((lx2, ly2, _)) {
+                                                    let (x0, y0) = transform_fp_pt(fx, fy, cos_r, sin_r, lx1, ly1)?
+                                                    let (x1, y1) = transform_fp_pt(fx, fy, cos_r, sin_r, lx2, ly1)?
+                                                    let (x2, y2) = transform_fp_pt(fx, fy, cos_r, sin_r, lx2, ly2)?
+                                                    let (x3, y3) = transform_fp_pt(fx, fy, cos_r, sin_r, lx1, ly2)?
+                                                    let w = find_stroke_width(fs, 0.12)?
+                                                    let filled = find_is_filled(fs)
+                                                    push_graphic_quad(
+                                                        mut graphic_lines,
+                                                        mut graphic_tris,
+                                                        x0, y0, x1, y1, x2, y2, x3, y3,
+                                                        w,
+                                                        filled,
+                                                        gl,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .Atom(_) => {}
+                                }
+                            } else if child.is_tag("fp_circle") {
+                                match child {
+                                    .List(fs) => {
+                                        let layer = find_child_str(fs, "layer") ?? ""
+                                        if parse_graphic_layer(layer) is .Some(gl) {
+                                            if find_child_xy(fs, "center")? is .Some((lcx, lcy, _)) {
+                                                if find_child_xy(fs, "end")? is .Some((lex, ley, _)) {
+                                                    let (cx, cy) = transform_fp_pt(fx, fy, cos_r, sin_r, lcx, lcy)?
+                                                    let (ex, ey) = transform_fp_pt(fx, fy, cos_r, sin_r, lex, ley)?
+                                                    let dx = check_finite(ex - cx, "fp_circle.dx")?
+                                                    let dy = check_finite(ey - cy, "fp_circle.dy")?
+                                                    let r = check_finite(std.f64.hypot(dx, dy), "fp_circle.r")?
+                                                    let w = find_stroke_width(fs, 0.12)?
+                                                    let filled = find_is_filled(fs)
+                                                    graphic_circles.push(GraphicCircle { cx, cy, r, width: w, filled, layer: gl })
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .Atom(_) => {}
+                                }
+                            } else if child.is_tag("fp_arc") {
+                                match child {
+                                    .List(fs) => {
+                                        let layer = find_child_str(fs, "layer") ?? ""
+                                        if parse_graphic_layer(layer) is .Some(gl) {
+                                            if find_child_xy(fs, "start")? is .Some((lx1, ly1, _)) {
+                                                if find_child_xy(fs, "mid")? is .Some((lxm, lym, _)) {
+                                                    if find_child_xy(fs, "end")? is .Some((lx2, ly2, _)) {
+                                                        let (x1, y1) = transform_fp_pt(fx, fy, cos_r, sin_r, lx1, ly1)?
+                                                        let (xm, ym) = transform_fp_pt(fx, fy, cos_r, sin_r, lxm, lym)?
+                                                        let (x2, y2) = transform_fp_pt(fx, fy, cos_r, sin_r, lx2, ly2)?
+                                                        let w = find_stroke_width(fs, 0.12)?
+                                                        push_graphic_arc(mut graphic_lines, x1, y1, xm, ym, x2, y2, w, gl)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .Atom(_) => {}
+                                }
+                            } else if child.is_tag("fp_poly") {
+                                match child {
+                                    .List(fs) => {
+                                        let layer = find_child_str(fs, "layer") ?? ""
+                                        if parse_graphic_layer(layer) is .Some(gl) {
+                                            let local_pts = parse_pts_from_container(fs, "fp_poly")?
+                                            let world_pts: Vec<Point> = []
+                                            for lp in local_pts {
+                                                let (wx, wy) = transform_fp_pt(fx, fy, cos_r, sin_r, lp.x, lp.y)?
+                                                world_pts.push(Point { x: wx, y: wy })
+                                            }
+                                            let w = find_stroke_width(fs, 0.12)?
+                                            let filled = find_is_filled(fs)
+                                            push_graphic_poly(mut graphic_lines, mut graphic_tris, world_pts, w, filled, gl)
+                                        }
+                                    }
+                                    .Atom(_) => {}
+                                }
+                            } else if child.is_tag("fp_text") {
+                                match child {
+                                    .List(ts) => {
+                                        if !find_is_hidden(ts) {
+                                            let layer = find_child_str(ts, "layer") ?? ""
+                                            if parse_graphic_layer(layer) is .Some(gl) {
+                                                let raw_txt = atom_at(ts, 2) ?? ""
+                                                let txt = if raw_txt == r"${REFERENCE}" {
+                                                    fp_ref.clone()
+                                                } else if raw_txt == r"${VALUE}" {
+                                                    fp_val.clone()
+                                                } else {
+                                                    move raw_txt
+                                                }
+                                                if !txt.is_empty() {
+                                                    let (lx, ly, trot) = find_child_xy(ts, "at")? ?? (0.0, 0.0, 0.0)
+                                                    let (wx, wy) = transform_fp_pt(fx, fy, cos_r, sin_r, lx, ly)?
+                                                    let (sx, sy, th, mirror, align) = parse_text_effects(ts)?
+                                                    texts.push(BoardText {
+                                                        text: move txt
+                                                        x: wx
+                                                        y: wy
+                                                        rot_deg: trot
+                                                        size_x: sx
+                                                        size_y: sy
+                                                        thickness: th
+                                                        mirror
+                                                        align
+                                                        layer: gl
+                                                    })
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .Atom(_) => {}
+                                }
+                            } else if child.is_tag("property") {
+                                match child {
+                                    .List(ps) => {
+                                        if !find_is_hidden(ps) {
+                                            let layer = find_child_str(ps, "layer") ?? ""
+                                            if parse_graphic_layer(layer) is .Some(gl) {
+                                                let val = atom_at(ps, 2) ?? ""
+                                                if !val.is_empty() {
+                                                    if find_child_xy(ps, "at")? is .Some((lx, ly, trot)) {
+                                                        let (wx, wy) = transform_fp_pt(fx, fy, cos_r, sin_r, lx, ly)?
+                                                        let (sx, sy, th, mirror, align) = parse_text_effects(ps)?
+                                                        texts.push(BoardText {
+                                                            text: move val
+                                                            x: wx
+                                                            y: wy
+                                                            rot_deg: trot
+                                                            size_x: sx
+                                                            size_y: sy
+                                                            thickness: th
+                                                            mirror
+                                                            align
+                                                            layer: gl
+                                                        })
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     .Atom(_) => {}
                                 }
                             }
@@ -1141,6 +1742,10 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
         keepouts: move keepouts
         ref_tracks: move ref_tracks
         ref_vias: move ref_vias
+        graphic_lines: move graphic_lines
+        graphic_circles: move graphic_circles
+        graphic_tris: move graphic_tris
+        texts: move texts
         bounds
     }
 }
@@ -1369,6 +1974,10 @@ test "polygon Keepout ear-clipping triangulation and concave/circular rasterizat
         keepouts: [move l_ko]
         ref_tracks: []
         ref_vias: []
+        graphic_lines: []
+        graphic_circles: []
+        graphic_tris: []
+        texts: []
         bounds: Bounds { min_x: 0.0, min_y: 0.0, max_x: 12.0, max_y: 12.0 }
     }
     let st_l = init_router(lb, .PathFinder)
@@ -1444,4 +2053,51 @@ test "stdlib math sqrt, hypot, and cos_sin_deg accuracy on large inputs" {
     let (cbig, sbig) = cos_sin_deg(360000090.0)
     assert cbig.abs() < 1e-12
     assert (sbig - 1.0).abs() < 1e-12
+}
+
+test "parse_kicad_pcb extracts silkscreen, fab, courtyard, user graphics and visible text" {
+    let src = """
+(kicad_pcb
+  (version 20260101)
+  (layers
+    (0 "F.Cu" signal)
+    (31 "B.Cu" signal)
+  )
+  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts"))
+  (gr_line (start 2 2) (end 10 2) (stroke (width 0.2) (type solid)) (layer "Dwgs.User"))
+  (gr_rect (start 12 2) (end 18 6) (stroke (width 0.15)) (fill yes) (layer "F.SilkS"))
+  (gr_circle (center 25 5) (end 27 5) (stroke (width 0.12)) (fill no) (layer "Cmts.User"))
+  (gr_arc (start 2 10) (mid 5 7) (end 8 10) (stroke (width 0.12)) (layer "B.SilkS"))
+  (gr_poly (pts (xy 20 10) (xy 24 10) (xy 22 14)) (stroke (width 0.1)) (fill yes) (layer "B.SilkS"))
+  (gr_text "PANEL V1" (at 20 20 0) (layer "F.SilkS") (effects (font (size 1.2 1.2) (thickness 0.2))))
+  (gr_text "HIDDEN" (at 20 25 0) (layer "F.SilkS") (hide yes) (effects (font (size 1 1))))
+  (footprint "R_0603" (at 10 15 90)
+    (property "Reference" "R1" (at 0 -2 90) (layer "F.SilkS") (effects (font (size 0.8 0.8) (thickness 0.15))))
+    (property "Value" "10k" (at 0 2 90) (layer "F.Fab") (hide yes) (effects (font (size 0.8 0.8))))
+    (fp_line (start -1 -1) (end 1 -1) (stroke (width 0.12)) (layer "F.SilkS"))
+    (fp_rect (start -2 -2) (end 2 2) (stroke (width 0.05)) (fill no) (layer "F.CrtYd"))
+    (fp_circle (center 0 0) (end 1 0) (stroke (width 0.1)) (fill yes) (layer "B.Fab"))
+    (fp_text user "$${REFERENCE}" (at 0 0 0) (layer "B.SilkS") (effects (font (size 0.8 0.8)) (justify mirror)))
+    (fp_text user "NOTE" (at 0 3 0) (layer "Cmts.User") (effects (font (size 0.8 0.8))))
+  )
+)
+"""
+    let b = parse_kicad_pcb("layers_board", src)?
+    assert b.graphic_lines.len() >= 18
+    assert b.graphic_circles.len() == 2
+    assert b.graphic_tris.len() == 3
+    for gt in b.graphic_tris {
+        assert cross2d(gt.ax, gt.ay, gt.bx, gt.by, gt.cx, gt.cy) > 0.0
+    }
+    // Visible texts: "PANEL V1" (F.SilkS), "R1" (property F.SilkS), "R1" (fp_text ${REFERENCE} B.SilkS mirror), "NOTE" (Cmts.User)
+    assert b.texts.len() == 4
+    assert b.texts[0].text == "PANEL V1"
+    assert b.texts[0].layer == .FSilkS
+    assert b.texts[1].text == "R1"
+    assert b.texts[1].layer == .FSilkS
+    assert b.texts[2].text == "R1"
+    assert b.texts[2].layer == .BSilkS
+    assert b.texts[2].mirror
+    assert b.texts[3].text == "NOTE"
+    assert b.texts[3].layer == .CmtsUser
 }

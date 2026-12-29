@@ -653,6 +653,10 @@ test "sparse heatmap_cells matches full-grid history and occupancy after multi-i
         keepouts: []
         ref_tracks: []
         ref_vias: []
+        graphic_lines: []
+        graphic_circles: []
+        graphic_tris: []
+        texts: []
         bounds: Bounds { min_x: 0.0, min_y: 0.0, max_x: 10.0 * pitch, max_y: 10.0 * pitch }
     }
     let app = init_app()
@@ -907,4 +911,130 @@ test "headless ui.Scene dispatches canvas mouse drag pan and wheel zoom without 
         mut scene, mut app,
     )
     assert abs_f32(app.state.zoom - 1.0) < 0.005
+}
+
+fn multilayer_with_graphics_pcb() -> str {
+    """
+(kicad_pcb
+  (version 20260101)
+  (layers
+    (0 "F.Cu" signal)
+    (1 "In1.Cu" power)
+    (2 "In2.Cu" signal)
+    (31 "B.Cu" signal)
+  )
+  (gr_rect (start 0 0) (end 30 20) (layer "Edge.Cuts"))
+  (gr_rect (start 2 2) (end 6 5) (stroke (width 0.15)) (fill yes) (layer "F.SilkS"))
+  (gr_rect (start 22 2) (end 26 5) (stroke (width 0.15)) (fill yes) (layer "B.SilkS"))
+  (gr_line (start 2 16) (end 28 16) (stroke (width 0.15)) (layer "Dwgs.User"))
+  (gr_text "FRONT" (at 10 4 0) (layer "F.SilkS") (effects (font (size 1.5 1.5) (thickness 0.2))))
+  (gr_text "BACK" (at 10 14 0) (layer "B.SilkS") (effects (font (size 1.5 1.5) (thickness 0.2)) (justify mirror)))
+  (gr_text "CMT" (at 15 18 0) (layer "Cmts.User") (effects (font (size 1.2 1.2) (thickness 0.15))))
+  (footprint "U1" (at 6 10)
+    (property "Reference" "U1")
+    (fp_rect (start -2 -2) (end 2 2) (stroke (width 0.1)) (fill no) (layer "F.Fab"))
+    (fp_rect (start -3 -3) (end 3 3) (stroke (width 0.05)) (fill no) (layer "F.CrtYd"))
+    (pad "1" smd rect (at 0 0) (size 1.6 1.2) (layers "F.Cu") (net "SIG_F"))
+  )
+  (footprint "U2" (at 24 10)
+    (property "Reference" "U2")
+    (fp_rect (start -2 -2) (end 2 2) (stroke (width 0.1)) (fill no) (layer "B.Fab"))
+    (fp_rect (start -3 -3) (end 3 3) (stroke (width 0.05)) (fill no) (layer "B.CrtYd"))
+    (pad "1" smd rect (at 0 0) (size 1.6 1.2) (layers "B.Cu") (net "SIG_B"))
+  )
+  (segment (start 6 10) (end 12 10) (width 0.25) (layer "F.Cu") (net "SIG_F"))
+  (segment (start 18 10) (end 24 10) (width 0.25) (layer "B.Cu") (net "SIG_B"))
+)
+"""
+}
+
+test "layer presets (All, Front, Back), individual toggles, and Flip preserve winding" {
+    let app = loaded_paused_app(multilayer_with_graphics_pcb(), .PathFinder)
+    let cmds = ui.Cmds.new<Msg>()
+    app.show_ref_tracks = true
+
+    // 4-layer stackup: F.Cu=bit 0 (1), In1.Cu=bit 1 (2), In2.Cu=bit 2 (4), B.Cu=bit 3 (8)
+    assert app.board.all_copper_mask() == 15u32
+    assert app.board.front_copper_mask() == 1u32
+    assert app.board.back_copper_mask() == 8u32
+    assert app.layer_preset == .Some(.All)
+
+    let tris_all = build_board_tris(app, 800.0, 600.0)
+    assert tris_all.len() > 40
+    for t in tris_all {
+        assert tri_signed_area2(t) > 0.0
+    }
+
+    // Front preset: only F.Cu + F.SilkS + Edge.Cuts
+    handle_msg(mut app, Msg.SetLayerPreset(.Front), mut cmds)
+    assert app.layer_preset == .Some(.Front)
+    assert app.layers.copper_mask == 1u32
+    assert app.layers.f_silk
+    assert !app.layers.b_silk
+    assert !app.layers.user_dwgs
+    assert !app.layers.user_cmts
+    assert app.layers.edge_cuts
+    let tris_front = build_board_tris(app, 800.0, 600.0)
+    assert tris_front.len() < tris_all.len()
+    assert tris_front.len() > 10
+
+    // Back preset: only B.Cu (bit 3) + B.SilkS + Edge.Cuts
+    handle_msg(mut app, Msg.SetLayerPreset(.Back), mut cmds)
+    assert app.layer_preset == .Some(.Back)
+    assert app.layers.copper_mask == 8u32
+    assert !app.layers.f_silk
+    assert app.layers.b_silk
+    assert !app.layers.flip_x
+    let tris_back = build_board_tris(app, 800.0, 600.0)
+    assert tris_back.len() < tris_all.len()
+    assert tris_back.len() > 10
+
+    // Flip toggle preserves positive winding on all triangles and survives preset changes
+    handle_msg(mut app, Msg.ToggleFlipX, mut cmds)
+    assert app.layers.flip_x
+    let tris_back_flipped = build_board_tris(app, 800.0, 600.0)
+    assert tris_back_flipped.len() == tris_back.len()
+    for t in tris_back_flipped {
+        assert tri_signed_area2(t) > 0.0
+    }
+
+    handle_msg(mut app, Msg.SetLayerPreset(.All), mut cmds)
+    assert app.layers.flip_x
+    let tris_all_flipped = build_board_tris(app, 800.0, 600.0)
+    for t in tris_all_flipped {
+        assert tri_signed_area2(t) > 0.0
+    }
+
+    // Individual layer toggles clear preset and add/remove geometry
+    handle_msg(mut app, Msg.ToggleGraphicLayer(.FFab), mut cmds)
+    assert app.layer_preset == .None
+    assert app.layers.f_fab
+    let tris_with_ffab = build_board_tris(app, 800.0, 600.0)
+    assert tris_with_ffab.len() > tris_all_flipped.len()
+
+    handle_msg(mut app, Msg.ToggleEdgeCuts, mut cmds)
+    assert !app.layers.edge_cuts
+    let tris_no_edge = build_board_tris(app, 800.0, 600.0)
+    assert tris_no_edge.len() < tris_with_ffab.len()
+
+    // Layer controls do not interrupt SolvingAll
+    let solve_app = loaded_paused_app(wide_inline_pcb(), .Lee)
+    let scmds = ui.Cmds.new<Msg>()
+    handle_msg(mut solve_app, Msg.SolveAll, mut scmds)
+    let sgen = solve_app.tick_gen
+    let _ = scmds.pop()
+    handle_msg(mut solve_app, Msg.SetLayerPreset(.Front), mut scmds)
+    handle_msg(mut solve_app, Msg.ToggleCopperLayer(1u32), mut scmds)
+    handle_msg(mut solve_app, Msg.ToggleGraphicLayer(.BSilkS), mut scmds)
+    handle_msg(mut solve_app, Msg.ToggleEdgeCuts, mut scmds)
+    handle_msg(mut solve_app, Msg.ToggleFlipX, mut scmds)
+    assert solve_app.run_mode == .SolvingAll { spent: 0 }
+    assert solve_app.tick_gen == sgen
+    assert scmds.len() == 0
+
+    // 4-layer sidebar layout lints clean across desktop, floor, and narrow viewports
+    let lint_4l = loaded_paused_app(multilayer_with_graphics_pcb(), .PathFinder)
+    assert_viewport_lints_clean(move lint_4l, 1280.0, 820.0)
+    let lint_4l_narrow = loaded_paused_app(multilayer_with_graphics_pcb(), .PathFinder)
+    assert_viewport_lints_clean(move lint_4l_narrow, 320.0, 240.0)
 }

@@ -302,3 +302,31 @@ test "desktop fixture path resolution honors PCBVIZ_FIXTURES_DIR, CWD, and self_
         assert err_state.status_msg.contains("/missing/dir/kick_drum.kicad_pcb")
     }
 }
+
+test "real KiCad fixtures render silkscreen, user layers, and Front/Back face presets" {
+    provide { std.sys.Host } {
+        let (app, _) = boot_desktop_app()
+        assert app.board.name == "kick_drum"
+        assert app.board.graphic_lines.len() > 100
+        assert app.board.texts.len() > 10
+
+        let tris_all = pcbviz.core.build_board_tris(app, 960.0, 800.0).len()
+        let cmds = ui.Cmds.new<pcbviz.core.Msg>()
+        pcbviz.core.handle_msg(mut app, pcbviz.core.Msg.SetLayerPreset(.Front), mut cmds)
+        let tris_front = pcbviz.core.build_board_tris(app, 960.0, 800.0).len()
+        pcbviz.core.handle_msg(mut app, pcbviz.core.Msg.SetLayerPreset(.Back), mut cmds)
+        let tris_back = pcbviz.core.build_board_tris(app, 960.0, 800.0).len()
+        assert tris_front > 0 && tris_front < tris_all
+        assert tris_back > 0 && tris_back < tris_all
+
+        // Switch to 4-layer combined_unit while Back preset is active -> auto-maps B.Cu to index 3
+        pcbviz.core.handle_msg(mut app, pcbviz.core.Msg.SelectBoard(8), mut cmds)
+        fulfill_pending_board(mut app, mut cmds)
+        assert app.board.name == "combined_unit"
+        assert app.board.copper_layers.len() == 4
+        assert app.layer_preset == .Some(.Back)
+        assert app.layers.copper_mask == 8u32
+        assert app.layers.b_silk
+        assert !app.layers.f_silk
+    }
+}
