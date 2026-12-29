@@ -1,0 +1,424 @@
+--- a/render.js
++++ b/render.js
+@@ -249,6 +249,21 @@
+ function readStrokeCaps(data, off, clipCount) {
+   if (!strokeClipOk(data.getUint32(off + STROKE.meta, true), clipCount)) return -1
+   return data.getUint32(off + STROKE.meta + 8, true)
++}
++
++const TRI = Object.freeze({
++  a: 0,
++  b: 8,
++  c: 16,
++  inkA: 24,
++  inkB: 32,
++  inkC: 40,
++  meta: 48,
++})
++
++function readTriFlags(data, off, clipCount) {
++  if (!strokeClipOk(data.getUint32(off + TRI.meta, true), clipCount)) return -1
++  return data.getUint32(off + TRI.meta + 4, true)
+ }
+ 
+ // Partitions a plane whose per-instance u32 flags carry QUAD_OVERLAY and QUAD_OVERLAY_BAND_MASK
+@@ -302,6 +317,10 @@
+ 
+ function scanStrokes(strokes, count, clipCount) {
+   return scanBanded(strokes, count, STRIDE.stroke, (data, off) => readStrokeCaps(data, off, clipCount))
++}
++
++function scanTris(tris, count, clipCount) {
++  return scanBanded(tris, count, STRIDE.tri, (data, off) => readTriFlags(data, off, clipCount))
+ }
+ 
+ function hasRunBox(r) {
+@@ -860,6 +879,89 @@
+   return { order, baseFirst, ovFirst }
+ }
+ 
++function scatterTrisByBand(data, count, clipCount, part, baseFirst, ovFirst, emit) {
++  scatterByBand(data, count, STRIDE.tri, (d, off) => readTriFlags(d, off, clipCount), part, baseFirst, ovFirst, emit)
++}
++
++function buildTriBuckets(data, count, clipCount, part) {
++  const { baseFirst, ovFirst } = buildLayerOffsets(part)
++  const order = new Uint32Array(part.baseCount + part.overlayCount)
++  scatterTrisByBand(data, count, clipCount, part, baseFirst, ovFirst, (slot, off) => {
++    order[slot] = off
++  })
++  return { order, baseFirst, ovFirst }
++}
++
++function emitTris2d(ctx, frame, data, fbClipCount, order, start, n) {
++  if (!n) return
++  ctx.save()
++  try {
++    reset2dPaintState(ctx)
++    let activeClip = NO_CLIP
++    let clipped = false
++    let clipEmpty = false
++    let hasColor = false
++    let lastInk0 = 0
++    let lastInk1 = 0
++    let lastColor = 'transparent'
++    for (let k = 0; k < n; k++) {
++      const p = order ? order[start + k] : (start + k) * STRIDE.tri
++      const clipIx = data.getUint32(p + TRI.meta, true)
++      if (!strokeClipOk(clipIx, fbClipCount)) continue
++      if (clipIx !== activeClip) {
++        if (clipped) {
++          ctx.restore()
++          clipped = false
++        }
++        activeClip = clipIx
++        clipEmpty = false
++        if (clipIx !== NO_CLIP) {
++          ctx.save()
++          clipped = true
++          reset2dPaintState(ctx)
++          hasColor = false
++          const c = readClipSlot(frame.clips, fbClipCount, clipIx)
++          clipEmpty = clip(ctx, c.rect, c.radii) === 'empty'
++        } else {
++          reset2dPaintState(ctx)
++          hasColor = false
++        }
++      }
++      if (clipEmpty) continue
++      const ax = data.getFloat32(p + TRI.a, true)
++      const ay = data.getFloat32(p + TRI.a + 4, true)
++      const bx = data.getFloat32(p + TRI.b, true)
++      const by = data.getFloat32(p + TRI.b + 4, true)
++      const cx = data.getFloat32(p + TRI.c, true)
++      const cy = data.getFloat32(p + TRI.c + 4, true)
++      if (
++        !Number.isFinite(ax) || !Number.isFinite(ay) ||
++        !Number.isFinite(bx) || !Number.isFinite(by) ||
++        !Number.isFinite(cx) || !Number.isFinite(cy)
++      ) continue
++      const ink0 = data.getUint32(p + TRI.inkA, true)
++      const ink1 = data.getUint32(p + TRI.inkA + 4, true)
++      if (!hasColor || ink0 !== lastInk0 || ink1 !== lastInk1) {
++        lastInk0 = ink0
++        lastInk1 = ink1
++        lastColor = decodePremulColor(data, p + TRI.inkA)
++        hasColor = true
++        if (lastColor !== 'transparent') ctx.fillStyle = lastColor
++      }
++      if (lastColor === 'transparent') continue
++      ctx.beginPath()
++      ctx.moveTo(ax, ay)
++      ctx.lineTo(bx, by)
++      ctx.lineTo(cx, cy)
++      ctx.closePath()
++      ctx.fill()
++    }
++    if (clipped) ctx.restore()
++  } finally {
++    ctx.restore()
++  }
++}
++
+ export async function renderer(back, fail, overlay = null) {
+   if (typeof navigator !== 'undefined' && navigator.gpu) {
+     let device = null
+@@ -892,17 +994,22 @@
+         const showShapes = targets?.showShapes !== false
+         const showLabels = targets?.showLabels !== false
+         const prep = passApi.prepare(frame, w, h, scale)
+-        const { part, baseFirst, ovFirst, strokePart, strokeBaseFirst, strokeOvFirst } = prep
+-        const baseShapes = part.baseCount + strokePart.baseCount
+-        const ovShapes = part.overlayCount + strokePart.overlayCount
+-        const baseBandMax = Math.max(part.baseMaxBand, strokePart.baseMaxBand)
+-        const ovBandMax = Math.max(part.ovMaxBand, strokePart.ovMaxBand)
++        const { part, baseFirst, ovFirst, triPart, triBaseFirst, triOvFirst, strokePart, strokeBaseFirst, strokeOvFirst } = prep
++        const baseShapes = part.baseCount + triPart.baseCount + strokePart.baseCount
++        const ovShapes = part.overlayCount + triPart.overlayCount + strokePart.overlayCount
++        const baseBandMax = Math.max(part.baseMaxBand, triPart.baseMaxBand, strokePart.baseMaxBand)
++        const ovBandMax = Math.max(part.ovMaxBand, triPart.ovMaxBand, strokePart.ovMaxBand)
+         const makeLayer = wantOverlay => ({
+           qBase: wantOverlay ? part.baseCount : 0,
+           qFirst: wantOverlay ? ovFirst : baseFirst,
+           qCounts: wantOverlay ? part.ovCounts : part.baseCounts,
+           qTotal: wantOverlay ? part.overlayCount : part.baseCount,
+           qMax: wantOverlay ? part.ovMaxBand : part.baseMaxBand,
++          tBase: wantOverlay ? triPart.baseCount : 0,
++          tFirst: wantOverlay ? triOvFirst : triBaseFirst,
++          tCounts: wantOverlay ? triPart.ovCounts : triPart.baseCounts,
++          tTotal: wantOverlay ? triPart.overlayCount : triPart.baseCount,
++          tMax: wantOverlay ? triPart.ovMaxBand : triPart.baseMaxBand,
+           sBase: wantOverlay ? strokePart.baseCount : 0,
+           sFirst: wantOverlay ? strokeOvFirst : strokeBaseFirst,
+           sCounts: wantOverlay ? strokePart.ovCounts : strokePart.baseCounts,
+@@ -917,7 +1024,7 @@
+         // does not double-show behind #labels. This leaves surface.children and the 2-context limit
+         // unchanged; WebGPU<->2D compositing occurs in sRGB matching the 2D text canvas.
+         const compositeBands = (canvas, view, inkCtx, layer, runsInfo, runBuckets) => {
+-          const top = Math.max(layer.qMax, layer.sMax, runsInfo.maxBand)
++          const top = Math.max(layer.qMax, layer.tMax, layer.sMax, runsInfo.maxBand)
+           let pendingLo = -1
+           let pendingHi = -1
+           const submitRange = (lo, hi) => {
+@@ -945,8 +1052,9 @@
+           }
+           for (let b = 0; b <= top; b++) {
+             const qn = bandCount(layer.qCounts, layer.qTotal, b)
++            const tn = bandCount(layer.tCounts, layer.tTotal, b)
+             const sn = bandCount(layer.sCounts, layer.sTotal, b)
+-            const hasShapes = qn > 0 || sn > 0
++            const hasShapes = qn > 0 || tn > 0 || sn > 0
+             if (hasRunBand(runsInfo, b)) {
+               if (hasShapes) include(b)
+               flush()
+@@ -1060,17 +1168,20 @@
+     const showShapes = targets?.showShapes !== false
+     const showLabels = targets?.showLabels !== false
+     const count = validCount(frame.quads, frame.count, STRIDE.quad)
++    const triCount = validCount(frame.tris, frame.triCount, STRIDE.tri)
+     const strokeCount = validCount(frame.strokes, frame.strokeCount, STRIDE.stroke)
+     const fbClipCount = validCount(frame.clips, frame.clipCount, STRIDE.clip)
+     const [field, pointerFocus] = suppressionTargets(frame)
+     const part = scanQuads(frame.quads, count, fbClipCount, field, pointerFocus)
++    const triPart = scanTris(frame.tris, triCount, fbClipCount)
+     const strokePart = scanStrokes(frame.strokes, strokeCount, fbClipCount)
+     const data = count > 0 ? new DataView(frame.quads.buffer, frame.quads.byteOffset, count * STRIDE.quad) : null
++    const triData = triCount > 0 ? new DataView(frame.tris.buffer, frame.tris.byteOffset, triCount * STRIDE.tri) : null
+     const strokeData = strokeCount > 0 ? new DataView(frame.strokes.buffer, frame.strokes.byteOffset, strokeCount * STRIDE.stroke) : null
+-    const baseShapeCount = part.baseCount + strokePart.baseCount
+-    const ovShapeCount = part.overlayCount + strokePart.overlayCount
+-    const baseBandMax = Math.max(part.baseMaxBand, strokePart.baseMaxBand)
+-    const ovBandMax = Math.max(part.ovMaxBand, strokePart.ovMaxBand)
++    const baseShapeCount = part.baseCount + triPart.baseCount + strokePart.baseCount
++    const ovShapeCount = part.overlayCount + triPart.overlayCount + strokePart.overlayCount
++    const baseBandMax = Math.max(part.baseMaxBand, triPart.baseMaxBand, strokePart.baseMaxBand)
++    const ovBandMax = Math.max(part.ovMaxBand, triPart.ovMaxBand, strokePart.ovMaxBand)
+     let quadBuckets = null
+     const ensureQuadBuckets = () => {
+       if (!quadBuckets && data) {
+@@ -1080,6 +1191,15 @@
+       }
+       return quadBuckets
+     }
++    let triBuckets = null
++    const ensureTriBuckets = () => {
++      if (!triBuckets && triData) {
++        triBuckets = triPart.direct
++          ? { order: null, ...buildLayerOffsets(triPart) }
++          : buildTriBuckets(triData, triCount, fbClipCount, triPart)
++      }
++      return triBuckets
++    }
+     let strokeBuckets = null
+     const ensureStrokeBuckets = () => {
+       if (!strokeBuckets && strokeData) {
+@@ -1091,10 +1211,12 @@
+     }
+     const composite2dLayer = (target, wantOverlay, runsInfo = null, runBuckets = null) => {
+       const qTotal = wantOverlay ? part.overlayCount : part.baseCount
++      const tTotal = wantOverlay ? triPart.overlayCount : triPart.baseCount
+       const sTotal = wantOverlay ? strokePart.overlayCount : strokePart.baseCount
+       const hasRuns = !!(runsInfo && runsInfo.count > 0)
+-      if (!qTotal && !sTotal && !hasRuns) return
++      if (!qTotal && !tTotal && !sTotal && !hasRuns) return
+       const qBase = wantOverlay ? part.baseCount : 0
++      const tBase = wantOverlay ? triPart.baseCount : 0
+       const sBase = wantOverlay ? strokePart.baseCount : 0
+       const drawQuad = qTotal ? createQuadPainter(target, frame, data, fbClipCount, field, pointerFocus, scale) : null
+       const drawStroke = sTotal ? createStrokePainter(target, frame, strokeData, fbClipCount) : null
+@@ -1104,33 +1226,47 @@
+           drawQuad(p, data.getUint32(p + QUAD.flags, true))
+         }
+       }
++      const emitTris = (tOrder, start, n) => {
++        emitTris2d(target, frame, triData, fbClipCount, tOrder, start, n)
++      }
+       const emitStrokes = (sOrder, start, n) => {
+         for (let k = 0; k < n; k++) {
+           drawStroke(sOrder ? sOrder[start + k] : (start + k) * STRIDE.stroke)
+         }
+       }
+-      if (!sTotal && !hasRuns) {
++      if (!tTotal && !sTotal && !hasRuns) {
+         emitQuads(part.direct ? null : ensureQuadBuckets().order, qBase, qTotal)
+         return
+       }
+-      if (!qTotal && !hasRuns) {
++      if (!qTotal && !sTotal && !hasRuns) {
++        emitTris(triPart.direct ? null : ensureTriBuckets().order, tBase, tTotal)
++        return
++      }
++      if (!qTotal && !tTotal && !hasRuns) {
+         emitStrokes(strokePart.direct ? null : ensureStrokeBuckets().order, sBase, sTotal)
+         return
+       }
+       const qb = qTotal ? ensureQuadBuckets() : null
++      const tb = tTotal ? ensureTriBuckets() : null
+       const sb = sTotal ? ensureStrokeBuckets() : null
+       const qCounts = wantOverlay ? part.ovCounts : part.baseCounts
++      const tCounts = wantOverlay ? triPart.ovCounts : triPart.baseCounts
+       const sCounts = wantOverlay ? strokePart.ovCounts : strokePart.baseCounts
+       const qFirst = qb ? (wantOverlay ? qb.ovFirst : qb.baseFirst) : null
++      const tFirst = tb ? (wantOverlay ? tb.ovFirst : tb.baseFirst) : null
+       const sFirst = sb ? (wantOverlay ? sb.ovFirst : sb.baseFirst) : null
+       const qOrder = qb?.order ?? null
++      const tOrder = tb?.order ?? null
+       const sOrder = sb?.order ?? null
+       const qMax = qTotal ? (wantOverlay ? part.ovMaxBand : part.baseMaxBand) : 0
++      const tMax = tTotal ? (wantOverlay ? triPart.ovMaxBand : triPart.baseMaxBand) : 0
+       const sMax = sTotal ? (wantOverlay ? strokePart.ovMaxBand : strokePart.baseMaxBand) : 0
+-      const top = Math.max(qMax, sMax, hasRuns ? runsInfo.maxBand : 0)
++      const top = Math.max(qMax, tMax, sMax, hasRuns ? runsInfo.maxBand : 0)
+       for (let b = 0; b <= top; b++) {
+         const qn = bandCount(qCounts, qTotal, b)
+         if (qn > 0) emitQuads(qOrder, qFirst ? qFirst[b] : qBase, qn)
++        const tn = bandCount(tCounts, tTotal, b)
++        if (tn > 0) emitTris(tOrder, tFirst ? tFirst[b] : tBase, tn)
+         const sn = bandCount(sCounts, sTotal, b)
+         if (sn > 0) emitStrokes(sOrder, sFirst ? sFirst[b] : sBase, sn)
+         if (hasRuns && hasRunBand(runsInfo, b)) paintRunBand(target, runBuckets?.[b], scale)
+@@ -1360,6 +1496,11 @@
+     layout: 'auto',
+     vertex: { module, entryPoint: 'quad_vs' },
+     fragment: { module, entryPoint: 'quad_fs', targets: [{ format, blend: { color: over, alpha: over } }] },
++  })
++  const triPipeline = await device.createRenderPipelineAsync({
++    layout: 'auto',
++    vertex: { module, entryPoint: 'tri_vs' },
++    fragment: { module, entryPoint: 'tri_fs', targets: [{ format, blend: { color: over, alpha: over } }] },
+   })
+   const strokePipeline = await device.createRenderPipelineAsync({
+     layout: 'auto',
+@@ -1384,6 +1525,15 @@
+     ],
+   })
+   let group = bind()
++  let triCap = 0, triStorage = null, triStaging = new Uint8Array(0), triGroup = null
++  const bindTris = () => device.createBindGroup({
++    layout: triPipeline.getBindGroupLayout(0),
++    entries: [
++      { binding: BINDING.uniforms, resource: { buffer: uniforms } },
++      { binding: BINDING.clips, resource: { buffer: clips } },
++      { binding: BINDING.triangles, resource: { buffer: triStorage } },
++    ],
++  })
+   let strokeCap = 0, strokeStorage = null, strokeStaging = new Uint8Array(0), strokeGroup = null
+   const bindStrokes = () => device.createBindGroup({
+     layout: strokePipeline.getBindGroupLayout(0),
+@@ -1396,12 +1546,15 @@
+ 
+   const prepare = (frame, width, height, scale) => {
+     const quadCount = validCount(frame.quads, frame.count, STRIDE.quad)
++    const triCount = validCount(frame.tris, frame.triCount, STRIDE.tri)
+     const strokeCount = validCount(frame.strokes, frame.strokeCount, STRIDE.stroke)
+     const fbClipCount = validCount(frame.clips, frame.clipCount, STRIDE.clip)
+     const [field, pointerFocus] = suppressionTargets(frame)
+     const part = scanQuads(frame.quads, quadCount, fbClipCount, field, pointerFocus)
++    const triPart = scanTris(frame.tris, triCount, fbClipCount)
+     const strokePart = scanStrokes(frame.strokes, strokeCount, fbClipCount)
+     const validQuads = part.baseCount + part.overlayCount
++    const validTris = triPart.baseCount + triPart.overlayCount
+     const validStrokes = strokePart.baseCount + strokePart.overlayCount
+ 
+     let rebind = false
+@@ -1421,6 +1574,16 @@
+     }
+     if (rebind) group = bind()
+ 
++    let rebindTris = false
++    if (validTris > triCap) {
++      triCap = Math.max(256, triCap)
++      while (triCap < validTris) triCap *= 2
++      triStorage?.destroy?.()
++      triStorage = allocate(triCap * STRIDE.tri, GPUBufferUsage.STORAGE)
++      rebindTris = true
++    }
++    if (triStorage && (rebindTris || clipsGrew)) triGroup = bindTris()
++
+     let rebindStrokes = false
+     if (validStrokes > strokeCap) {
+       strokeCap = Math.max(64, strokeCap)
+@@ -1438,6 +1601,7 @@
+     device.queue.writeBuffer(uniforms, 0, uniformBuf)
+ 
+     const { baseFirst, ovFirst } = buildLayerOffsets(part)
++    const { baseFirst: triBaseFirst, ovFirst: triOvFirst } = buildLayerOffsets(triPart)
+     const { baseFirst: strokeBaseFirst, ovFirst: strokeOvFirst } = buildLayerOffsets(strokePart)
+ 
+     if (validQuads > 0) {
+@@ -1458,6 +1622,24 @@
+         device.queue.writeBuffer(storage, 0, staging.buffer, 0, totalBytes)
+       }
+     }
++    if (validTris > 0) {
++      if (triPart.direct) {
++        device.queue.writeBuffer(triStorage, 0, frame.tris.buffer, frame.tris.byteOffset, validTris * STRIDE.tri)
++      } else {
++        const totalBytes = validTris * STRIDE.tri
++        if (triStaging.byteLength < totalBytes) {
++          let cap = Math.max(256 * STRIDE.tri, triStaging.byteLength)
++          while (cap < totalBytes) cap *= 2
++          triStaging = new Uint8Array(cap)
++        }
++        const data = new DataView(frame.tris.buffer, frame.tris.byteOffset, triCount * STRIDE.tri)
++        const srcBytes = new Uint8Array(frame.tris.buffer, frame.tris.byteOffset, triCount * STRIDE.tri)
++        scatterTrisByBand(data, triCount, fbClipCount, triPart, triBaseFirst, triOvFirst, (slot, srcOff) => {
++          triStaging.set(srcBytes.subarray(srcOff, srcOff + STRIDE.tri), slot * STRIDE.tri)
++        })
++        device.queue.writeBuffer(triStorage, 0, triStaging.buffer, 0, totalBytes)
++      }
++    }
+     if (validStrokes > 0) {
+       if (strokePart.direct) {
+         device.queue.writeBuffer(strokeStorage, 0, frame.strokes.buffer, frame.strokes.byteOffset, validStrokes * STRIDE.stroke)
+@@ -1479,7 +1661,7 @@
+     if (fbClipCount > 0) {
+       device.queue.writeBuffer(clips, 0, frame.clips.buffer, frame.clips.byteOffset, fbClipCount * STRIDE.clip)
+     }
+-    return { part, baseFirst, ovFirst, strokePart, strokeBaseFirst, strokeOvFirst }
++    return { part, baseFirst, ovFirst, triPart, triBaseFirst, triOvFirst, strokePart, strokeBaseFirst, strokeOvFirst }
+   }
+ 
+   const encodeLayers = (command, view, layers) => {
+@@ -1491,11 +1673,11 @@
+     const flush = () => {
+       if (!pending) return
+       if (activeKind !== pending.kind) {
+-        pass.setPipeline(pending.kind === 'quad' ? pipeline : strokePipeline)
+-        pass.setBindGroup(0, pending.kind === 'quad' ? group : strokeGroup)
++        pass.setPipeline(pending.kind === 'quad' ? pipeline : pending.kind === 'tri' ? triPipeline : strokePipeline)
++        pass.setBindGroup(0, pending.kind === 'quad' ? group : pending.kind === 'tri' ? triGroup : strokeGroup)
+         activeKind = pending.kind
+       }
+-      pass.draw(6, pending.count, 0, pending.first)
++      pass.draw(pending.kind === 'tri' ? 3 : 6, pending.count, 0, pending.first)
+       pending = null
+     }
+     const queue = (kind, first, count) => {
+@@ -1507,14 +1689,16 @@
+       pending = { kind, first, count }
+     }
+     for (const layer of layers) {
+-      if (!layer.qTotal && !layer.sTotal) continue
+-      const max = Math.max(layer.qMax, layer.sMax)
++      if (!layer.qTotal && !layer.tTotal && !layer.sTotal) continue
++      const max = Math.max(layer.qMax, layer.tMax, layer.sMax)
+       const lo = layer.loBand ?? 0
+       const hi = Math.min(layer.hiBand ?? max, max)
+       if (lo > hi) continue
+       for (let b = lo; b <= hi; b++) {
+         const qn = bandCount(layer.qCounts, layer.qTotal, b)
+         if (qn > 0) queue('quad', layer.qFirst ? layer.qFirst[b] : layer.qBase, qn)
++        const tn = bandCount(layer.tCounts, layer.tTotal, b)
++        if (tn > 0) queue('tri', layer.tFirst ? layer.tFirst[b] : layer.tBase, tn)
+         const sn = bandCount(layer.sCounts, layer.sTotal, b)
+         if (sn > 0) queue('stroke', layer.sFirst ? layer.sFirst[b] : layer.sBase, sn)
+       }
+@@ -1533,6 +1717,7 @@
+     try { uniforms.destroy?.() } catch {}
+     try { storage.destroy?.() } catch {}
+     try { clips.destroy?.() } catch {}
++    try { triStorage?.destroy?.() } catch {}
+     try { strokeStorage?.destroy?.() } catch {}
+   }
+   return { prepare, encodeLayers, submitLayers, destroy }

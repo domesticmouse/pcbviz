@@ -1,0 +1,55 @@
+--- a/window.js
++++ b/window.js
+@@ -193,6 +193,52 @@
+ 
+   return {
+     get dead() { return dead },
++    takePendingBoard() {
++      if (typeof e.take_pending_board !== 'function') return -1
++      return guard(() => e.take_pending_board(handle) | 0)
++    },
++    readBoardName(idx) {
++      if (typeof e.read_board_name !== 'function') return ''
++      return guard(() => {
++        ensurePlane(planes.input, 128)
++        let got = e.read_board_name(idx >>> 0, planes.input.ptr, planes.input.cap) >>> 0
++        if (got === 0) return ''
++        if (got > planes.input.cap) {
++          ensurePlane(planes.input, got)
++          got = e.read_board_name(idx >>> 0, planes.input.ptr, planes.input.cap) >>> 0
++          if (got === 0 || got > planes.input.cap) return ''
++        }
++        return decoder.decode(new Uint8Array(e.memory.buffer, planes.input.ptr, got))
++      })
++    },
++    loadBoardSource(idx, payload) {
++      if (typeof e.load_board_source !== 'function') return false
++      const bytes = payload instanceof Uint8Array ? payload : new Uint8Array(payload)
++      return guard(() => {
++        const allocLen = Math.max(bytes.length, 1)
++        const ptr = alloc(allocLen)
++        try {
++          if (bytes.length > 0) new Uint8Array(e.memory.buffer, ptr, bytes.length).set(bytes)
++          return !!e.load_board_source(handle, idx >>> 0, ptr, bytes.length)
++        } finally {
++          if (!dead) e.blood_free(ptr, allocLen)
++        }
++      })
++    },
++    loadBoardError(reason) {
++      if (typeof e.load_board_error !== 'function') return false
++      const payload = encoder.encode(String(reason ?? 'unknown error'))
++      return guard(() => {
++        const allocLen = Math.max(payload.length, 1)
++        const ptr = alloc(allocLen)
++        try {
++          if (payload.length > 0) new Uint8Array(e.memory.buffer, ptr, payload.length).set(payload)
++          return !!e.load_board_error(handle, ptr, payload.length)
++        } finally {
++          if (!dead) e.blood_free(ptr, allocLen)
++        }
++      })
++    },
+     edit(now, id, command, anchor, caret, data = '', basis = undefined) {
+       const payload = encoder.encode(data)
+       if (payload.length > MAX_EDIT_BYTES) return false
