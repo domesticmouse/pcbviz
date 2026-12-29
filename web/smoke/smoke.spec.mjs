@@ -281,6 +281,26 @@ test('controls, board switching, in-memory JS cache, and Solve All', async ({ pa
   await expect(accessButton(page, 'Play')).toBeAttached()
   await waitForBoardPixels(page, 100)
 
+  // Re-clicking the currently active board is a no-op (does not reset routing progress or refetch).
+  await clickAccessButton(page, 'drum_sequencer_riser')
+  await page.waitForTimeout(150)
+  expect(boardRequests.get('drum_sequencer_riser.kicad_pcb.gz')).toBe(1)
+  await expect
+    .poll(async () => (await readPaintedLabels(page)).some(t => t === 'State: Routed (0 conflicts)'))
+    .toBe(true)
+  await expect
+    .poll(async () => (await readPaintedLabels(page)).some(t => t === 'Nets: 19 / 19'))
+    .toBe(true)
+
+  // Reset clears routed tracks and transitions telemetry to State: Idle.
+  await clickAccessButton(page, 'Reset')
+  await expect
+    .poll(async () => (await readPaintedLabels(page)).some(t => t === 'State: Idle'))
+    .toBe(true)
+  await expect
+    .poll(async () => (await readPaintedLabels(page)).some(t => t === 'Nets: 0 / 19'))
+    .toBe(true)
+
   diag.assertClean()
 })
 
@@ -433,4 +453,56 @@ test('viewport floor (500x400) keeps #surface >= 640x480 with clean scrolling an
 
   await waitForBoardPixels(page, 100)
   diag.assertClean()
+})
+
+test('post-startup runtime trap shows modal Runtime error overlay and Reload recovers', async ({ page }) => {
+  await page.goto(APP_URL)
+  await expect(page.locator('#splash')).toBeHidden()
+  await expect(accessButton(page, 'Pause')).toBeAttached()
+  await waitForBoardPixels(page, 200)
+
+  // Pause so we trigger the trap deterministically on the next Step.
+  await clickAccessButton(page, 'Pause')
+  await expect(accessButton(page, 'Play')).toBeAttached()
+
+  // Inject a post-startup paint error so host.js routes through failRuntime() -> teardown() -> fail().
+  await page.evaluate(() => {
+    const orig = CanvasRenderingContext2D.prototype.clearRect
+    CanvasRenderingContext2D.prototype.clearRect = function (...args) {
+      if (this.canvas?.id === 'labels') {
+        throw new Error('simulated post-startup trap')
+      }
+      return orig.apply(this, args)
+    }
+  })
+
+  await clickAccessButton(page, 'Step')
+
+  // #splash reappears as a modal overlay with "Runtime error: ..." and a Reload button.
+  await expect(page.locator('#splash')).toBeVisible()
+  await expect(page.locator('#splash-error')).toBeVisible()
+  await expect(page.locator('#splash-error')).toContainText('Runtime error: simulated post-startup trap')
+  await expect(page.locator('#splash-retry')).toBeVisible()
+  await expect(page.locator('#splash-retry')).toHaveText('Reload')
+
+  // Clean teardown removed #access controls so nothing continues running behind the overlay.
+  await expect(page.locator('#access button')).toHaveCount(0)
+
+  // Clicking Reload calls window.location.reload() and recovers cleanly.
+  await Promise.all([
+    page.waitForNavigation(),
+    page.locator('#splash-retry').click(),
+  ])
+  await expect(page.locator('#splash')).toBeHidden()
+  await expect(accessButton(page, 'Pause')).toBeAttached()
+  await waitForBoardPixels(page, 200)
+})
+
+test('smoke server returns HTTP 400 on malformed %-encoding', async ({ request }) => {
+  for (const badPath of ['/%E0%A4%A', '/pcbviz/%E0%A4%A']) {
+    const res = await request.get(badPath)
+    expect(res.status(), `status for ${badPath}`).toBe(400)
+    const body = await res.text()
+    expect(body).toBe('Bad Request')
+  }
 })

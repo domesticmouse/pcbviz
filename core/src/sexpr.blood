@@ -139,7 +139,11 @@ fn parse_node_depth(src: str, start: u64, depth: u64) -> (SExpr, u64) fails { Pa
 }
 
 pub fn parse_sexpr(src: str) -> SExpr fails { ParseError } {
-    let (node, _) = parse_node_depth(src, 0, 0)?
+    let (node, next_pos) = parse_node_depth(src, 0, 0)?
+    let trailing = skip_ws(src, next_pos)
+    if trailing < src.len() {
+        fail ParseError { message: "unexpected trailing tokens", pos: trailing }
+    }
     node
 }
 
@@ -154,4 +158,17 @@ test "parse simple sexpr" {
         }
         .Atom(_) => assert false
     }
+}
+
+test "parse_sexpr rejects trailing tokens with exact byte position" {
+    match try parse_sexpr("(a) )))") {
+        .Ok(_) => assert false
+        .Err(err) => assert err.pos == 4
+    }
+    match try parse_sexpr("(a) (b)") {
+        .Ok(_) => assert false
+        .Err(err) => assert err.pos == 4
+    }
+    let ok = parse_sexpr("  (a)  \n\t  ")?
+    assert ok.is_tag("a")
 }

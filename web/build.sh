@@ -111,24 +111,41 @@ if [[ ! -d "$UI_WEB_DIR" ]]; then
   exit 1
 fi
 
-rm -rf "$DIST_DIR"
-mkdir -p "$DIST_DIR/fixtures/kicad"
+STAGE_DIR="$(mktemp -d "$REPO_ROOT/.dist.stage.XXXXXX")"
+chmod 0755 "$STAGE_DIR"
+BACKUP_DIR=""
+
+cleanup() {
+  if [[ -n "${STAGE_DIR:-}" && -d "$STAGE_DIR" ]]; then
+    rm -rf "$STAGE_DIR"
+  fi
+  if [[ -n "${BACKUP_DIR:-}" && -d "$BACKUP_DIR" ]]; then
+    if [[ ! -e "$DIST_DIR" ]]; then
+      mv "$BACKUP_DIR" "$DIST_DIR" || true
+    else
+      rm -rf "$BACKUP_DIR"
+    fi
+  fi
+}
+trap cleanup EXIT
+
+mkdir -p "$STAGE_DIR/fixtures/kicad"
 
 # 1. Build pcbviz.web WASM cdylib.
 BUILD_ARGS=(build pcbviz.web --emit cdylib --target wasm32-unknown-unknown --release)
 if [[ "${BLOOD_FROZEN:-1}" != "0" ]]; then
   BUILD_ARGS+=(--frozen)
 fi
-BUILD_ARGS+=(-o "$DIST_DIR/surface.wasm")
+BUILD_ARGS+=(-o "$STAGE_DIR/surface.wasm")
 (cd "$REPO_ROOT" && blood "${BUILD_ARGS[@]}")
 
 # 2. Stage upstream ui WGSL shader and ui.web ES modules from Blood's package cache.
-cp "$UI_DIR/linux/shaders.wgsl.inc" "$DIST_DIR/ui.wgsl"
-chmod 0644 "$DIST_DIR/ui.wgsl"
+cp "$UI_DIR/linux/shaders.wgsl.inc" "$STAGE_DIR/ui.wgsl"
+chmod 0644 "$STAGE_DIR/ui.wgsl"
 
 for js_file in abi.js window.js render.js host.js editor.js trap.js; do
-  cp "$UI_WEB_DIR/js/$js_file" "$DIST_DIR/$js_file"
-  chmod 0644 "$DIST_DIR/$js_file"
+  cp "$UI_WEB_DIR/js/$js_file" "$STAGE_DIR/$js_file"
+  chmod 0644 "$STAGE_DIR/$js_file"
 done
 
 # 3. Apply local ui.web patches fail-closed (zero fuzz).
@@ -139,13 +156,13 @@ if [[ ${#PATCHES[@]} -eq 0 ]]; then
   exit 1
 fi
 for patch_file in "${PATCHES[@]}"; do
-  patch -d "$DIST_DIR" -p1 -N -t -F 0 -r - -i "$patch_file"
+  patch -d "$STAGE_DIR" -p1 -N -t -F 0 -r - -i "$patch_file"
 done
 
 # 4. Stage index.html and GitHub Pages .nojekyll marker.
-cp "$REPO_ROOT/web/index.html" "$DIST_DIR/index.html"
-chmod 0644 "$DIST_DIR/index.html"
-: > "$DIST_DIR/.nojekyll"
+cp "$REPO_ROOT/web/index.html" "$STAGE_DIR/index.html"
+chmod 0644 "$STAGE_DIR/index.html"
+: > "$STAGE_DIR/.nojekyll"
 
 # 5. Deterministically pre-gzip only the KiCad .kicad_pcb board files.
 PCB_FILES=("$REPO_ROOT"/fixtures/kicad/*.kicad_pcb)
@@ -155,7 +172,20 @@ if [[ ${#PCB_FILES[@]} -eq 0 ]]; then
 fi
 for pcb in "${PCB_FILES[@]}"; do
   base="$(basename -- "$pcb")"
-  gzip -n -9 -c "$pcb" > "$DIST_DIR/fixtures/kicad/$base.gz"
+  gzip -n -9 -c "$pcb" > "$STAGE_DIR/fixtures/kicad/$base.gz"
 done
+
+# 6. Atomically swap the staged bundle into dist/, preserving any prior dist/ on failure.
+if [[ -e "$DIST_DIR" ]]; then
+  BACKUP_DIR="$(mktemp -d "$REPO_ROOT/.dist.prev.XXXXXX")"
+  rmdir "$BACKUP_DIR"
+  mv "$DIST_DIR" "$BACKUP_DIR"
+fi
+mv "$STAGE_DIR" "$DIST_DIR"
+STAGE_DIR=""
+if [[ -n "$BACKUP_DIR" ]]; then
+  rm -rf "$BACKUP_DIR"
+  BACKUP_DIR=""
+fi
 
 echo "Staged web bundle in $DIST_DIR (${#PCB_FILES[@]} compressed boards)."

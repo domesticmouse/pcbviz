@@ -1,6 +1,6 @@
 --- a/host.js
 +++ b/host.js
-@@ -199,6 +199,75 @@
+@@ -199,6 +199,77 @@
  const press = A11Y_ACT.press, focus = A11Y_ACT.focus
  const el = id => document.getElementById(id)
  const setText = (id, text) => { const n = el(id); if (n) n.textContent = text }
@@ -27,11 +27,12 @@
 +  const retryBtn = el('splash-retry')
 +  if (retryBtn) {
 +    retryBtn.hidden = true
++    retryBtn.textContent = 'Retry'
 +    retryBtn.onclick = null
 +  }
 +}
 +
-+function showSplashError(message, onRetry = null) {
++function showSplashError(message, onRetry = null, buttonLabel = 'Retry') {
 +  const splash = el('splash')
 +  if (!splash) return
 +  splash.hidden = false
@@ -45,6 +46,7 @@
 +  const retryBtn = el('splash-retry')
 +  if (retryBtn) {
 +    retryBtn.hidden = !onRetry
++    retryBtn.textContent = buttonLabel
 +    retryBtn.onclick = onRetry
 +  }
 +}
@@ -76,7 +78,7 @@
  const posFinite = v => Number.isFinite(v) && v > 0 ? v : 0
  const clampI32 = v => v > 0x7fffffff ? 0x7fffffff : v < -0x80000000 ? -0x80000000 : (Math.round(v) || 0)
  const isInputElement = node => !!node && (typeof HTMLInputElement !== 'undefined' ? node instanceof HTMLInputElement : node.tagName === 'INPUT')
-@@ -871,6 +940,9 @@
+@@ -871,6 +942,9 @@
    let scale = 1, serial = 0, sendSeq = 0, raf = 0, timer = 0, pointer = null, pointerCaptured = false
    let detachWindowPointer = null, observer = null, sync = null, tornDown = false
    let lastInputWasPointer = false, lastFrame = null, lastStepNow = 0
@@ -86,7 +88,7 @@
    let showShapes = el('back-toggle')?.checked !== false, showLabels = el('labels-toggle')?.checked !== false, lastInterleaved = false
    function applyShapesVis() {
      const vis = showShapes ? 'visible' : 'hidden'
-@@ -938,9 +1010,117 @@
+@@ -938,9 +1012,117 @@
      } catch {}
    }
  
@@ -204,7 +206,23 @@
      lastFrame = null
      lastInterleaved = false
      releasePointer()
-@@ -999,7 +1179,8 @@
+@@ -955,12 +1137,11 @@
+     try { ui?.close() } catch {}
+   }
+ 
+-  function failRuntime(err, forceTeardown = false) {
++  function failRuntime(err, _forceTeardown = false) {
+     lastFrame = null
+     lastInterleaved = false
+-    if (forceTeardown || ui?.dead) teardown()
+-    else clearSchedule()
+-    fail(err)
++    teardown()
++    fail(err, { runtime: true })
+   }
+ 
+   function send(type = 0, mods = 0, a = 0, b = 0, now = performance.now()) {
+@@ -999,7 +1180,8 @@
        const waitMs = clampTimeoutMs(frame.wakeup.deadline - performance.now())
        timer = setTimeout(() => { timer = 0; send() }, waitMs)
      }
@@ -214,10 +232,12 @@
    }
  
    function repaintIfInterleaved() {
-@@ -1259,12 +1440,20 @@
+@@ -1258,13 +1440,24 @@
+   }
  }
  
- function fail(err) {
+-function fail(err) {
++function fail(err, { runtime = false } = {}) {
 +  const message = err?.message ?? String(err)
    setText('status', 'Preview unavailable')
    const errEl = el('error')
@@ -226,12 +246,15 @@
 -    errEl.textContent = err?.message ?? String(err)
 +    errEl.textContent = message
    }
-+  const splash = el('splash')
-+  if (splash && !splash.hidden) {
++  if (runtime) {
++    showSplashError(`Runtime error: ${message}`, () => {
++      window.location.reload()
++    }, 'Reload')
++  } else {
 +    showSplashError(`Failed to initialize: ${message}`, () => {
 +      resetSplash('Retrying...')
 +      start().catch(fail)
-+    })
++    }, 'Retry')
 +  }
  }
  

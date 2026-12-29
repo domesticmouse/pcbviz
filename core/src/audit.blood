@@ -1,0 +1,289 @@
+namespace pcbviz.core
+
+@derive(Eq, Show)
+pub struct AuditFailure {
+    pub op: str
+    pub kind: str
+    pub message: str
+}
+
+pub fn audit_grid_integrity(b: Board, st: RouterState) -> Option<AuditFailure> {
+    let all_mask: u32 = (1u32 << st.layers.to_u32()) - 1
+    for p in b.pads {
+        if p.net_id == 0 || !pad_is_finite(p) { continue }
+        let cx = world_to_grid(p.x, st.origin_x, st.pitch, st.cols)
+        let cy = world_to_grid(p.y, st.origin_y, st.pitch, st.rows)
+        let pmask = if p.is_thru { all_mask } else { p.layer_mask & all_mask }
+        for l in 0..st.layers {
+            if (pmask & (1u32 << l.to_u32())) != 0 {
+                let idx = cell_idx(st.cols, st.rows, l, cx, cy)
+                if st.pad_net[idx] != p.net_id {
+                    return .Some(AuditFailure {
+                        op: "verify_grid_integrity"
+                        kind: "grid_pad_net"
+                        message: "pad center ($cx,$cy,l=$l) expected net ${p.net_id}, got ${st.pad_net[idx]}"
+                    })
+                }
+                if st.blocked[idx] != 0 {
+                    return .Some(AuditFailure {
+                        op: "verify_grid_integrity"
+                        kind: "grid_pad_blocked"
+                        message: "pad center ($cx,$cy,l=$l) for net ${p.net_id} is blocked"
+                    })
+                }
+            }
+        }
+    }
+
+    for ko in b.keepouts {
+        if !keepout_is_finite(ko) { continue }
+        let x0 = world_to_grid(ko.bounds.min_x, st.origin_x, st.pitch, st.cols)
+        let x1 = world_to_grid(ko.bounds.max_x, st.origin_x, st.pitch, st.cols)
+        let y0 = world_to_grid(ko.bounds.min_y, st.origin_y, st.pitch, st.rows)
+        let y1 = world_to_grid(ko.bounds.max_y, st.origin_y, st.pitch, st.rows)
+        for y in y0..=y1 {
+            let wy = st.cell_world_y(y)
+            if wy < ko.bounds.min_y || wy > ko.bounds.max_y { continue }
+            for x in x0..=x1 {
+                let wx = st.cell_world_x(x)
+                if wx < ko.bounds.min_x || wx > ko.bounds.max_x { continue }
+                if point_in_polygon(ko.pts, wx, wy) {
+                    for l in 0..st.layers {
+                        if (ko.layer_mask & (1u32 << l.to_u32())) != 0 {
+                            let idx = cell_idx(st.cols, st.rows, l, x, y)
+                            if st.pad_net[idx] == 0 && st.blocked[idx] == 0 {
+                                return .Some(AuditFailure {
+                                    op: "verify_grid_integrity"
+                                    kind: "grid_keepout_unblocked"
+                                    message: "keepout polygon cell ($x,$y,l=$l) is not blocked"
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn audit_committed_routes(st: RouterState, require_all_done: bool) -> Option<AuditFailure> {
+    if require_all_done {
+        if st.phase != .Done {
+            return .Some(AuditFailure {
+                op: "verify_routed_board"
+                kind: "not_done"
+                message: "router phase is not Done"
+            })
+        }
+        if st.routed_count != st.conns.len() {
+            return .Some(AuditFailure {
+                op: "verify_routed_board"
+                kind: "routed_count_mismatch"
+                message: "routed_count ${st.routed_count} != conns ${st.conns.len()}"
+            })
+        }
+        if st.overuse_cells != 0 {
+            return .Some(AuditFailure {
+                op: "verify_routed_board"
+                kind: "overuse_nonzero"
+                message: "overuse_cells is ${st.overuse_cells}"
+            })
+        }
+    }
+
+    let total = st.cols * st.rows * st.layers
+    let owner = Vec.filled<u64>(total, 0)
+    // 1 if the cell ownership came from an inner-layer through-via barrel
+    let via_owner = Vec.filled<u8>(total, 0)
+    let diag_fwd = Vec.filled<u64>(total, 0)
+    let diag_bwd = Vec.filled<u64>(total, 0)
+
+    for ci in 0..st.conns.len() {
+        let conn = st.conns[ci]
+        let route = st.routes[ci]
+        if route.net_id != conn.net_id {
+            return .Some(AuditFailure {
+                op: "verify_routed_board"
+                kind: "route_net_mismatch"
+                message: "route[$ci].net_id ${route.net_id} != conn.net_id ${conn.net_id}"
+            })
+        }
+        if route.cells.len() < 2 {
+            if require_all_done {
+                return .Some(AuditFailure {
+                    op: "verify_routed_board"
+                    kind: "route_empty"
+                    message: "route[$ci] for net ${conn.net_id} has < 2 cells"
+                })
+            }
+            continue
+        }
+
+        let first = idx_to_cell(st.cols, st.rows, route.cells[0])
+        let last = idx_to_cell(st.cols, st.rows, route.cells[route.cells.len() - 1])
+        if first.x != conn.src.x || first.y != conn.src.y || (conn.src_mask & (1u32 << first.layer.to_u32())) == 0 {
+            return .Some(AuditFailure {
+                op: "verify_routed_board"
+                kind: "endpoint_mismatch"
+                message: "route[$ci] start cell does not match src pad"
+            })
+        }
+        if last.x != conn.dst.x || last.y != conn.dst.y || (conn.dst_mask & (1u32 << last.layer.to_u32())) == 0 {
+            return .Some(AuditFailure {
+                op: "verify_routed_board"
+                kind: "endpoint_mismatch"
+                message: "route[$ci] end cell does not match dst pad"
+            })
+        }
+
+        for i in 0..route.cells.len() {
+            let idx = route.cells[i]
+            if idx >= total {
+                return .Some(AuditFailure {
+                    op: "verify_routed_board"
+                    kind: "cell_oob"
+                    message: "route[$ci] cell index $idx >= $total"
+                })
+            }
+            // Check keepout and foreign pad intrusions on non-endpoint cells first
+            if i > 0 && i + 1 < route.cells.len() {
+                if st.blocked[idx] != 0 {
+                    return .Some(AuditFailure {
+                        op: "verify_routed_board"
+                        kind: "keepout_intrusion"
+                        message: "net ${conn.net_id} enters blocked keepout cell $idx"
+                    })
+                }
+                let pn = st.pad_net[idx]
+                if pn != 0 && pn != conn.net_id {
+                    return .Some(AuditFailure {
+                        op: "verify_routed_board"
+                        kind: "foreign_pad_intrusion"
+                        message: "net ${conn.net_id} enters foreign pad cell $idx owned by net $pn"
+                    })
+                }
+            }
+            // No two different nets may share any grid cell (nor collide with an inner-layer via barrel)
+            if owner[idx] != 0 && owner[idx] != conn.net_id {
+                if via_owner[idx] != 0 {
+                    return .Some(AuditFailure {
+                        op: "verify_routed_board"
+                        kind: "via_barrel_collision"
+                        message: "net ${conn.net_id} collides with through-via barrel of net ${owner[idx]} at cell $idx"
+                    })
+                }
+                return .Some(AuditFailure {
+                    op: "verify_routed_board"
+                    kind: "net_short"
+                    message: "net ${conn.net_id} shorts with net ${owner[idx]} at cell $idx"
+                })
+            }
+            if owner[idx] == 0 {
+                owner[idx] = conn.net_id
+            }
+
+            if i > 0 {
+                let a = idx_to_cell(st.cols, st.rows, route.cells[i - 1])
+                let b = idx_to_cell(st.cols, st.rows, idx)
+                if a.layer != b.layer {
+                    if a.x != b.x || a.y != b.y {
+                        return .Some(AuditFailure {
+                            op: "verify_routed_board"
+                            kind: "step_discontinuous"
+                            message: "via step moved (x,y) from (${a.x},${a.y}) to (${b.x},${b.y})"
+                        })
+                    }
+                    // Through-via barrel must not collide with any foreign net or obstacle on inner layers
+                    if st.layers > 2 {
+                        for l in 0..st.layers {
+                            if l != a.layer && l != b.layer {
+                                let vidx = cell_idx(st.cols, st.rows, l, a.x, a.y)
+                                if st.blocked[vidx] != 0 {
+                                    return .Some(AuditFailure {
+                                        op: "verify_routed_board"
+                                        kind: "via_barrel_collision"
+                                        message: "via barrel at (${a.x},${a.y},l=$l) hits keepout"
+                                    })
+                                }
+                                let pn = st.pad_net[vidx]
+                                if pn != 0 && pn != conn.net_id {
+                                    return .Some(AuditFailure {
+                                        op: "verify_routed_board"
+                                        kind: "via_barrel_collision"
+                                        message: "via barrel at (${a.x},${a.y},l=$l) hits foreign pad of net $pn"
+                                    })
+                                }
+                                if owner[vidx] != 0 && owner[vidx] != conn.net_id {
+                                    return .Some(AuditFailure {
+                                        op: "verify_routed_board"
+                                        kind: "via_barrel_collision"
+                                        message: "via barrel of net ${conn.net_id} collides with net ${owner[vidx]} at (${a.x},${a.y},l=$l)"
+                                    })
+                                }
+                                if owner[vidx] == 0 {
+                                    owner[vidx] = conn.net_id
+                                    via_owner[vidx] = 1
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let dx = if a.x >= b.x { a.x - b.x } else { b.x - a.x }
+                    let dy = if a.y >= b.y { a.y - b.y } else { b.y - a.y }
+                    if dx > 1 || dy > 1 || dx + dy == 0 {
+                        return .Some(AuditFailure {
+                            op: "verify_routed_board"
+                            kind: "step_discontinuous"
+                            message: "non-adjacent step from (${a.x},${a.y}) to (${b.x},${b.y})"
+                        })
+                    }
+                    if dx == 1 && dy == 1 {
+                        let mx = if a.x < b.x { a.x } else { b.x }
+                        let my = if a.y < b.y { a.y } else { b.y }
+                        let sq = cell_idx(st.cols, st.rows, a.layer, mx, my)
+                        let is_fwd = (a.x < b.x && a.y < b.y) || (b.x < a.x && b.y < a.y)
+                        if is_fwd {
+                            if diag_bwd[sq] != 0 && diag_bwd[sq] != conn.net_id {
+                                return .Some(AuditFailure {
+                                    op: "verify_routed_board"
+                                    kind: "diag_x_crossing"
+                                    message: "net ${conn.net_id} forward diag crosses net ${diag_bwd[sq]} at ($mx,$my,l=${a.layer})"
+                                })
+                            }
+                            if diag_fwd[sq] != 0 && diag_fwd[sq] != conn.net_id {
+                                return .Some(AuditFailure {
+                                    op: "verify_routed_board"
+                                    kind: "net_short"
+                                    message: "net ${conn.net_id} shares forward diag with net ${diag_fwd[sq]}"
+                                })
+                            }
+                            diag_fwd[sq] = conn.net_id
+                        } else {
+                            if diag_fwd[sq] != 0 && diag_fwd[sq] != conn.net_id {
+                                return .Some(AuditFailure {
+                                    op: "verify_routed_board"
+                                    kind: "diag_x_crossing"
+                                    message: "net ${conn.net_id} backward diag crosses net ${diag_fwd[sq]} at ($mx,$my,l=${a.layer})"
+                                })
+                            }
+                            if diag_bwd[sq] != 0 && diag_bwd[sq] != conn.net_id {
+                                return .Some(AuditFailure {
+                                    op: "verify_routed_board"
+                                    kind: "net_short"
+                                    message: "net ${conn.net_id} shares backward diag with net ${diag_bwd[sq]}"
+                                })
+                            }
+                            diag_bwd[sq] = conn.net_id
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn audit_routed_board(st: RouterState) -> Option<AuditFailure> {
+    audit_committed_routes(st, true)
+}

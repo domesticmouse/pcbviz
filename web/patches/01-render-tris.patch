@@ -33,7 +33,7 @@
  }
  
  function hasRunBox(r) {
-@@ -860,6 +879,89 @@
+@@ -860,6 +879,104 @@
    return { order, baseFirst, ovFirst }
  }
  
@@ -62,11 +62,18 @@
 +    let lastInk0 = 0
 +    let lastInk1 = 0
 +    let lastColor = 'transparent'
++    let batchOpen = false
++    const flushBatch = () => {
++      if (!batchOpen) return
++      ctx.fill()
++      batchOpen = false
++    }
 +    for (let k = 0; k < n; k++) {
 +      const p = order ? order[start + k] : (start + k) * STRIDE.tri
 +      const clipIx = data.getUint32(p + TRI.meta, true)
 +      if (!strokeClipOk(clipIx, fbClipCount)) continue
 +      if (clipIx !== activeClip) {
++        flushBatch()
 +        if (clipped) {
 +          ctx.restore()
 +          clipped = false
@@ -88,10 +95,10 @@
 +      if (clipEmpty) continue
 +      const ax = data.getFloat32(p + TRI.a, true)
 +      const ay = data.getFloat32(p + TRI.a + 4, true)
-+      const bx = data.getFloat32(p + TRI.b, true)
-+      const by = data.getFloat32(p + TRI.b + 4, true)
-+      const cx = data.getFloat32(p + TRI.c, true)
-+      const cy = data.getFloat32(p + TRI.c + 4, true)
++      let bx = data.getFloat32(p + TRI.b, true)
++      let by = data.getFloat32(p + TRI.b + 4, true)
++      let cx = data.getFloat32(p + TRI.c, true)
++      let cy = data.getFloat32(p + TRI.c + 4, true)
 +      if (
 +        !Number.isFinite(ax) || !Number.isFinite(ay) ||
 +        !Number.isFinite(bx) || !Number.isFinite(by) ||
@@ -100,6 +107,7 @@
 +      const ink0 = data.getUint32(p + TRI.inkA, true)
 +      const ink1 = data.getUint32(p + TRI.inkA + 4, true)
 +      if (!hasColor || ink0 !== lastInk0 || ink1 !== lastInk1) {
++        flushBatch()
 +        lastInk0 = ink0
 +        lastInk1 = ink1
 +        lastColor = decodePremulColor(data, p + TRI.inkA)
@@ -107,13 +115,20 @@
 +        if (lastColor !== 'transparent') ctx.fillStyle = lastColor
 +      }
 +      if (lastColor === 'transparent') continue
-+      ctx.beginPath()
++      if ((bx - ax) * (cy - ay) - (by - ay) * (cx - ax) < 0) {
++        const tx = bx; bx = cx; cx = tx
++        const ty = by; by = cy; cy = ty
++      }
++      if (!batchOpen) {
++        ctx.beginPath()
++        batchOpen = true
++      }
 +      ctx.moveTo(ax, ay)
 +      ctx.lineTo(bx, by)
 +      ctx.lineTo(cx, cy)
 +      ctx.closePath()
-+      ctx.fill()
 +    }
++    flushBatch()
 +    if (clipped) ctx.restore()
 +  } finally {
 +    ctx.restore()

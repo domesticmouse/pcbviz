@@ -5,139 +5,33 @@ fn load_board_for_test(name: str) -> pcbviz.core.Board needs { std.sys.Fs } fail
     pcbviz.core.parse_kicad_pcb(name, src)?
 }
 
-fn verify_grid_integrity(b: pcbviz.core.Board, st: pcbviz.core.RouterState) {
-    let all_mask: u32 = (1u32 << st.layers.to_u32()) - 1
-    for p in b.pads {
-        if p.net_id == 0 { continue }
-        let gx = ((p.x - st.origin_x) / st.pitch).to_u64()
-        let gy = ((p.y - st.origin_y) / st.pitch).to_u64()
-        let cx = if gx >= st.cols { st.cols - 1 } else { gx }
-        let cy = if gy >= st.rows { st.rows - 1 } else { gy }
-        let pmask = if p.is_thru { all_mask } else { p.layer_mask & all_mask }
-        for l in 0..st.layers {
-            if (pmask & (1u32 << l.to_u32())) != 0 {
-                let idx = pcbviz.core.cell_idx(st.cols, st.rows, l, cx, cy)
-                assert st.pad_net[idx] == p.net_id
-                assert st.blocked[idx] == 0
-            }
+fn assert_audit_ok(res: Option<pcbviz.core.AuditFailure>) needs { std.sys.Stdio } {
+    match res {
+        .None => {}
+        .Some(f) => {
+            std.sys.Stdio.eprintln("audit failure [${f.op}/${f.kind}]: ${f.message}")
+            assert false
         }
     }
 }
 
-fn verify_routed_board(st: pcbviz.core.RouterState) {
-    assert st.phase == .Done
-    assert st.routed_count == st.conns.len()
-    assert st.overuse_cells == 0
-
-    let total = st.cols * st.rows * st.layers
-    // Track which net owns each cell; 0 = unused
-    let owner = Vec.filled<u64>(total, 0)
-    // Track diagonal crossing edges: for each (l, x, y) square between (x,y) and (x+1,y+1),
-    // store net_id using slash (x,y)-(x+1,y+1) and backslash (x+1,y)-(x,y+1)
-    let diag_fwd = Vec.filled<u64>(total, 0)
-    let diag_bwd = Vec.filled<u64>(total, 0)
-
-    for ci in 0..st.conns.len() {
-        let conn = st.conns[ci]
-        let route = st.routes[ci]
-        assert route.net_id == conn.net_id
-        assert route.cells.len() >= 2
-
-        let first = pcbviz.core.idx_to_cell(st.cols, st.rows, route.cells[0])
-        let last = pcbviz.core.idx_to_cell(st.cols, st.rows, route.cells[route.cells.len() - 1])
-        assert first.x == conn.src.x
-        assert first.y == conn.src.y
-        assert (conn.src_mask & (1u32 << first.layer.to_u32())) != 0
-        assert last.x == conn.dst.x
-        assert last.y == conn.dst.y
-        assert (conn.dst_mask & (1u32 << last.layer.to_u32())) != 0
-
-        for i in 0..route.cells.len() {
-            let idx = route.cells[i]
-            assert idx < total
-            // No two different nets may share any grid cell
-            if owner[idx] != 0 {
-                assert owner[idx] == conn.net_id
-            } else {
-                owner[idx] = conn.net_id
-            }
-            // Non-endpoint cells must not violate keepouts or foreign pads
-            if i > 0 && i + 1 < route.cells.len() {
-                assert st.blocked[idx] == 0
-                let pn = st.pad_net[idx]
-                assert pn == 0 || pn == conn.net_id
-            }
-            // Verify step contiguity, through-via barrels, and zero diagonal X-crossings
-            if i > 0 {
-                let a = pcbviz.core.idx_to_cell(st.cols, st.rows, route.cells[i - 1])
-                let b = pcbviz.core.idx_to_cell(st.cols, st.rows, idx)
-                if a.layer != b.layer {
-                    assert a.x == b.x && a.y == b.y
-                    // Through-via barrel must not collide with any foreign net or obstacle on inner layers
-                    if st.layers > 2 {
-                        for l in 0..st.layers {
-                            if l != a.layer && l != b.layer {
-                                let vidx = pcbviz.core.cell_idx(st.cols, st.rows, l, a.x, a.y)
-                                if owner[vidx] != 0 {
-                                    assert owner[vidx] == conn.net_id
-                                } else {
-                                    owner[vidx] = conn.net_id
-                                }
-                                assert st.blocked[vidx] == 0
-                                let pn = st.pad_net[vidx]
-                                assert pn == 0 || pn == conn.net_id
-                            }
-                        }
-                    }
-                } else {
-                    let dx = if a.x >= b.x { a.x - b.x } else { b.x - a.x }
-                    let dy = if a.y >= b.y { a.y - b.y } else { b.y - a.y }
-                    assert dx <= 1 && dy <= 1
-                    assert dx + dy >= 1
-                    if dx == 1 && dy == 1 {
-                        let mx = if a.x < b.x { a.x } else { b.x }
-                        let my = if a.y < b.y { a.y } else { b.y }
-                        let sq = pcbviz.core.cell_idx(st.cols, st.rows, a.layer, mx, my)
-                        let is_fwd = (a.x < b.x && a.y < b.y) || (b.x < a.x && b.y < a.y)
-                        if is_fwd {
-                            if diag_bwd[sq] != 0 {
-                                assert diag_bwd[sq] == conn.net_id
-                            }
-                            if diag_fwd[sq] != 0 {
-                                assert diag_fwd[sq] == conn.net_id
-                            }
-                            diag_fwd[sq] = conn.net_id
-                        } else {
-                            if diag_fwd[sq] != 0 {
-                                assert diag_fwd[sq] == conn.net_id
-                            }
-                            if diag_bwd[sq] != 0 {
-                                assert diag_bwd[sq] == conn.net_id
-                            }
-                            diag_bwd[sq] = conn.net_id
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn route_and_verify(name: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, pcbviz.core.ParseError } {
+fn route_and_verify(name: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, pcbviz.core.ParseError } {
     let b = load_board_for_test(name)?
     assert b.pads.len() > 0
     assert b.nets.len() > 1
     assert b.edge_lines.len() > 0
 
     let pf = pcbviz.core.init_router(b, .PathFinder)
+    assert pf.pitch == 0.40
     assert pf.conns.len() > 0
-    verify_grid_integrity(b, pf)
+    assert_audit_ok(pcbviz.core.audit_grid_integrity(b, pf))
     pcbviz.core.run_to_end(mut pf)
-    verify_routed_board(pf)
+    assert_audit_ok(pcbviz.core.audit_routed_board(pf))
 
     let astar = pcbviz.core.init_router(b, .AStar)
+    assert_audit_ok(pcbviz.core.audit_grid_integrity(b, astar))
     pcbviz.core.run_to_end(mut astar)
-    verify_routed_board(astar)
+    assert_audit_ok(pcbviz.core.audit_routed_board(astar))
 }
 
 test "fixture_names covers every kicad_pcb board in fixtures/kicad" {

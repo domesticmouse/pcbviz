@@ -249,10 +249,10 @@ pub fn load_board_source(handle: u64, idx: u32, data: [u8]) -> bool {
         }
     }
     let cmds = ui.Cmds.new<pcbviz.core.Msg>()
-    pcbviz.core.apply_board_source(mut st.app, idx.to_u64(), src, mut cmds)
+    let ok = pcbviz.core.apply_board_source(mut st.app, idx.to_u64(), src, mut cmds)
     enqueue_cmds(mut st.surface, mut cmds)
     st.surface.win.invalidate()
-    st.app.status_msg.starts_with("Loaded ")
+    ok
 }
 
 /// Records a host board-fetch error message on `AppState` and invalidates the surface for redraw.

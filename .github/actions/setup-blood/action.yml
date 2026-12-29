@@ -1,0 +1,78 @@
+name: Setup Blood Toolchain
+description: Resolve the Blood toolchain version, optionally install lld, cache and install Blood from an immutable release tag, and configure Blood environment and package caches.
+
+inputs:
+  version:
+    description: Blood toolchain version to install (e.g. "0.0.25" or "v0.0.25"). Defaults to the toolchain field in workspace.blood.
+    required: false
+    default: ''
+  install-lld:
+    description: Install lld (wasm-ld) via apt on Linux when set to 'true'.
+    required: false
+    default: 'false'
+
+outputs:
+  version:
+    description: Resolved Blood toolchain version (without leading 'v').
+    value: ${{ steps.resolve-version.outputs.version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve Blood toolchain version
+      id: resolve-version
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        if [ -n "$INPUT_VERSION" ]; then
+          VER="${INPUT_VERSION#v}"
+        else
+          VER="$(awk '/^[[:space:]]*toolchain:[[:space:]]*"/ { sub(/^[[:space:]]*toolchain:[[:space:]]*"/, ""); sub(/".*$/, ""); print; exit }' workspace.blood)"
+        fi
+        if [ -z "$VER" ]; then
+          echo "error: failed to resolve Blood toolchain version" >&2
+          exit 1
+        fi
+        echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+    - name: Install lld (wasm-ld)
+      if: inputs.install-lld == 'true' && runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get update -qq
+        sudo apt-get install -yqq --no-install-recommends lld
+
+    - name: Cache Blood toolchain
+      id: cache-blood-toolchain
+      uses: actions/cache@v6
+      with:
+        path: ~/.blood
+        key: blood-toolchain-${{ steps.resolve-version.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
+
+    - name: Install Blood ${{ steps.resolve-version.outputs.version }}
+      if: steps.cache-blood-toolchain.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        BLOOD_VERSION: ${{ steps.resolve-version.outputs.version }}
+      run: |
+        set -euo pipefail
+        curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/install-blood.sh
+        sh /tmp/install-blood.sh --version "${BLOOD_VERSION}"
+
+    - name: Configure Blood environment
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+        echo "BLOOD_CACHE_DIR=$HOME/.cache/blood" >> "$GITHUB_ENV"
+
+    - name: Cache Blood packages and build cache
+      uses: actions/cache@v6
+      with:
+        path: ~/.cache/blood
+        key: blood-cache-${{ steps.resolve-version.outputs.version }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package.lock') }}
+        restore-keys: |
+          blood-cache-${{ steps.resolve-version.outputs.version }}-${{ runner.os }}-${{ runner.arch }}-

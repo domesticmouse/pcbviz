@@ -15,7 +15,7 @@ impl ui.App<pcbviz.core.Msg> for TestApp {
     }
 }
 
-fn boot_desktop_app() -> (pcbviz.core.AppState, ui.Cmds<pcbviz.core.Msg>) needs { std.sys.Fs } {
+fn boot_desktop_app() -> (pcbviz.core.AppState, ui.Cmds<pcbviz.core.Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let app = pcbviz.core.init_app()
     let cmds = ui.Cmds.new<pcbviz.core.Msg>()
     fulfill_pending_board(mut app, mut cmds)
@@ -80,10 +80,11 @@ test "step_micro expands wavefront incrementally and grows rendered triangle mes
         let (app, _) = boot_desktop_app()
         let tris_initial = pcbviz.core.build_board_tris(app, 960.0, 800.0).len()
         assert app.router.total_expansions == 0
-        assert app.router.phase == .Searching
+        assert app.router.phase == .Idle
 
         let cmds = ui.Cmds.new<pcbviz.core.Msg>()
         pcbviz.core.handle_msg(mut app, pcbviz.core.Msg.StepMicro, mut cmds)
+        assert app.router.phase == .Searching
         assert app.router.total_expansions > 0
         let tris_after_step = pcbviz.core.build_board_tris(app, 960.0, 800.0).len()
         assert tris_after_step > tris_initial
@@ -205,5 +206,99 @@ test "routed boards render round vias and pads with true-scale traces" {
         pcbviz.core.handle_msg(mut app, pcbviz.core.Msg.ToggleRefTracks, mut cmds)
         let tris_with_ref = pcbviz.core.build_board_tris(app, 960.0, 800.0).len()
         assert tris_with_ref > tris_after
+    }
+}
+
+test "early non-tick messages before boot_tick do not stall desktop auto-play" {
+    provide { std.sys.Host } {
+        let (state, boot_cmds) = boot_desktop_app()
+        let app = DesktopApp {
+            state: move state
+            needs_boot_tick: boot_cmds.len() > 0
+        }
+        assert app.needs_boot_tick
+        assert app.state.run_mode == .Playing
+
+        // Pan, speed change, and overlay toggle must keep needs_boot_tick armed
+        let cmds = ui.Cmds.new<pcbviz.core.Msg>()
+        handle_desktop_msg(mut app, pcbviz.core.Msg.Pan(12.0, -4.0), mut cmds)
+        assert app.needs_boot_tick
+        assert app.state.run_mode == .Playing
+
+        handle_desktop_msg(mut app, pcbviz.core.Msg.SetSpeed(.Fast), mut cmds)
+        assert app.needs_boot_tick
+        assert app.state.run_mode == .Playing
+
+        handle_desktop_msg(mut app, pcbviz.core.Msg.ToggleWavefront, mut cmds)
+        assert app.needs_boot_tick
+        assert app.state.run_mode == .Playing
+
+        // Receiving Tick clears needs_boot_tick and schedules the next tick
+        let tick_cmds = ui.Cmds.new<pcbviz.core.Msg>()
+        handle_desktop_msg(mut app, pcbviz.core.Msg.Tick(app.state.tick_gen), mut tick_cmds)
+        assert !app.needs_boot_tick
+        assert tick_cmds.len() == 1
+        assert app.state.router.total_expansions > 0
+
+        // Pausing before boot_tick clears needs_boot_tick
+        let (state2, boot_cmds2) = boot_desktop_app()
+        let app2 = DesktopApp {
+            state: move state2
+            needs_boot_tick: boot_cmds2.len() > 0
+        }
+        assert app2.needs_boot_tick
+        let pause_cmds = ui.Cmds.new<pcbviz.core.Msg>()
+        handle_desktop_msg(mut app2, pcbviz.core.Msg.TogglePlay, mut pause_cmds)
+        assert !app2.needs_boot_tick
+        assert app2.state.run_mode == .Idle
+    }
+}
+
+test "desktop fixture path resolution honors PCBVIZ_FIXTURES_DIR, CWD, and self_path walk-up" {
+    provide { std.sys.MemFs } {
+        // 1. PCBVIZ_FIXTURES_DIR takes precedence when set and non-empty
+        let env_path = resolve_fixture_path_from(
+            "kick_drum",
+            .Some("/custom/fixtures"),
+            .Some("/repo/bin/pcbviz")
+        )
+        assert env_path == "/custom/fixtures/kick_drum.kicad_pcb"
+
+        // 2. Walk up from self_path() when CWD does not have fixtures/kicad/<name>.kicad_pcb
+        std.sys.Fs.make_dir_all("/repo/fixtures/kicad")?
+        std.sys.write_text("/repo/fixtures/kicad/kick_drum.kicad_pcb", "(kicad_pcb)")?
+        let walked = resolve_fixture_path_from(
+            "kick_drum",
+            .Some(""),
+            .Some("/repo/target/release/pcbviz")
+        )
+        assert walked == "/repo/fixtures/kicad/kick_drum.kicad_pcb"
+
+        // 3. CWD-relative fixtures/kicad/<name>.kicad_pcb takes precedence over self_path() walk-up
+        std.sys.Fs.make_dir_all("fixtures/kicad")?
+        std.sys.write_text("fixtures/kicad/kick_drum.kicad_pcb", "(kicad_pcb)")?
+        let cwd_path = resolve_fixture_path_from(
+            "kick_drum",
+            .None,
+            .Some("/repo/target/release/pcbviz")
+        )
+        assert cwd_path == "fixtures/kicad/kick_drum.kicad_pcb"
+
+        // 4. Fallback returns CWD-relative path when fixture is missing everywhere
+        let missing = resolve_fixture_path_from(
+            "nonexistent",
+            .None,
+            .Some("/repo/target/release/pcbviz")
+        )
+        assert missing == "fixtures/kicad/nonexistent.kicad_pcb"
+
+        // 5. Missing fixture surfaces underlying IoError kind and attempted path in status_msg
+        let err_state = pcbviz.core.init_app()
+        let err_cmds = ui.Cmds.new<pcbviz.core.Msg>()
+        fulfill_pending_board_with(mut err_state, mut err_cmds, .Some("/missing/dir"), .None)
+        assert err_state.pending_board == .None
+        assert err_state.run_mode == .Idle
+        assert err_state.status_msg.contains("No such file or directory")
+        assert err_state.status_msg.contains("/missing/dir/kick_drum.kicad_pcb")
     }
 }

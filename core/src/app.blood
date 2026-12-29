@@ -159,12 +159,12 @@ pub fn apply_board_error(mut s: AppState, reason: str) {
     s.status_msg = "Failed to load $target_name: $reason"
 }
 
-pub fn apply_board_source(mut s: AppState, idx: u64, src: str, mut cmds: ui.Cmds<Msg>) {
+pub fn apply_board_source(mut s: AppState, idx: u64, src: str, mut cmds: ui.Cmds<Msg>) -> bool {
     if idx >= s.board_names.len() {
         s.pending_board = .None
         stop_run_mode(mut s)
         s.status_msg = "Failed to load board: invalid board index"
-        return
+        return false
     }
     let bname = s.board_names[idx].clone()
     let algo = s.router.algo
@@ -172,7 +172,7 @@ pub fn apply_board_source(mut s: AppState, idx: u64, src: str, mut cmds: ui.Cmds
         ParseError { message, .. } => {
             s.pending_board = .Some(idx)
             apply_board_error(mut s, "parse error: $message")
-            return
+            return false
         }
     }
     s.board_idx = idx
@@ -194,10 +194,14 @@ pub fn apply_board_source(mut s: AppState, idx: u64, src: str, mut cmds: ui.Cmds
     } else {
         stop_run_mode(mut s)
     }
+    true
 }
 
 fn format_f64_1(v: f64) -> str {
-    let tenths = (v * 10.0).to_u64()
+    if !v.is_finite() || v <= 0.0 {
+        return "0.0"
+    }
+    let tenths = (v * 10.0 + 0.5).to_u64()
     let whole = tenths / 10
     let frac = tenths % 10
     "$whole.$frac"
@@ -224,28 +228,19 @@ fn push_rect(mut out: Vec<ui.engine.TriInst>, x: f32, y: f32, w: f32, h: f32, co
     push_tri(mut out, x, y, x + w, y + h, x, y + h, col)
 }
 
-fn sqrt_f32(x: f32) -> f32 {
-    if x <= 0.0 { return 0.0 }
-    let g = x
-    for _ in 0..10 {
-        g = 0.5 * (g + x / g)
-    }
-    g
-}
-
 fn push_line(mut out: Vec<ui.engine.TriInst>, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, col: ui.Color) {
     let dx = x2 - x1
     let dy = y2 - y1
-    let len = sqrt_f32(dx * dx + dy * dy)
+    let len = std.f32.sqrt(dx * dx + dy * dy)
     if len <= 0.0001 { return }
     let hw = width * 0.5
     let nx = (-dy / len) * hw
     let ny = (dx / len) * hw
-    push_tri(mut out, x1 + nx, y1 + ny, x2 + nx, y2 + ny, x2 - nx, y2 - ny, col)
-    push_tri(mut out, x1 + nx, y1 + ny, x2 - nx, y2 - ny, x1 - nx, y1 - ny, col)
+    push_tri(mut out, x1 - nx, y1 - ny, x2 - nx, y2 - ny, x2 + nx, y2 + ny, col)
+    push_tri(mut out, x1 - nx, y1 - ny, x2 + nx, y2 + ny, x1 + nx, y1 + ny, col)
 }
 
-fn push_disc(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, r: f32, col: ui.Color) {
+fn push_arc_fan(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, r: f32, start_idx: u64, steps: u64, col: ui.Color) {
     if r <= 0.05 { return }
     let coss: [f32; 16] = [
         1.0, 0.923880, 0.707107, 0.382683,
@@ -259,8 +254,9 @@ fn push_disc(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, r: f32, col: ui.
         0.0, -0.382683, -0.707107, -0.923880,
         -1.0, -0.923880, -0.707107, -0.382683
     ]
-    for i in 0..16 {
-        let j = (i + 1) % 16
+    for k in 0..steps {
+        let i = (start_idx + k) % 16
+        let j = (start_idx + k + 1) % 16
         push_tri(
             mut out,
             cx,
@@ -272,6 +268,10 @@ fn push_disc(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, r: f32, col: ui.
             col
         )
     }
+}
+
+fn push_disc(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, r: f32, col: ui.Color) {
+    push_arc_fan(mut out, cx, cy, r, 0, 16, col)
 }
 
 fn push_ring(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, r: f32, thickness: f32, col: ui.Color) {
@@ -315,14 +315,14 @@ fn push_capsule(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, w: f32, h: f3
         let r = h * 0.5
         let half_span = (w - h) * 0.5
         push_rect(mut out, cx - half_span, cy - r, w - h, h, col)
-        push_disc(mut out, cx - half_span, cy, r, col)
-        push_disc(mut out, cx + half_span, cy, r, col)
+        push_arc_fan(mut out, cx - half_span, cy, r, 4, 8, col)
+        push_arc_fan(mut out, cx + half_span, cy, r, 12, 8, col)
     } else {
         let r = w * 0.5
         let half_span = (h - w) * 0.5
         push_rect(mut out, cx - r, cy - half_span, w, h - w, col)
-        push_disc(mut out, cx, cy - half_span, r, col)
-        push_disc(mut out, cx, cy + half_span, r, col)
+        push_arc_fan(mut out, cx, cy - half_span, r, 8, 8, col)
+        push_arc_fan(mut out, cx, cy + half_span, r, 0, 8, col)
     }
 }
 
@@ -335,12 +335,13 @@ fn push_round_rect(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, w: f32, h:
     }
     let iw = w - r * 2.0
     let ih = h - r * 2.0
-    push_rect(mut out, cx - iw * 0.5, cy - h * 0.5, iw, h, col)
     push_rect(mut out, cx - w * 0.5, cy - ih * 0.5, w, ih, col)
-    push_disc(mut out, cx - iw * 0.5, cy - ih * 0.5, r, col)
-    push_disc(mut out, cx + iw * 0.5, cy - ih * 0.5, r, col)
-    push_disc(mut out, cx - iw * 0.5, cy + ih * 0.5, r, col)
-    push_disc(mut out, cx + iw * 0.5, cy + ih * 0.5, r, col)
+    push_rect(mut out, cx - iw * 0.5, cy - h * 0.5, iw, r, col)
+    push_rect(mut out, cx - iw * 0.5, cy + ih * 0.5, iw, r, col)
+    push_arc_fan(mut out, cx + iw * 0.5, cy + ih * 0.5, r, 0, 4, col)
+    push_arc_fan(mut out, cx - iw * 0.5, cy + ih * 0.5, r, 4, 4, col)
+    push_arc_fan(mut out, cx - iw * 0.5, cy - ih * 0.5, r, 8, 4, col)
+    push_arc_fan(mut out, cx + iw * 0.5, cy - ih * 0.5, r, 12, 4, col)
 }
 
 fn push_via(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, outer_r: f32, drill_r: f32, pad_col: ui.Color, hole_col: ui.Color) {
@@ -350,11 +351,52 @@ fn push_via(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, outer_r: f32, dri
     }
 }
 
-pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst> {
-    let out: Vec<ui.engine.TriInst> = []
-    if cw <= 0.0 || ch <= 0.0 {
-        return out
+fn estimate_board_tris(s: AppState) -> u64 {
+    let est: u64 = 4
+    for ko in s.board.keepouts {
+        est += ko.tris.len()
     }
+    if s.show_heatmap && (s.router.pf_iter > 1 || s.router.overuse_cells > 0) {
+        est += s.router.heatmap_cells.len() * 2
+    }
+    if s.show_wavefront && (s.router.phase == .Searching || s.router.phase == .IterComplete) {
+        est += s.router.touched_cells.len() * 2
+    }
+    if s.show_ref_tracks {
+        est += s.board.ref_tracks.len() * 2 + s.board.ref_vias.len() * 32
+    }
+    if s.show_ratsnest {
+        est += s.router.conns.len() * 2
+    }
+    for r in s.router.routes {
+        let n = r.cells.len()
+        if n >= 2 {
+            est += n * 4 + r.vias * 32 + 32
+        }
+    }
+    for p in s.board.pads {
+        est += match p.shape {
+            .Circle => 16
+            .Oval => 18
+            .RoundRect => 22
+            .Rect => 2
+        }
+        if p.is_thru {
+            est += 18
+        }
+    }
+    if s.router.phase == .Searching && s.router.conn_idx < s.router.conns.len() {
+        est += 64
+    }
+    est += s.board.edge_lines.len() * 2 + s.board.edge_circles.len() * 32
+    est
+}
+
+pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst> {
+    if cw <= 0.0 || ch <= 0.0 {
+        return []
+    }
+    let out = Vec.with_capacity<ui.engine.TriInst>(estimate_board_tris(s))
     let bg = ui.Color.srgb(16, 19, 24, 1.0)
     push_rect(mut out, 0.0, 0.0, cw, ch, bg)
 
@@ -389,44 +431,49 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
     let cell_px = s.router.pitch.to_f32() * scale
     let cell_draw = if cell_px > 1.5 { cell_px - 0.5 } else { cell_px }
 
-    // 1. Keepout zones
+    // 1. Keepout zones (pre-triangulated in world space on board load)
     let ko_col = ui.Color.srgb(190, 50, 90, 0.25)
     for ko in s.board.keepouts {
-        let kx = ox + ko.min_x.to_f32() * scale
-        let ky = oy + ko.min_y.to_f32() * scale
-        let kw = (ko.max_x - ko.min_x).to_f32() * scale
-        let kh = (ko.max_y - ko.min_y).to_f32() * scale
-        push_rect(mut out, kx, ky, kw, kh, ko_col)
+        for tri in ko.tris {
+            let ax = ox + tri.ax.to_f32() * scale
+            let ay = oy + tri.ay.to_f32() * scale
+            let bx = ox + tri.bx.to_f32() * scale
+            let by = oy + tri.by.to_f32() * scale
+            let cx = ox + tri.cx.to_f32() * scale
+            let cy = oy + tri.cy.to_f32() * scale
+            push_tri(mut out, ax, ay, bx, by, cx, cy, ko_col)
+        }
     }
 
-    // 2. PathFinder congestion / history heatmap
+    // 2. PathFinder congestion / history heatmap (sparse 2D index)
     if s.show_heatmap && (s.router.pf_iter > 1 || s.router.overuse_cells > 0) {
         let cols = s.router.cols
         let rows = s.router.rows
         let layers = s.router.layers
-        for y in 0..rows {
-            for x in 0..cols {
-                let max_h: f64 = 0.0
-                let max_occ: u32 = 0
-                for l in 0..layers {
-                    let idx = cell_idx(cols, rows, l, x, y)
-                    if s.router.history[idx] > max_h { max_h = s.router.history[idx] }
-                    if s.router.occupancy[idx] > max_occ { max_occ = s.router.occupancy[idx] }
+        let plane = cols * rows
+        for xy in s.router.heatmap_cells {
+            let max_h: f64 = 0.0
+            let max_occ: u32 = 0
+            for l in 0..layers {
+                let idx = l * plane + xy
+                if s.router.history[idx] > max_h { max_h = s.router.history[idx] }
+                if s.router.occupancy[idx] > max_occ { max_occ = s.router.occupancy[idx] }
+            }
+            if max_h > 0.01 || max_occ > 1 {
+                let y = xy / cols
+                let x = xy % cols
+                let wx = s.router.origin_x.to_f32() + x.to_f32() * s.router.pitch.to_f32()
+                let wy = s.router.origin_y.to_f32() + y.to_f32() * s.router.pitch.to_f32()
+                let px = ox + wx * scale
+                let py = oy + wy * scale
+                let col = if max_occ > 1 {
+                    ui.Color.srgb(255, 60, 120, 0.65)
+                } else {
+                    let a = (0.18 + max_h * 0.08).to_f32()
+                    let clamped = if a > 0.65 { 0.65 } else { a }
+                    ui.Color.srgb(255, 160, 40, clamped)
                 }
-                if max_h > 0.01 || max_occ > 1 {
-                    let wx = s.router.origin_x.to_f32() + x.to_f32() * s.router.pitch.to_f32()
-                    let wy = s.router.origin_y.to_f32() + y.to_f32() * s.router.pitch.to_f32()
-                    let px = ox + wx * scale
-                    let py = oy + wy * scale
-                    let col = if max_occ > 1 {
-                        ui.Color.srgb(255, 60, 120, 0.65)
-                    } else {
-                        let a = (0.18 + max_h * 0.08).to_f32()
-                        let clamped = if a > 0.65 { 0.65 } else { a }
-                        ui.Color.srgb(255, 160, 40, clamped)
-                    }
-                    push_rect(mut out, px, py, cell_draw, cell_draw, col)
-                }
+                push_rect(mut out, px, py, cell_draw, cell_draw, col)
             }
         }
     }
@@ -797,6 +844,8 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                     if cur_pending == idx {
                         return
                     }
+                } else if idx == s.board_idx {
+                    return
                 }
                 stop_run_mode(mut s)
                 s.pending_board = .Some(idx)
@@ -831,7 +880,7 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 return
             }
             if s.router.phase == .IterComplete || s.router.phase == .Idle {
-                let _ = step_micro(mut s.router, 1)
+                let _ = step_micro(mut s.router, 0)
                 if s.router.phase != .Searching {
                     stop_run_mode(mut s)
                     return
@@ -865,7 +914,10 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         Msg.ToggleHeatmap => s.show_heatmap = !s.show_heatmap
         Msg.ToggleRefTracks => s.show_ref_tracks = !s.show_ref_tracks
         Msg.ToggleRatsnest => s.show_ratsnest = !s.show_ratsnest
-        Msg.ZoomIn => s.zoom = s.zoom * 1.25
+        Msg.ZoomIn => {
+            s.zoom = s.zoom * 1.25
+            if s.zoom > 50.0 { s.zoom = 50.0 }
+        }
         Msg.ZoomOut => {
             s.zoom = s.zoom * 0.8
             if s.zoom < 0.2 { s.zoom = 0.2 }
