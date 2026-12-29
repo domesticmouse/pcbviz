@@ -18,43 +18,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Parse pinned Blood toolchain from workspace.blood
+      - name: Setup Blood toolchain
         id: toolchain
-        run: |
-          VER="$(awk '/^[[:space:]]*toolchain:[[:space:]]*"/ { sub(/^[[:space:]]*toolchain:[[:space:]]*"/, ""); sub(/".*$/, ""); print; exit }' workspace.blood)"
-          if [ -z "$VER" ]; then
-            echo "error: failed to parse toolchain version from workspace.blood" >&2
-            exit 1
-          fi
-          echo "version=$VER" >> "$GITHUB_OUTPUT"
-
-      - name: Cache Blood toolchain
-        id: cache-blood-toolchain
-        uses: actions/cache@v6
-        with:
-          path: ~/.blood
-          key: blood-toolchain-${{ steps.toolchain.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
-
-      - name: Install Blood ${{ steps.toolchain.outputs.version }}
-        if: steps.cache-blood-toolchain.outputs.cache-hit != 'true'
-        env:
-          BLOOD_VERSION: ${{ steps.toolchain.outputs.version }}
-        run: |
-          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/install-blood.sh
-          sh /tmp/install-blood.sh --version "${BLOOD_VERSION}"
-
-      - name: Configure Blood environment
-        run: |
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          echo "BLOOD_CACHE_DIR=$HOME/.cache/blood" >> "$GITHUB_ENV"
-
-      - name: Cache Blood packages and build cache
-        uses: actions/cache@v6
-        with:
-          path: ~/.cache/blood
-          key: blood-cache-${{ steps.toolchain.outputs.version }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package.lock') }}
-          restore-keys: |
-            blood-cache-${{ steps.toolchain.outputs.version }}-${{ runner.os }}-${{ runner.arch }}-
+        uses: ./.github/actions/setup-blood
 
       - name: Verify toolchain
         run: blood --version
@@ -119,24 +85,29 @@ jobs:
           fi
           echo "version=$VER" >> "$GITHUB_OUTPUT"
 
-      - name: Install lld (wasm-ld)
+      - name: Resolve latest Blood release tag
+        id: latest
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -yqq --no-install-recommends lld
-
-      - name: Install latest Blood release
-        id: install
-        run: |
-          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/install-blood.sh
-          sh /tmp/install-blood.sh --version latest
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          echo "BLOOD_CACHE_DIR=$HOME/.cache/blood" >> "$GITHUB_ENV"
-          VER="$("$HOME/.blood/bin/blood" --version | awk '{print $2}' | sed 's/^v//')"
+          TAG="$(gh release view --repo anomalyco/blood --json tagName -q .tagName)"
+          VER="${TAG#v}"
           if [ -z "$VER" ]; then
-            echo "error: failed to detect installed Blood version" >&2
+            echo "error: failed to resolve latest Blood release tag" >&2
             exit 1
           fi
           echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Setup latest Blood toolchain
+        id: install
+        uses: ./.github/actions/setup-blood
+        with:
+          version: ${{ steps.latest.outputs.version }}
+          install-lld: 'true'
+
+      - name: Verify toolchain
+        run: |
+          blood --version
+          clang --version | head -1
+          wasm-ld --version | head -1
 
       - name: Cache Playwright browsers
         id: cache-playwright
