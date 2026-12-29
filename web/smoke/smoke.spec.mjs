@@ -508,3 +508,127 @@ test('smoke server returns HTTP 400 on malformed %-encoding', async ({ request }
     expect(body).toBe('Bad Request')
   }
 })
+
+async function measureBoardPixelBounds(page) {
+  return page.evaluate(([bgR, bgG, bgB]) => {
+    const back = document.getElementById('back')
+    const labels = document.getElementById('labels')
+    if (!back || !labels) return null
+    const dpr = window.devicePixelRatio || 1
+    const startX = Math.min(back.width - 1, Math.ceil(295 * dpr))
+    const width = back.width - startX
+    const height = back.height
+    if (width <= 0 || height <= 0) return null
+
+    const scan = canvas => {
+      const ctx = canvas.getContext('2d')
+      if (!ctx) return null
+      const { data } = ctx.getImageData(startX, 0, width, height)
+      let minX = width, minY = height, maxX = -1, maxY = -1, count = 0
+      for (let y = 0; y < height; y += 2) {
+        for (let x = 0; x < width; x += 2) {
+          const i = (y * width + x) * 4
+          const r = data[i], g = data[i + 1], b = data[i + 2], a = data[i + 3]
+          if (a > 0 && (Math.abs(r - bgR) > 12 || Math.abs(g - bgG) > 12 || Math.abs(b - bgB) > 12)) {
+            count++
+            if (x < minX) minX = x
+            if (x > maxX) maxX = x
+            if (y < minY) minY = y
+            if (y > maxY) maxY = y
+          }
+        }
+      }
+      if (count === 0) return { count: 0 }
+      return {
+        count,
+        minX: (startX + minX) / dpr,
+        maxX: (startX + maxX) / dpr,
+        minY: minY / dpr,
+        maxY: maxY / dpr,
+        w: (maxX - minX) / dpr,
+        h: (maxY - minY) / dpr,
+      }
+    }
+
+    const a = scan(back)
+    const b = scan(labels)
+    return (b?.count || 0) >= (a?.count || 0) ? b : a
+  }, BG_RGB)
+}
+
+test('mouse drag pans the PCB 1:1 and scroll wheel zooms anchored on the canvas', async ({ page }) => {
+  const diag = attachDiagnostics(page)
+
+  await page.goto(APP_URL)
+  await expect(page.locator('#splash')).toBeHidden()
+  await expect(accessButton(page, 'Pause')).toBeAttached()
+  await clickAccessButton(page, 'Pause')
+  await expect(accessButton(page, 'Play')).toBeAttached()
+  await waitForBoardPixels(page, 200)
+
+  // Zoom out slightly first so the entire board stays strictly inside the viewport
+  // while we measure exact pan displacement and zoom-in growth.
+  await clickAccessButton(page, 'Zoom -')
+  await clickAccessButton(page, 'Zoom -')
+  await page.waitForTimeout(100)
+
+  const initial = await measureBoardPixelBounds(page)
+  expect(initial).not.toBeNull()
+  expect(initial.count).toBeGreaterThan(200)
+
+  // Left-click drag on the PCB canvas by (+120, +60) CSS px in multiple steps.
+  const dragStartX = 650
+  const dragStartY = 380
+  await page.mouse.move(dragStartX, dragStartY)
+  await page.mouse.down()
+  await page.mouse.move(dragStartX + 40, dragStartY + 20, { steps: 3 })
+  await page.mouse.move(dragStartX + 120, dragStartY + 60, { steps: 4 })
+  await page.mouse.up()
+
+  await expect
+    .poll(async () => {
+      const b = await measureBoardPixelBounds(page)
+      return b ? Math.round(b.minX - initial.minX) : 0
+    })
+    .toBeGreaterThanOrEqual(105)
+
+  const afterDrag = await measureBoardPixelBounds(page)
+  expect(Math.abs((afterDrag.minX - initial.minX) - 120)).toBeLessThanOrEqual(12)
+  expect(Math.abs((afterDrag.minY - initial.minY) - 60)).toBeLessThanOrEqual(12)
+
+  // Mouse wheel up over the PCB canvas zooms in (rendered board bounds grow significantly).
+  const centerX = (afterDrag.minX + afterDrag.maxX) / 2
+  const centerY = (afterDrag.minY + afterDrag.maxY) / 2
+  await page.mouse.move(centerX, centerY)
+  await page.mouse.wheel(0, -160)
+
+  await expect
+    .poll(async () => {
+      const b = await measureBoardPixelBounds(page)
+      return b ? b.w : 0
+    })
+    .toBeGreaterThan(afterDrag.w * 1.25)
+
+  const afterZoomIn = await measureBoardPixelBounds(page)
+  expect(afterZoomIn.h).toBeGreaterThan(afterDrag.h * 1.25)
+
+  // Mouse wheel down over the PCB canvas zooms back out.
+  await page.mouse.wheel(0, 160)
+  await expect
+    .poll(async () => {
+      const b = await measureBoardPixelBounds(page)
+      return b ? Math.abs(b.w - afterDrag.w) : 9999
+    })
+    .toBeLessThanOrEqual(16)
+
+  // Fit resets pan and zoom cleanly.
+  await clickAccessButton(page, 'Fit')
+  await expect
+    .poll(async () => {
+      const b = await measureBoardPixelBounds(page)
+      return b ? b.w : 0
+    })
+    .toBeGreaterThan(initial.w * 1.3)
+
+  diag.assertClean()
+})

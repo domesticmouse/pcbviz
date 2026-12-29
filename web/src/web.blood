@@ -407,3 +407,51 @@ test "web export surface board switch lands paused and parse error preserves act
 
     assert close_surface(handle)
 }
+
+test "web export surface handles mouse drag pan and wheel zoom on PCB canvas" {
+    let handle = open_surface(1280.0, 800.0, false)
+    assert handle != 0u64
+    let header: [u32; 32] = [0u32; 32]
+    assert step_surface(handle, 1_000_000u64, 0u32, 0u32, 0i32, 0i32, mut header[0u64..32u64]) == 1u32
+
+    let pending = take_pending_board(handle)
+    let pcb_bytes = std.bytes.of_str(mini_kicad_pcb())
+    assert load_board_source(handle, pending.to_u32(), pcb_bytes.view_of())
+    assert step_surface(handle, 2_000_000u64, 0u32, 0u32, 0i32, 0i32, mut header[0u64..32u64]) == 1u32
+
+    // Mouse drag on canvas: (600, 400) -> (660, 430) -> (700, 420) => pan (+100, +20)
+    assert step_surface(handle, 3_000_000u64, ui.engine.EV_MOVE, 0u32, 600 * 16, 400 * 16, mut header[0u64..32u64]) == 1u32
+    assert step_surface(handle, 4_000_000u64, ui.engine.EV_DOWN, 0u32, 600 * 16, 400 * 16, mut header[0u64..32u64]) == 1u32
+    assert step_surface(handle, 5_000_000u64, ui.engine.EV_MOVE, 0u32, 660 * 16, 430 * 16, mut header[0u64..32u64]) == 1u32
+    assert step_surface(handle, 6_000_000u64, ui.engine.EV_MOVE, 0u32, 700 * 16, 420 * 16, mut header[0u64..32u64]) == 1u32
+    assert step_surface(handle, 7_000_000u64, ui.engine.EV_UP, 0u32, 700 * 16, 420 * 16, mut header[0u64..32u64]) == 1u32
+
+    let .Some(st1) = std.hot.try_box_take<WebSurface>(handle) else { assert false }
+    let px1 = st1.app.pan_x
+    let py1 = st1.app.pan_y
+    let z1 = st1.app.zoom
+    std.hot.box_put(handle, move st1)
+    assert px1 > 99.5 && px1 < 100.5
+    assert py1 > 19.5 && py1 < 20.5
+    assert z1 == 1.0
+
+    // Mouse wheel up over canvas at (700, 420) zooms in
+    assert step_surface(handle, 8_000_000u64, ui.engine.EV_SCROLL, 0u32, 0i32, 100 * 16, mut header[0u64..32u64]) == 1u32
+    let .Some(st2) = std.hot.try_box_take<WebSurface>(handle) else { assert false }
+    let z2 = st2.app.zoom
+    std.hot.box_put(handle, move st2)
+    assert z2 > 1.2
+
+    // Mouse wheel down over canvas at (700, 420) zooms back out to ~1.0
+    assert step_surface(handle, 9_000_000u64, ui.engine.EV_SCROLL, 0u32, 0i32, -100 * 16, mut header[0u64..32u64]) == 1u32
+    let .Some(st3) = std.hot.try_box_take<WebSurface>(handle) else { assert false }
+    let z3 = st3.app.zoom
+    let px3 = st3.app.pan_x
+    let py3 = st3.app.pan_y
+    std.hot.box_put(handle, move st3)
+    assert z3 > 0.99 && z3 < 1.01
+    assert px3 > 99.5 && px3 < 100.5
+    assert py3 > 19.5 && py3 < 20.5
+
+    assert close_surface(handle)
+}

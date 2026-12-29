@@ -759,3 +759,152 @@ test "UI polish: apply_board_source bool, active-board re-click no-op, ZoomIn cl
     assert format_f64_1(12.349) == "12.3"
     assert format_f64_1(12.35) == "12.4"
 }
+
+fn abs_f32(v: f32) -> f32 {
+    if v < 0.0 { -v } else { v }
+}
+
+test "mouse DragPan tracks 1:1 without quadratic drift and ZoomAt anchors cursor point" {
+    let app = loaded_paused_app(sample_inline_pcb(), .PathFinder)
+    let cmds = ui.Cmds.new<Msg>()
+
+    // 1. Multi-step drag must pan by exact final (dx, dy), not cumulative sum of every Move
+    handle_msg(mut app, Msg.DragPan(.Start, 0.0, 0.0), mut cmds)
+    handle_msg(mut app, Msg.DragPan(.Move, 10.0, -5.0), mut cmds)
+    handle_msg(mut app, Msg.DragPan(.Move, 25.0, -15.0), mut cmds)
+    handle_msg(mut app, Msg.DragPan(.Move, 40.0, 12.0), mut cmds)
+    handle_msg(mut app, Msg.DragPan(.End, 42.0, 15.0), mut cmds)
+    assert abs_f32(app.pan_x - 42.0) < 0.001
+    assert abs_f32(app.pan_y - 15.0) < 0.001
+    assert app.drag_last.is_none()
+
+    // 2. Drag cancel keeps current pan and clears drag_last
+    handle_msg(mut app, Msg.DragPan(.Start, 0.0, 0.0), mut cmds)
+    handle_msg(mut app, Msg.DragPan(.Move, -12.0, 5.0), mut cmds)
+    handle_msg(mut app, Msg.DragPan(.Cancel, -12.0, 5.0), mut cmds)
+    assert abs_f32(app.pan_x - 30.0) < 0.001
+    assert abs_f32(app.pan_y - 20.0) < 0.001
+    assert app.drag_last.is_none()
+
+    // 3. ZoomAt anchors the board point under the cursor (mx, my)
+    let cw: f32 = 990.0
+    let ch: f32 = 820.0
+    let tris_before = build_board_tris(app, cw, ch)
+    // Use board substrate top-left corner (tris[2].a) as our exact cursor anchor
+    let corner_x = std.simd.f32x2.lane(tris_before[2].a, 0)
+    let corner_y = std.simd.f32x2.lane(tris_before[2].a, 1)
+
+    // Wheel up (dy < 0) zooms in while keeping (corner_x, corner_y) fixed on screen
+    handle_msg(mut app, Msg.ZoomAt { mx: corner_x, my: corner_y, cw, ch, dy: -100.0 }, mut cmds)
+    assert app.zoom > 1.2
+    let tris_after_in = build_board_tris(app, cw, ch)
+    let corner_x_in = std.simd.f32x2.lane(tris_after_in[2].a, 0)
+    let corner_y_in = std.simd.f32x2.lane(tris_after_in[2].a, 1)
+    assert abs_f32(corner_x_in - corner_x) < 0.05
+    assert abs_f32(corner_y_in - corner_y) < 0.05
+
+    // Wheel down (dy > 0) by the same delta returns zoom and pan to their prior values
+    handle_msg(mut app, Msg.ZoomAt { mx: corner_x, my: corner_y, cw, ch, dy: 100.0 }, mut cmds)
+    assert abs_f32(app.zoom - 1.0) < 0.001
+    assert abs_f32(app.pan_x - 30.0) < 0.05
+    assert abs_f32(app.pan_y - 20.0) < 0.05
+
+    // 4. Clamping at MAX_ZOOM / MIN_ZOOM causes no pan drift on repeated scrolls
+    for _ in 0..80 {
+        handle_msg(mut app, Msg.ZoomAt { mx: 200.0, my: 150.0, cw, ch, dy: -200.0 }, mut cmds)
+    }
+    assert app.zoom == MAX_ZOOM
+    let px_at_max = app.pan_x
+    let py_at_max = app.pan_y
+    handle_msg(mut app, Msg.ZoomAt { mx: 200.0, my: 150.0, cw, ch, dy: -200.0 }, mut cmds)
+    assert app.zoom == MAX_ZOOM
+    assert app.pan_x == px_at_max
+    assert app.pan_y == py_at_max
+
+    for _ in 0..120 {
+        handle_msg(mut app, Msg.ZoomAt { mx: 200.0, my: 150.0, cw, ch, dy: 200.0 }, mut cmds)
+    }
+    assert app.zoom == MIN_ZOOM
+    let px_at_min = app.pan_x
+    let py_at_min = app.pan_y
+    handle_msg(mut app, Msg.ZoomAt { mx: 200.0, my: 150.0, cw, ch, dy: 200.0 }, mut cmds)
+    assert app.zoom == MIN_ZOOM
+    assert app.pan_x == px_at_min
+    assert app.pan_y == py_at_min
+
+    // 5. Invalid/non-finite inputs are ignored safely
+    handle_msg(mut app, Msg.ZoomAt { mx: std.f32.NAN, my: 100.0, cw, ch, dy: -100.0 }, mut cmds)
+    handle_msg(mut app, Msg.ZoomAt { mx: 100.0, my: 100.0, cw: 0.0, ch, dy: -100.0 }, mut cmds)
+    handle_msg(mut app, Msg.ZoomAt { mx: 100.0, my: 100.0, cw, ch, dy: 0.0 }, mut cmds)
+    assert app.zoom == MIN_ZOOM
+    assert app.pan_x == px_at_min
+    assert app.pan_y == py_at_min
+}
+
+test "headless ui.Scene dispatches canvas mouse drag pan and wheel zoom without hijacking sidebar scroll" {
+    let state = loaded_paused_app(sample_inline_pcb(), .PathFinder)
+    let app = CoreTestApp { state: move state }
+    let scene = ui.Scene.open<Msg>(1024, 1280.0, 820.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+
+    // Initial layout/present so hit-test routes exist
+    let _ = scene.step(app, mut shell, text)
+
+    // Left-click drag on PCB canvas: (600, 400) -> (650, 420) -> (680, 410)
+    let _ = ui.engine.dispatch_host_event(
+        ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: 600 * 16, b: 400 * 16, t_ns: 1_000_000u64 },
+        mut scene, mut app,
+    )
+    let _ = ui.engine.dispatch_host_event(
+        ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 0u32, a: 600 * 16, b: 400 * 16, t_ns: 2_000_000u64 },
+        mut scene, mut app,
+    )
+    let _ = ui.engine.dispatch_host_event(
+        ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: 650 * 16, b: 420 * 16, t_ns: 3_000_000u64 },
+        mut scene, mut app,
+    )
+    let _ = ui.engine.dispatch_host_event(
+        ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: 680 * 16, b: 410 * 16, t_ns: 4_000_000u64 },
+        mut scene, mut app,
+    )
+    let _ = ui.engine.dispatch_host_event(
+        ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: 680 * 16, b: 410 * 16, t_ns: 5_000_000u64 },
+        mut scene, mut app,
+    )
+    assert abs_f32(app.state.pan_x - 80.0) < 0.01
+    assert abs_f32(app.state.pan_y - 10.0) < 0.01
+    assert app.state.drag_last.is_none()
+
+    // Scroll wheel up over PCB canvas at (700, 350): EV_SCROLL +b is content down (wheel up -> zoom in)
+    let _ = ui.engine.dispatch_host_event(
+        ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: 700 * 16, b: 350 * 16, t_ns: 6_000_000u64 },
+        mut scene, mut app,
+    )
+    let _ = ui.engine.dispatch_host_event(
+        ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0u32, a: 0, b: 100 * 16, t_ns: 6_000_000u64 },
+        mut scene, mut app,
+    )
+    let zoom_after_in = app.state.zoom
+    assert zoom_after_in > 1.2
+
+    // Scroll wheel down over PCB canvas at the same cursor returns to ~1.0x and ~(80, 10)
+    let _ = ui.engine.dispatch_host_event(
+        ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0u32, a: 0, b: -100 * 16, t_ns: 7_000_000u64 },
+        mut scene, mut app,
+    )
+    assert abs_f32(app.state.zoom - 1.0) < 0.005
+    assert abs_f32(app.state.pan_x - 80.0) < 0.1
+    assert abs_f32(app.state.pan_y - 10.0) < 0.1
+
+    // Scrolling over the left sidebar (x = 120 < 290) must NOT zoom the PCB
+    let _ = ui.engine.dispatch_host_event(
+        ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: 120 * 16, b: 300 * 16, t_ns: 8_000_000u64 },
+        mut scene, mut app,
+    )
+    let _ = ui.engine.dispatch_host_event(
+        ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0u32, a: 0, b: 100 * 16, t_ns: 8_000_000u64 },
+        mut scene, mut app,
+    )
+    assert abs_f32(app.state.zoom - 1.0) < 0.005
+}

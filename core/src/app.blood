@@ -40,9 +40,16 @@ pub enum Msg {
     ZoomIn
     ZoomOut
     ZoomFit
+    ZoomAt { mx: f32, my: f32, cw: f32, ch: f32, dy: f32 }
     Pan(f32, f32)
+    DragPan(ui.DragKind, f32, f32)
     Tick(u64)
 }
+
+const MIN_ZOOM: f32 = 0.2
+const MAX_ZOOM: f32 = 50.0
+const WHEEL_ZOOM_SENSITIVITY: f32 = 0.0025
+const WHEEL_ZOOM_MAX_EXP: f32 = 1.0
 
 pub struct AppState {
     pub board_idx: u64
@@ -61,6 +68,7 @@ pub struct AppState {
     pub zoom: f32
     pub pan_x: f32
     pub pan_y: f32
+    pub drag_last: Option<(f32, f32)>
     pub status_msg: str
 }
 
@@ -133,6 +141,7 @@ pub fn init_app() -> AppState {
         zoom: 1.0
         pan_x: 0.0
         pan_y: 0.0
+        drag_last: .None
         status_msg: "Loading $initial_name..."
     }
 }
@@ -182,6 +191,7 @@ pub fn apply_board_source(mut s: AppState, idx: u64, src: str, mut cmds: ui.Cmds
     s.zoom = 1.0
     s.pan_x = 0.0
     s.pan_y = 0.0
+    s.drag_last = .None
     s.status_msg = "Loaded $bname (${s.board.pads.len()} pads)"
     if s.auto_play_on_load {
         s.auto_play_on_load = false
@@ -829,9 +839,21 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
 
         // Main PCB visualization viewport (unlimited GPU triangle mesh via View.tris)
         v.col("canvas_wrap", ui.Box { w: .Fill, h: .Fill, style: canvas_st }) { mut v =>
-            v.on_drag { ev => .Some(Msg.Pan(ev.dx, ev.dy)) }
+            v.on_drag { ev => .Some(Msg.DragPan(ev.kind, ev.dx, ev.dy)) }
             let tris = build_board_tris(s, canvas_w, canvas_h)
             v.tris(tris)
+        }
+        v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+            match ev.kind {
+                .Wheel { dy, .. } => {
+                    if dy != 0.0 && dy.is_finite() {
+                        .Send(Msg.ZoomAt { mx: ev.x, my: ev.y, cw: ev.rect.w, ch: ev.rect.h, dy })
+                    } else {
+                        .Pass
+                    }
+                }
+                _ => .Pass
+            }
         }
     }
 }
@@ -915,21 +937,102 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         Msg.ToggleRefTracks => s.show_ref_tracks = !s.show_ref_tracks
         Msg.ToggleRatsnest => s.show_ratsnest = !s.show_ratsnest
         Msg.ZoomIn => {
-            s.zoom = s.zoom * 1.25
-            if s.zoom > 50.0 { s.zoom = 50.0 }
+            let old_zoom = s.zoom
+            let next_zoom = old_zoom * 1.25
+            let clamped = if next_zoom > MAX_ZOOM { MAX_ZOOM } else { next_zoom }
+            if clamped != old_zoom && old_zoom > 0.0 {
+                let ratio = clamped / old_zoom
+                s.zoom = clamped
+                s.pan_x *= ratio
+                s.pan_y *= ratio
+            }
         }
         Msg.ZoomOut => {
-            s.zoom = s.zoom * 0.8
-            if s.zoom < 0.2 { s.zoom = 0.2 }
+            let old_zoom = s.zoom
+            let next_zoom = old_zoom * 0.8
+            let clamped = if next_zoom < MIN_ZOOM { MIN_ZOOM } else { next_zoom }
+            if clamped != old_zoom && old_zoom > 0.0 {
+                let ratio = clamped / old_zoom
+                s.zoom = clamped
+                s.pan_x *= ratio
+                s.pan_y *= ratio
+            }
         }
         Msg.ZoomFit => {
             s.zoom = 1.0
             s.pan_x = 0.0
             s.pan_y = 0.0
+            s.drag_last = .None
+        }
+        Msg.ZoomAt { mx, my, cw, ch, dy } => {
+            if !mx.is_finite() || !my.is_finite() || !cw.is_finite() || !ch.is_finite() || !dy.is_finite() {
+                return
+            }
+            if cw <= 0.0 || ch <= 0.0 || dy == 0.0 {
+                return
+            }
+            let raw_exp = -dy * WHEEL_ZOOM_SENSITIVITY
+            let clamped_exp = if raw_exp > WHEEL_ZOOM_MAX_EXP {
+                WHEEL_ZOOM_MAX_EXP
+            } else if raw_exp < -WHEEL_ZOOM_MAX_EXP {
+                -WHEEL_ZOOM_MAX_EXP
+            } else {
+                raw_exp
+            }
+            let factor = std.f32.exp(clamped_exp)
+            let old_zoom = s.zoom
+            let next_zoom = old_zoom * factor
+            let clamped_zoom = if next_zoom > MAX_ZOOM {
+                MAX_ZOOM
+            } else if next_zoom < MIN_ZOOM {
+                MIN_ZOOM
+            } else {
+                next_zoom
+            }
+            if clamped_zoom == old_zoom || old_zoom <= 0.0 {
+                return
+            }
+            let ratio = clamped_zoom / old_zoom
+            let rx = mx - cw * 0.5
+            let ry = my - ch * 0.5
+            s.zoom = clamped_zoom
+            s.pan_x = rx - (rx - s.pan_x) * ratio
+            s.pan_y = ry - (ry - s.pan_y) * ratio
         }
         Msg.Pan(dx, dy) => {
+            if !dx.is_finite() || !dy.is_finite() {
+                return
+            }
             s.pan_x += dx
             s.pan_y += dy
+        }
+        Msg.DragPan(kind, dx, dy) => {
+            if !dx.is_finite() || !dy.is_finite() {
+                s.drag_last = .None
+                return
+            }
+            match kind {
+                .Start => {
+                    s.drag_last = .Some((dx, dy))
+                }
+                .Move => {
+                    if s.drag_last is .Some((lx, ly)) {
+                        s.pan_x += dx - lx
+                        s.pan_y += dy - ly
+                    }
+                    s.drag_last = .Some((dx, dy))
+                }
+                .End => {
+                    if s.drag_last is .Some((lx, ly)) {
+                        s.pan_x += dx - lx
+                        s.pan_y += dy - ly
+                    }
+                    s.drag_last = .None
+                }
+                .Cancel => {
+                    s.drag_last = .None
+                }
+            }
         }
         Msg.Tick(gen) => {
             if gen != s.tick_gen || s.run_mode == .Idle {
