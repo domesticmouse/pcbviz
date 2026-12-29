@@ -72,6 +72,9 @@ jobs:
           clang --version | head -1
           wasm-ld --version | head -1
 
+      - name: Fetch locked Blood packages
+        run: blood pkg fetch
+
       - name: Check and lint workspace
         run: |
           blood check --frozen
@@ -169,6 +172,9 @@ jobs:
 
       - name: Verify toolchain
         run: blood --version
+
+      - name: Fetch locked Blood packages
+        run: blood pkg fetch
 
       - name: Test and build macOS desktop binary
         run: |

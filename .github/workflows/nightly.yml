@@ -59,6 +59,9 @@ jobs:
       - name: Verify toolchain
         run: blood --version
 
+      - name: Fetch locked Blood packages
+        run: blood pkg fetch
+
       - name: Run guard-page allocator tests
         run: blood test --guard --skip-tag fuzz --frozen
 
