@@ -530,6 +530,10 @@ fn build_synth_board(spec: SynthBoardSpec) -> Board {
         keepouts: move keepouts
         ref_tracks: []
         ref_vias: []
+        graphic_lines: []
+        graphic_circles: []
+        graphic_tris: []
+        texts: []
         bounds: Bounds { min_x: 0.0, min_y: 0.0, max_x: bw, max_y: bh }
     }
 }
@@ -668,6 +672,10 @@ fn make_mutation_fixture_board() -> Board {
         ]
         ref_tracks: []
         ref_vias: []
+        graphic_lines: []
+        graphic_circles: []
+        graphic_tris: []
+        texts: []
         bounds: Bounds { min_x: 0.0, min_y: 0.0, max_x: bw, max_y: bh }
     }
 }
@@ -729,6 +737,10 @@ fn make_polygon_keepout_4l() -> (Board, RouterState) {
         keepouts: move keepouts
         ref_tracks: []
         ref_vias: []
+        graphic_lines: []
+        graphic_circles: []
+        graphic_tris: []
+        texts: []
         bounds: Bounds { min_x: 0.0, min_y: 0.0, max_x: bw, max_y: bh }
     }
     let st = init_router(b, .PathFinder)
@@ -1288,6 +1300,8 @@ fn smoke_board_route_and_render(move board: Board, algo: Algo) -> bool {
         show_heatmap: true
         show_ref_tracks: true
         show_ratsnest: true
+        layers: LayerVisibility.default_all()
+        layer_preset: .Some(.All)
         zoom: 1.0
         pan_x: 0.0
         pan_y: 0.0

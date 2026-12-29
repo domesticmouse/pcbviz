@@ -23,6 +23,91 @@ pub enum RunMode {
     SolvingAll { spent: u64 }
 }
 
+@derive(Copy, Eq, Show)
+pub enum LayerPreset {
+    All
+    Front
+    Back
+}
+
+@derive(Copy, Eq, Show)
+pub struct LayerVisibility {
+    pub copper_mask: u32
+    pub f_silk: bool
+    pub b_silk: bool
+    pub f_fab: bool
+    pub b_fab: bool
+    pub f_crtyd: bool
+    pub b_crtyd: bool
+    pub user_dwgs: bool
+    pub user_cmts: bool
+    pub edge_cuts: bool
+    pub flip_x: bool
+}
+
+pub fn LayerVisibility.default_all() -> LayerVisibility {
+    LayerVisibility {
+        copper_mask: 0xFFFF_FFFFu32
+        f_silk: true
+        b_silk: true
+        f_fab: false
+        b_fab: false
+        f_crtyd: false
+        b_crtyd: false
+        user_dwgs: true
+        user_cmts: true
+        edge_cuts: true
+        flip_x: false
+    }
+}
+
+pub fn LayerVisibility.is_copper_visible(lv: LayerVisibility, layer: u64) -> bool {
+    layer < 32 && (lv.copper_mask & (1u32 << layer.to_u32())) != 0u32
+}
+
+pub fn LayerVisibility.is_graphic_visible(lv: LayerVisibility, gl: GraphicLayer) -> bool {
+    match gl {
+        .FSilkS => lv.f_silk
+        .BSilkS => lv.b_silk
+        .FFab => lv.f_fab
+        .BFab => lv.b_fab
+        .FCrtYd => lv.f_crtyd
+        .BCrtYd => lv.b_crtyd
+        .DwgsUser => lv.user_dwgs
+        .CmtsUser | .Eco1User | .Eco2User | .UserOther => lv.user_cmts
+    }
+}
+
+pub fn Board.all_copper_mask(b: Board) -> u32 {
+    let n = b.layer_count()
+    let clamped = if n > 31 { 31 } else { n }
+    let mask: u32 = 0u32
+    for i in 0..clamped {
+        mask = mask | (1u32 << i.to_u32())
+    }
+    mask
+}
+
+pub fn Board.front_copper_mask(b: Board) -> u32 {
+    let limit = if b.copper_layers.len() > 31 { 31 } else { b.copper_layers.len() }
+    for i in 0..limit {
+        if b.copper_layers[i] == "F.Cu" {
+            return 1u32 << i.to_u32()
+        }
+    }
+    1u32
+}
+
+pub fn Board.back_copper_mask(b: Board) -> u32 {
+    let limit = if b.copper_layers.len() > 31 { 31 } else { b.copper_layers.len() }
+    for i in 0..limit {
+        if b.copper_layers[i] == "B.Cu" {
+            return 1u32 << i.to_u32()
+        }
+    }
+    if limit > 0 { 1u32 << (limit - 1).to_u32() } else { 2u32 }
+}
+
 @derive(Copy, Eq)
 pub enum Msg {
     SelectBoard(u64)
@@ -37,6 +122,11 @@ pub enum Msg {
     ToggleHeatmap
     ToggleRefTracks
     ToggleRatsnest
+    SetLayerPreset(LayerPreset)
+    ToggleCopperLayer(u32)
+    ToggleGraphicLayer(GraphicLayer)
+    ToggleEdgeCuts
+    ToggleFlipX
     ZoomIn
     ZoomOut
     ZoomFit
@@ -65,6 +155,8 @@ pub struct AppState {
     pub show_heatmap: bool
     pub show_ref_tracks: bool
     pub show_ratsnest: bool
+    pub layers: LayerVisibility
+    pub layer_preset: Option<LayerPreset>
     pub zoom: f32
     pub pan_x: f32
     pub pan_y: f32
@@ -101,6 +193,10 @@ fn empty_board(name: str) -> Board {
         keepouts: []
         ref_tracks: []
         ref_vias: []
+        graphic_lines: []
+        graphic_circles: []
+        graphic_tris: []
+        texts: []
         bounds: Bounds { min_x: 0.0, min_y: 0.0, max_x: 24.0, max_y: 16.0 }
     }
 }
@@ -138,6 +234,8 @@ pub fn init_app() -> AppState {
         show_heatmap: true
         show_ref_tracks: false
         show_ratsnest: true
+        layers: LayerVisibility.default_all()
+        layer_preset: .Some(.All)
         zoom: 1.0
         pan_x: 0.0
         pan_y: 0.0
@@ -187,6 +285,9 @@ pub fn apply_board_source(mut s: AppState, idx: u64, src: str, mut cmds: ui.Cmds
     s.board_idx = idx
     s.pending_board = .None
     s.board = move loaded
+    if s.layer_preset is .Some(preset) {
+        apply_layer_preset(mut s, preset)
+    }
     s.router = init_router(s.board, algo)
     s.zoom = 1.0
     s.pan_x = 0.0
@@ -215,6 +316,153 @@ fn format_f64_1(v: f64) -> str {
     let whole = tenths / 10
     let frac = tenths % 10
     "$whole.$frac"
+}
+
+fn apply_layer_preset(mut s: AppState, preset: LayerPreset) {
+    let flip = s.layers.flip_x
+    s.layers = match preset {
+        .All => LayerVisibility {
+            copper_mask: s.board.all_copper_mask()
+            f_silk: true
+            b_silk: true
+            f_fab: false
+            b_fab: false
+            f_crtyd: false
+            b_crtyd: false
+            user_dwgs: true
+            user_cmts: true
+            edge_cuts: true
+            flip_x: flip
+        }
+        .Front => LayerVisibility {
+            copper_mask: s.board.front_copper_mask()
+            f_silk: true
+            b_silk: false
+            f_fab: false
+            b_fab: false
+            f_crtyd: false
+            b_crtyd: false
+            user_dwgs: false
+            user_cmts: false
+            edge_cuts: true
+            flip_x: flip
+        }
+        .Back => LayerVisibility {
+            copper_mask: s.board.back_copper_mask()
+            f_silk: false
+            b_silk: true
+            f_fab: false
+            b_fab: false
+            f_crtyd: false
+            b_crtyd: false
+            user_dwgs: false
+            user_cmts: false
+            edge_cuts: true
+            flip_x: flip
+        }
+    }
+    s.layer_preset = .Some(preset)
+}
+
+fn graphic_layer_color(gl: GraphicLayer) -> ui.Color {
+    match gl {
+        .FSilkS => ui.Color.srgb(240, 238, 225, 0.90)
+        .BSilkS => ui.Color.srgb(216, 138, 240, 0.85)
+        .FFab => ui.Color.srgb(185, 175, 150, 0.55)
+        .BFab => ui.Color.srgb(130, 155, 195, 0.55)
+        .FCrtYd => ui.Color.srgb(210, 150, 95, 0.45)
+        .BCrtYd => ui.Color.srgb(125, 145, 205, 0.45)
+        .DwgsUser => ui.Color.srgb(155, 215, 245, 0.78)
+        .CmtsUser | .Eco1User | .Eco2User | .UserOther => ui.Color.srgb(120, 215, 175, 0.78)
+    }
+}
+
+pub fn world_to_screen_x(wx: f64, ox: f32, cx_world: f32, scale: f32, flip_x: bool) -> f32 {
+    if flip_x {
+        ox + (cx_world * 2.0 - wx.to_f32()) * scale
+    } else {
+        ox + wx.to_f32() * scale
+    }
+}
+
+fn push_world_tri(
+    mut out: Vec<ui.engine.TriInst>,
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    cx: f64,
+    cy: f64,
+    ox: f32,
+    oy: f32,
+    cx_world: f32,
+    scale: f32,
+    flip_x: bool,
+    col: ui.Color,
+) {
+    let sax = world_to_screen_x(ax, ox, cx_world, scale, flip_x)
+    let say = oy + ay.to_f32() * scale
+    let sbx = world_to_screen_x(bx, ox, cx_world, scale, flip_x)
+    let sby = oy + by.to_f32() * scale
+    let scx = world_to_screen_x(cx, ox, cx_world, scale, flip_x)
+    let scy = oy + cy.to_f32() * scale
+    if flip_x {
+        push_tri(mut out, sax, say, scx, scy, sbx, sby, col)
+    } else {
+        push_tri(mut out, sax, say, sbx, sby, scx, scy, col)
+    }
+}
+
+fn draw_graphic_layer(
+    mut out: Vec<ui.engine.TriInst>,
+    board: Board,
+    gl: GraphicLayer,
+    ox: f32,
+    oy: f32,
+    cx_world: f32,
+    scale: f32,
+    flip_x: bool,
+) {
+    let col = graphic_layer_color(gl)
+    for t in board.graphic_tris {
+        if t.layer == gl {
+            push_world_tri(mut out, t.ax, t.ay, t.bx, t.by, t.cx, t.cy, ox, oy, cx_world, scale, flip_x, col)
+        }
+    }
+    for ln in board.graphic_lines {
+        if ln.layer == gl {
+            let w = ln.width.to_f32() * scale
+            let sw = if w < 0.8 { 0.8 } else { w }
+            push_line(
+                mut out,
+                world_to_screen_x(ln.x1, ox, cx_world, scale, flip_x),
+                oy + ln.y1.to_f32() * scale,
+                world_to_screen_x(ln.x2, ox, cx_world, scale, flip_x),
+                oy + ln.y2.to_f32() * scale,
+                sw,
+                col,
+            )
+        }
+    }
+    for c in board.graphic_circles {
+        if c.layer == gl {
+            let sx = world_to_screen_x(c.cx, ox, cx_world, scale, flip_x)
+            let sy = oy + c.cy.to_f32() * scale
+            let sr = c.r.to_f32() * scale
+            if c.filled {
+                push_disc(mut out, sx, sy, sr, col)
+            } else {
+                let w = c.width.to_f32() * scale
+                let sw = if w < 0.8 { 0.8 } else { w }
+                push_ring(mut out, sx, sy, sr, sw, col)
+            }
+        }
+    }
+    for txt in board.texts {
+        if txt.layer == gl {
+            push_board_text(mut out, txt, ox, oy, cx_world, scale, flip_x, col)
+        }
+    }
 }
 
 fn layer_color(layer: u64, alpha: f32) -> ui.Color {
@@ -398,7 +646,24 @@ fn estimate_board_tris(s: AppState) -> u64 {
     if s.router.phase == .Searching && s.router.conn_idx < s.router.conns.len() {
         est += 64
     }
-    est += s.board.edge_lines.len() * 2 + s.board.edge_circles.len() * 32
+    if s.layers.edge_cuts {
+        est += s.board.edge_lines.len() * 2 + s.board.edge_circles.len() * 32
+    }
+    for t in s.board.graphic_tris {
+        if s.layers.is_graphic_visible(t.layer) {
+            est += 1
+        }
+    }
+    for ln in s.board.graphic_lines {
+        if s.layers.is_graphic_visible(ln.layer) {
+            est += 2
+        }
+    }
+    for c in s.board.graphic_circles {
+        if s.layers.is_graphic_visible(c.layer) {
+            est += if c.filled { 16 } else { 32 }
+        }
+    }
     est
 }
 
@@ -441,22 +706,32 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
     let cell_px = s.router.pitch.to_f32() * scale
     let cell_draw = if cell_px > 1.5 { cell_px - 0.5 } else { cell_px }
 
+    let flip_x = s.layers.flip_x
+    let active_cu_mask = s.layers.copper_mask & s.board.all_copper_mask()
+
     // 1. Keepout zones (pre-triangulated in world space on board load)
     let ko_col = ui.Color.srgb(190, 50, 90, 0.25)
     for ko in s.board.keepouts {
+        if (ko.layer_mask & active_cu_mask) == 0u32 {
+            continue
+        }
         for tri in ko.tris {
-            let ax = ox + tri.ax.to_f32() * scale
-            let ay = oy + tri.ay.to_f32() * scale
-            let bx = ox + tri.bx.to_f32() * scale
-            let by = oy + tri.by.to_f32() * scale
-            let cx = ox + tri.cx.to_f32() * scale
-            let cy = oy + tri.cy.to_f32() * scale
-            push_tri(mut out, ax, ay, bx, by, cx, cy, ko_col)
+            push_world_tri(mut out, tri.ax, tri.ay, tri.bx, tri.by, tri.cx, tri.cy, ox, oy, cx_world, scale, flip_x, ko_col)
         }
     }
 
+    // 1b. Back-side courtyard & fab (or front-side when flipped)
+    let under_crtyd = if flip_x { GraphicLayer.FCrtYd } else { GraphicLayer.BCrtYd }
+    let under_fab = if flip_x { GraphicLayer.FFab } else { GraphicLayer.BFab }
+    if s.layers.is_graphic_visible(under_crtyd) {
+        draw_graphic_layer(mut out, s.board, under_crtyd, ox, oy, cx_world, scale, flip_x)
+    }
+    if s.layers.is_graphic_visible(under_fab) {
+        draw_graphic_layer(mut out, s.board, under_fab, ox, oy, cx_world, scale, flip_x)
+    }
+
     // 2. PathFinder congestion / history heatmap (sparse 2D index)
-    if s.show_heatmap && (s.router.pf_iter > 1 || s.router.overuse_cells > 0) {
+    if s.show_heatmap && active_cu_mask != 0u32 && (s.router.pf_iter > 1 || s.router.overuse_cells > 0) {
         let cols = s.router.cols
         let rows = s.router.rows
         let layers = s.router.layers
@@ -465,6 +740,9 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
             let max_h: f64 = 0.0
             let max_occ: u32 = 0
             for l in 0..layers {
+                if !s.layers.is_copper_visible(l) {
+                    continue
+                }
                 let idx = l * plane + xy
                 if s.router.history[idx] > max_h { max_h = s.router.history[idx] }
                 if s.router.occupancy[idx] > max_occ { max_occ = s.router.occupancy[idx] }
@@ -472,10 +750,11 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
             if max_h > 0.01 || max_occ > 1 {
                 let y = xy / cols
                 let x = xy % cols
-                let wx = s.router.origin_x.to_f32() + x.to_f32() * s.router.pitch.to_f32()
-                let wy = s.router.origin_y.to_f32() + y.to_f32() * s.router.pitch.to_f32()
-                let px = ox + wx * scale
-                let py = oy + wy * scale
+                let wx = s.router.origin_x + x.to_f64() * s.router.pitch
+                let wy = s.router.origin_y + y.to_f64() * s.router.pitch
+                let raw_px = world_to_screen_x(wx, ox, cx_world, scale, flip_x)
+                let px = if flip_x { raw_px - cell_draw } else { raw_px }
+                let py = oy + wy.to_f32() * scale
                 let col = if max_occ > 1 {
                     ui.Color.srgb(255, 60, 120, 0.65)
                 } else {
@@ -489,7 +768,7 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
     }
 
     // 3. Active search wavefront (closed + open frontier)
-    if s.show_wavefront && (s.router.phase == .Searching || s.router.phase == .IterComplete) {
+    if s.show_wavefront && active_cu_mask != 0u32 && (s.router.phase == .Searching || s.router.phase == .IterComplete) {
         let cols = s.router.cols
         let rows = s.router.rows
         let closed_col = ui.Color.srgb(56, 189, 248, 0.28)
@@ -499,10 +778,14 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
             let is_open = s.router.is_open(idx)
             if is_open || is_closed {
                 let c = idx_to_cell(cols, rows, idx)
-                let wx = s.router.origin_x.to_f32() + c.x.to_f32() * s.router.pitch.to_f32()
-                let wy = s.router.origin_y.to_f32() + c.y.to_f32() * s.router.pitch.to_f32()
-                let px = ox + wx * scale
-                let py = oy + wy * scale
+                if !s.layers.is_copper_visible(c.layer) {
+                    continue
+                }
+                let wx = s.router.origin_x + c.x.to_f64() * s.router.pitch
+                let wy = s.router.origin_y + c.y.to_f64() * s.router.pitch
+                let raw_px = world_to_screen_x(wx, ox, cx_world, scale, flip_x)
+                let px = if flip_x { raw_px - cell_draw } else { raw_px }
+                let py = oy + wy.to_f32() * scale
                 push_rect(mut out, px, py, cell_draw, cell_draw, if is_open { open_col } else { closed_col })
             }
         }
@@ -511,28 +794,33 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
     // 4. Optional KiCad reference tracks & vias
     if s.show_ref_tracks {
         for tr in s.board.ref_tracks {
+            if !s.layers.is_copper_visible(tr.layer.to_u64()) {
+                continue
+            }
             let col = layer_color(tr.layer.to_u64(), 0.28)
             let w = tr.width.to_f32() * scale
             let sw = if w < 0.9 { 0.9 } else { w }
             push_line(
                 mut out,
-                ox + tr.x1.to_f32() * scale,
+                world_to_screen_x(tr.x1, ox, cx_world, scale, flip_x),
                 oy + tr.y1.to_f32() * scale,
-                ox + tr.x2.to_f32() * scale,
+                world_to_screen_x(tr.x2, ox, cx_world, scale, flip_x),
                 oy + tr.y2.to_f32() * scale,
                 sw,
                 col
             )
         }
-        let ref_via_col = ui.Color.srgb(245, 208, 108, 0.40)
-        for rv in s.board.ref_vias {
-            let vx = ox + rv.x.to_f32() * scale
-            let vy = oy + rv.y.to_f32() * scale
-            let vr = rv.size.to_f32() * 0.5 * scale
-            let dr = rv.drill.to_f32() * 0.5 * scale
-            let out_r = if vr < 1.3 { 1.3 } else { vr }
-            let hole_r = if dr < 0.6 { out_r * 0.48 } else { dr }
-            push_via(mut out, vx, vy, out_r, hole_r, ref_via_col, bg)
+        if active_cu_mask != 0u32 {
+            let ref_via_col = ui.Color.srgb(245, 208, 108, 0.40)
+            for rv in s.board.ref_vias {
+                let vx = world_to_screen_x(rv.x, ox, cx_world, scale, flip_x)
+                let vy = oy + rv.y.to_f32() * scale
+                let vr = rv.size.to_f32() * 0.5 * scale
+                let dr = rv.drill.to_f32() * 0.5 * scale
+                let out_r = if vr < 1.3 { 1.3 } else { vr }
+                let hole_r = if dr < 0.6 { out_r * 0.48 } else { dr }
+                push_via(mut out, vx, vy, out_r, hole_r, ref_via_col, bg)
+            }
         }
     }
 
@@ -544,9 +832,9 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
                 continue
             }
             let conn = s.router.conns[ci]
-            let x1 = ox + s.router.cell_world_x(conn.src.x).to_f32() * scale
+            let x1 = world_to_screen_x(s.router.cell_world_x(conn.src.x), ox, cx_world, scale, flip_x)
             let y1 = oy + s.router.cell_world_y(conn.src.y).to_f32() * scale
-            let x2 = ox + s.router.cell_world_x(conn.dst.x).to_f32() * scale
+            let x2 = world_to_screen_x(s.router.cell_world_x(conn.dst.x), ox, cx_world, scale, flip_x)
             let y2 = oy + s.router.cell_world_y(conn.dst.y).to_f32() * scale
             push_line(mut out, x1, y1, x2, y2, 1.0, rat_col)
         }
@@ -572,15 +860,15 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
         for i in 1..n {
             let b = idx_to_cell(s.router.cols, s.router.rows, r.cells[i])
             if prev.layer != b.layer {
-                if in_seg {
-                    let sx = ox + s.router.cell_world_x(seg_start.x).to_f32() * scale
+                if in_seg && s.layers.is_copper_visible(seg_start.layer) {
+                    let sx = world_to_screen_x(s.router.cell_world_x(seg_start.x), ox, cx_world, scale, flip_x)
                     let sy = oy + s.router.cell_world_y(seg_start.y).to_f32() * scale
-                    let ex = ox + s.router.cell_world_x(prev.x).to_f32() * scale
+                    let ex = world_to_screen_x(s.router.cell_world_x(prev.x), ox, cx_world, scale, flip_x)
                     let ey = oy + s.router.cell_world_y(prev.y).to_f32() * scale
                     let col = layer_color(seg_start.layer, 0.94)
                     push_line(mut out, sx, sy, ex, ey, trace_w, col)
-                    in_seg = false
                 }
+                in_seg = false
                 seg_start = b
                 prev = b
             } else {
@@ -592,14 +880,16 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
                     cur_dy = dy
                     in_seg = true
                 } else if dx != cur_dx || dy != cur_dy {
-                    let sx = ox + s.router.cell_world_x(seg_start.x).to_f32() * scale
-                    let sy = oy + s.router.cell_world_y(seg_start.y).to_f32() * scale
-                    let ex = ox + s.router.cell_world_x(prev.x).to_f32() * scale
-                    let ey = oy + s.router.cell_world_y(prev.y).to_f32() * scale
-                    let col = layer_color(seg_start.layer, 0.94)
-                    push_line(mut out, sx, sy, ex, ey, trace_w, col)
-                    if joint_r >= 0.8 {
-                        push_disc(mut out, ex, ey, joint_r, col)
+                    if s.layers.is_copper_visible(seg_start.layer) {
+                        let sx = world_to_screen_x(s.router.cell_world_x(seg_start.x), ox, cx_world, scale, flip_x)
+                        let sy = oy + s.router.cell_world_y(seg_start.y).to_f32() * scale
+                        let ex = world_to_screen_x(s.router.cell_world_x(prev.x), ox, cx_world, scale, flip_x)
+                        let ey = oy + s.router.cell_world_y(prev.y).to_f32() * scale
+                        let col = layer_color(seg_start.layer, 0.94)
+                        push_line(mut out, sx, sy, ex, ey, trace_w, col)
+                        if joint_r >= 0.8 {
+                            push_disc(mut out, ex, ey, joint_r, col)
+                        }
                     }
                     seg_start = prev
                     cur_dx = dx
@@ -608,10 +898,10 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
                 prev = b
             }
         }
-        if in_seg {
-            let sx = ox + s.router.cell_world_x(seg_start.x).to_f32() * scale
+        if in_seg && s.layers.is_copper_visible(seg_start.layer) {
+            let sx = world_to_screen_x(s.router.cell_world_x(seg_start.x), ox, cx_world, scale, flip_x)
             let sy = oy + s.router.cell_world_y(seg_start.y).to_f32() * scale
-            let ex = ox + s.router.cell_world_x(prev.x).to_f32() * scale
+            let ex = world_to_screen_x(s.router.cell_world_x(prev.x), ox, cx_world, scale, flip_x)
             let ey = oy + s.router.cell_world_y(prev.y).to_f32() * scale
             let col = layer_color(seg_start.layer, 0.94)
             push_line(mut out, sx, sy, ex, ey, trace_w, col)
@@ -619,22 +909,32 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
     }
 
     // 6b. Routed vias rendered on top of traces as smooth circular annular rings with dark drill centers
-    for r in s.router.routes {
-        if r.cells.len() < 2 { continue }
-        for i in 1..r.cells.len() {
-            let a = idx_to_cell(s.router.cols, s.router.rows, r.cells[i - 1])
-            let b = idx_to_cell(s.router.cols, s.router.rows, r.cells[i])
-            if a.layer != b.layer {
-                let ax = ox + s.router.cell_world_x(a.x).to_f32() * scale
-                let ay = oy + s.router.cell_world_y(a.y).to_f32() * scale
-                push_via(mut out, ax, ay, via_r, via_drill_r, via_col, bg)
+    if active_cu_mask != 0u32 {
+        for r in s.router.routes {
+            if r.cells.len() < 2 { continue }
+            for i in 1..r.cells.len() {
+                let a = idx_to_cell(s.router.cols, s.router.rows, r.cells[i - 1])
+                let b = idx_to_cell(s.router.cols, s.router.rows, r.cells[i])
+                if a.layer != b.layer {
+                    let ax = world_to_screen_x(s.router.cell_world_x(a.x), ox, cx_world, scale, flip_x)
+                    let ay = oy + s.router.cell_world_y(a.y).to_f32() * scale
+                    push_via(mut out, ax, ay, via_r, via_drill_r, via_col, bg)
+                }
             }
         }
     }
 
     // 7. Pads (true KiCad shapes: circle, oval/capsule, roundrect, rect; round/oval drill holes)
     for p in s.board.pads {
-        let px = ox + p.x.to_f32() * scale
+        let pad_visible = if p.is_thru {
+            active_cu_mask != 0u32
+        } else {
+            (p.layer_mask & active_cu_mask) != 0u32
+        }
+        if !pad_visible {
+            continue
+        }
+        let px = world_to_screen_x(p.x, ox, cx_world, scale, flip_x)
         let py = oy + p.y.to_f32() * scale
         let pw = p.w.to_f32() * scale
         let ph = p.h.to_f32() * scale
@@ -667,12 +967,43 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
         }
     }
 
+    // 7b. Top-side courtyard & fab (or back-side when flipped)
+    let over_crtyd = if flip_x { GraphicLayer.BCrtYd } else { GraphicLayer.FCrtYd }
+    let over_fab = if flip_x { GraphicLayer.BFab } else { GraphicLayer.FFab }
+    if s.layers.is_graphic_visible(over_crtyd) {
+        draw_graphic_layer(mut out, s.board, over_crtyd, ox, oy, cx_world, scale, flip_x)
+    }
+    if s.layers.is_graphic_visible(over_fab) {
+        draw_graphic_layer(mut out, s.board, over_fab, ox, oy, cx_world, scale, flip_x)
+    }
+
+    // 7c. Silkscreen layers (front on top normally; back on top when flipped)
+    let under_silk = if flip_x { GraphicLayer.FSilkS } else { GraphicLayer.BSilkS }
+    let over_silk = if flip_x { GraphicLayer.BSilkS } else { GraphicLayer.FSilkS }
+    if s.layers.is_graphic_visible(under_silk) {
+        draw_graphic_layer(mut out, s.board, under_silk, ox, oy, cx_world, scale, flip_x)
+    }
+    if s.layers.is_graphic_visible(over_silk) {
+        draw_graphic_layer(mut out, s.board, over_silk, ox, oy, cx_world, scale, flip_x)
+    }
+
+    // 7d. User diagrams & comments layers
+    if s.layers.user_dwgs {
+        draw_graphic_layer(mut out, s.board, .DwgsUser, ox, oy, cx_world, scale, flip_x)
+    }
+    if s.layers.user_cmts {
+        draw_graphic_layer(mut out, s.board, .CmtsUser, ox, oy, cx_world, scale, flip_x)
+        draw_graphic_layer(mut out, s.board, .Eco1User, ox, oy, cx_world, scale, flip_x)
+        draw_graphic_layer(mut out, s.board, .Eco2User, ox, oy, cx_world, scale, flip_x)
+        draw_graphic_layer(mut out, s.board, .UserOther, ox, oy, cx_world, scale, flip_x)
+    }
+
     // 8. Highlight active source & target cells
     if s.router.phase == .Searching && s.router.conn_idx < s.router.conns.len() {
         let active = s.router.conns[s.router.conn_idx]
-        let sxp = ox + s.router.cell_world_x(active.src.x).to_f32() * scale
+        let sxp = world_to_screen_x(s.router.cell_world_x(active.src.x), ox, cx_world, scale, flip_x)
         let syp = oy + s.router.cell_world_y(active.src.y).to_f32() * scale
-        let dxp = ox + s.router.cell_world_x(active.dst.x).to_f32() * scale
+        let dxp = world_to_screen_x(s.router.cell_world_x(active.dst.x), ox, cx_world, scale, flip_x)
         let dyp = oy + s.router.cell_world_y(active.dst.y).to_f32() * scale
         let r_hi = if cell_px * 0.8 > 6.0 { cell_px * 0.8 } else { 6.0 }
         push_ring(mut out, sxp, syp, r_hi, 2.2, ui.Color.srgb(74, 222, 128, 1.0))
@@ -680,22 +1011,24 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
     }
 
     // 9. Board Edge.Cuts outline & cutouts
-    let edge_col = ui.Color.srgb(250, 204, 21, 0.92)
-    for e in s.board.edge_lines {
-        push_line(
-            mut out,
-            ox + e.x1.to_f32() * scale,
-            oy + e.y1.to_f32() * scale,
-            ox + e.x2.to_f32() * scale,
-            oy + e.y2.to_f32() * scale,
-            1.8,
-            edge_col
-        )
-    }
-    for ec in s.board.edge_circles {
-        let cxp = ox + ec.cx.to_f32() * scale
-        let cyp = oy + ec.cy.to_f32() * scale
-        push_ring(mut out, cxp, cyp, ec.r.to_f32() * scale, 1.8, edge_col)
+    if s.layers.edge_cuts {
+        let edge_col = ui.Color.srgb(250, 204, 21, 0.92)
+        for e in s.board.edge_lines {
+            push_line(
+                mut out,
+                world_to_screen_x(e.x1, ox, cx_world, scale, flip_x),
+                oy + e.y1.to_f32() * scale,
+                world_to_screen_x(e.x2, ox, cx_world, scale, flip_x),
+                oy + e.y2.to_f32() * scale,
+                1.8,
+                edge_col
+            )
+        }
+        for ec in s.board.edge_circles {
+            let cxp = world_to_screen_x(ec.cx, ox, cx_world, scale, flip_x)
+            let cyp = oy + ec.cy.to_f32() * scale
+            push_ring(mut out, cxp, cyp, ec.r.to_f32() * scale, 1.8, edge_col)
+        }
     }
 
     out
@@ -810,6 +1143,52 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
                     v.button_styled("z_in", "Zoom +", btn_st, Msg.ZoomIn)
                     v.button_styled("z_out", "Zoom -", btn_st, Msg.ZoomOut)
                     v.button_styled("z_fit", "Fit", btn_st, Msg.ZoomFit)
+                }
+            }
+
+            // Layers & Face Presets
+            v.col("layers_card", ui.Box { gap: 4.0, style: card_st }) { mut v =>
+                v.label_styled("Layers", heading_st)
+                v.row("layer_presets", ui.Box { gap: 4.0 }) { mut v =>
+                    v.button_styled("lp_all", "All", if s.layer_preset == .Some(.All) { active_btn_st } else { btn_st }, Msg.SetLayerPreset(.All))
+                    v.button_styled("lp_front", "Front", if s.layer_preset == .Some(.Front) { active_btn_st } else { btn_st }, Msg.SetLayerPreset(.Front))
+                    v.button_styled("lp_back", "Back", if s.layer_preset == .Some(.Back) { active_btn_st } else { btn_st }, Msg.SetLayerPreset(.Back))
+                    v.button_styled("lp_flip", "Flip", if s.layers.flip_x { active_btn_st } else { btn_st }, Msg.ToggleFlipX)
+                }
+                v.row("layer_cu_row", ui.Box { gap: 4.0 }) { mut v =>
+                    let n_cu = s.board.copper_layers.len()
+                    let row1_end = if n_cu > 3 { 2 } else { n_cu }
+                    for i in 0..row1_end {
+                        let cname = s.board.copper_layers[i].clone()
+                        let cst = if s.layers.is_copper_visible(i) { active_btn_st } else { btn_st }
+                        v.button_styled("lcu_$i", cname, cst, Msg.ToggleCopperLayer(i.to_u32()))
+                    }
+                }
+                if s.board.copper_layers.len() > 3 {
+                    v.row("layer_cu_row2", ui.Box { gap: 4.0 }) { mut v =>
+                        for i in 2..s.board.copper_layers.len() {
+                            let cname = s.board.copper_layers[i].clone()
+                            let cst = if s.layers.is_copper_visible(i) { active_btn_st } else { btn_st }
+                            v.button_styled("lcu_$i", cname, cst, Msg.ToggleCopperLayer(i.to_u32()))
+                        }
+                    }
+                }
+                v.row("layer_silk_row", ui.Box { gap: 4.0 }) { mut v =>
+                    v.button_styled("ls_fsilk", "F.SilkS", if s.layers.f_silk { active_btn_st } else { btn_st }, Msg.ToggleGraphicLayer(.FSilkS))
+                    v.button_styled("ls_bsilk", "B.SilkS", if s.layers.b_silk { active_btn_st } else { btn_st }, Msg.ToggleGraphicLayer(.BSilkS))
+                }
+                v.row("layer_fab_row", ui.Box { gap: 4.0 }) { mut v =>
+                    v.button_styled("ls_ffab", "F.Fab", if s.layers.f_fab { active_btn_st } else { btn_st }, Msg.ToggleGraphicLayer(.FFab))
+                    v.button_styled("ls_bfab", "B.Fab", if s.layers.b_fab { active_btn_st } else { btn_st }, Msg.ToggleGraphicLayer(.BFab))
+                }
+                v.row("layer_crtyd_row", ui.Box { gap: 4.0 }) { mut v =>
+                    v.button_styled("ls_fcrtyd", "F.CrtYd", if s.layers.f_crtyd { active_btn_st } else { btn_st }, Msg.ToggleGraphicLayer(.FCrtYd))
+                    v.button_styled("ls_bcrtyd", "B.CrtYd", if s.layers.b_crtyd { active_btn_st } else { btn_st }, Msg.ToggleGraphicLayer(.BCrtYd))
+                }
+                v.row("layer_user_row", ui.Box { gap: 4.0 }) { mut v =>
+                    v.button_styled("ls_dwgs", "Dwgs", if s.layers.user_dwgs { active_btn_st } else { btn_st }, Msg.ToggleGraphicLayer(.DwgsUser))
+                    v.button_styled("ls_cmts", "Cmts", if s.layers.user_cmts { active_btn_st } else { btn_st }, Msg.ToggleGraphicLayer(.CmtsUser))
+                    v.button_styled("ls_edge", "Edge", if s.layers.edge_cuts { active_btn_st } else { btn_st }, Msg.ToggleEdgeCuts)
                 }
             }
 
@@ -936,6 +1315,32 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         Msg.ToggleHeatmap => s.show_heatmap = !s.show_heatmap
         Msg.ToggleRefTracks => s.show_ref_tracks = !s.show_ref_tracks
         Msg.ToggleRatsnest => s.show_ratsnest = !s.show_ratsnest
+        Msg.SetLayerPreset(preset) => apply_layer_preset(mut s, preset)
+        Msg.ToggleCopperLayer(layer_idx) => {
+            if layer_idx < 31u32 {
+                let bit = 1u32 << layer_idx
+                s.layers.copper_mask = s.layers.copper_mask ^ bit
+                s.layer_preset = .None
+            }
+        }
+        Msg.ToggleGraphicLayer(gl) => {
+            match gl {
+                .FSilkS => s.layers.f_silk = !s.layers.f_silk
+                .BSilkS => s.layers.b_silk = !s.layers.b_silk
+                .FFab => s.layers.f_fab = !s.layers.f_fab
+                .BFab => s.layers.b_fab = !s.layers.b_fab
+                .FCrtYd => s.layers.f_crtyd = !s.layers.f_crtyd
+                .BCrtYd => s.layers.b_crtyd = !s.layers.b_crtyd
+                .DwgsUser => s.layers.user_dwgs = !s.layers.user_dwgs
+                .CmtsUser | .Eco1User | .Eco2User | .UserOther => s.layers.user_cmts = !s.layers.user_cmts
+            }
+            s.layer_preset = .None
+        }
+        Msg.ToggleEdgeCuts => {
+            s.layers.edge_cuts = !s.layers.edge_cuts
+            s.layer_preset = .None
+        }
+        Msg.ToggleFlipX => s.layers.flip_x = !s.layers.flip_x
         Msg.ZoomIn => {
             let old_zoom = s.zoom
             let next_zoom = old_zoom * 1.25
