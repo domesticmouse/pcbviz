@@ -465,8 +465,11 @@ test('post-startup runtime trap shows modal Runtime error overlay and Reload rec
   await clickAccessButton(page, 'Pause')
   await expect(accessButton(page, 'Play')).toBeAttached()
 
-  // Inject a post-startup paint error so host.js routes through failRuntime() -> teardown() -> fail().
-  await page.evaluate(() => {
+  // Inject a post-startup paint error and click Step in the same JS turn so a
+  // pending rAF/timer cannot trigger teardown between monkey-patching and clicking.
+  const stepBtn = accessButton(page, 'Step')
+  await expect(stepBtn).toBeAttached()
+  await stepBtn.evaluate(el => {
     const orig = CanvasRenderingContext2D.prototype.clearRect
     CanvasRenderingContext2D.prototype.clearRect = function (...args) {
       if (this.canvas?.id === 'labels') {
@@ -474,9 +477,8 @@ test('post-startup runtime trap shows modal Runtime error overlay and Reload rec
       }
       return orig.apply(this, args)
     }
+    el.click()
   })
-
-  await clickAccessButton(page, 'Step')
 
   // #splash reappears as a modal overlay with "Runtime error: ..." and a Reload button.
   await expect(page.locator('#splash')).toBeVisible()
