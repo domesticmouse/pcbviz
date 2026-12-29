@@ -1,0 +1,4 @@
+namespace pcbviz.web
+
+// Minimal compilable stub for the pcbviz.web workspace member.
+// Full ui.web.Surface<Msg> WASM exports land in the web implementation issue.

@@ -1,0 +1,105 @@
+namespace pcbviz.core
+
+fn sample_inline_pcb() -> str {
+    """
+(kicad_pcb
+  (version 20260101)
+  (layers
+    (0 "F.Cu" signal)
+    (31 "B.Cu" signal)
+  )
+  (gr_rect (start 100 50) (end 124 66) (layer "Edge.Cuts"))
+  (footprint "J1"
+    (at 104 54)
+    (property "Reference" "J1")
+    (pad "1" thru_hole circle (at 0 0) (size 1.4 1.4) (drill 0.8) (layers "*.Cu") (net "SIG_A"))
+    (pad "2" thru_hole circle (at 0 8) (size 1.4 1.4) (drill 0.8) (layers "*.Cu") (net "SIG_B"))
+  )
+  (footprint "J2"
+    (at 120 54)
+    (property "Reference" "J2")
+    (pad "1" thru_hole circle (at 0 8) (size 1.4 1.4) (drill 0.8) (layers "*.Cu") (net "SIG_A"))
+    (pad "2" thru_hole circle (at 0 0) (size 1.4 1.4) (drill 0.8) (layers "*.Cu") (net "SIG_B"))
+  )
+)
+"""
+}
+
+test "fixture catalog excludes sample_breakout and defaults to kick_drum" {
+    let names = fixture_names()
+    assert names.len() == 9
+    assert names[default_board_idx()] == "kick_drum"
+    for n in names {
+        assert n != "sample_breakout"
+    }
+}
+
+test "init_app starts with pending default board and auto_play_on_load enabled" {
+    let app = init_app()
+    let def_idx = default_board_idx()
+    assert app.board_idx == def_idx
+    assert app.pending_board == .Some(def_idx)
+    assert app.auto_play_on_load
+    assert !app.playing
+    assert app.status_msg == "Loading kick_drum..."
+}
+
+test "initial apply_board_source auto-plays once while subsequent board switches land paused" {
+    let app = init_app()
+    let def_idx = default_board_idx()
+    let cmds = ui.Cmds.new<Msg>()
+
+    apply_board_source(mut app, def_idx, sample_inline_pcb(), mut cmds)
+    assert app.board_idx == def_idx
+    assert app.pending_board == .None
+    assert !app.auto_play_on_load
+    assert app.playing
+    assert cmds.len() == 1
+    assert app.board.name == "kick_drum"
+    assert app.board.pads.len() == 4
+
+    // Switching boards pauses playback and sets pending_board while keeping current board rendered
+    let select_cmds = ui.Cmds.new<Msg>()
+    handle_msg(mut app, Msg.SelectBoard(0), mut select_cmds)
+    assert !app.playing
+    assert app.board_idx == def_idx
+    assert app.board.name == "kick_drum"
+    assert app.pending_board == .Some(0)
+    assert app.status_msg == "Loading drum_sequencer_riser..."
+
+    // Applying the newly selected board lands paused with no auto-scheduled ticks
+    let next_cmds = ui.Cmds.new<Msg>()
+    apply_board_source(mut app, 0, sample_inline_pcb(), mut next_cmds)
+    assert app.board_idx == 0
+    assert app.pending_board == .None
+    assert !app.playing
+    assert next_cmds.len() == 0
+    assert app.board.name == "drum_sequencer_riser"
+}
+
+test "apply_board_error and malformed source preserve current board and board_idx" {
+    let app = init_app()
+    let def_idx = default_board_idx()
+    let cmds = ui.Cmds.new<Msg>()
+    apply_board_source(mut app, def_idx, sample_inline_pcb(), mut cmds)
+
+    let sel_cmds = ui.Cmds.new<Msg>()
+    handle_msg(mut app, Msg.SelectBoard(5), mut sel_cmds)
+    assert app.pending_board == .Some(5)
+
+    apply_board_error(mut app, "HTTP 404")
+    assert app.pending_board == .None
+    assert app.board_idx == def_idx
+    assert app.board.name == "kick_drum"
+    assert !app.playing
+    assert app.status_msg == "Failed to load hi_hat: HTTP 404"
+
+    // Malformed KiCad source also leaves the current board intact
+    handle_msg(mut app, Msg.SelectBoard(1), mut sel_cmds)
+    let bad_cmds = ui.Cmds.new<Msg>()
+    apply_board_source(mut app, 1, "not_a_list", mut bad_cmds)
+    assert app.pending_board == .None
+    assert app.board_idx == def_idx
+    assert app.board.name == "kick_drum"
+    assert app.status_msg.starts_with("Failed to load envelope_follower:")
+}

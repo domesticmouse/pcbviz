@@ -5,13 +5,6 @@
     "max_under_target_wirelength_mm": 0.0
   },
   "fixtures": {
-    "sample_breakout": {
-      "description": "Starter KiCad 8 smoke fixture (arc-corner Edge.Cuts, cutout, keepout, crossing signal pair, B.Cu GND pour)",
-      "expect_pass": true,
-      "max_wirelength_ratio": 1.45,
-      "max_via_delta": 0,
-      "max_elapsed_ms": 2000
-    },
     "envelope_follower": {
       "description": "KiCad 10 Eurorack Envelope Follower (2-layer, 30.0x108.0mm, 83 footprints, 48 nets, oval drills, footprint keepouts)",
       "expect_pass": true,

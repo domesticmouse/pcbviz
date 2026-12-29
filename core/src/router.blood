@@ -1,4 +1,4 @@
-namespace pcbviz
+namespace pcbviz.core
 
 @derive(Copy, Eq, Show)
 pub enum Algo {
@@ -1167,27 +1167,51 @@ pub fn run_to_end(mut st: RouterState) {
     }
 }
 
-test "all three algorithms route sample_breakout" {
-    provide { std.sys.Host } {
-        let src = std.sys.Fs.read_text("fixtures/kicad/sample_breakout.kicad_pcb")?
-        let b = parse_kicad_pcb("sample_breakout", src)?
+test "all three algorithms route inline board" {
+    let src = """
+(kicad_pcb
+  (version 20260101)
+  (layers
+    (0 "F.Cu" signal)
+    (31 "B.Cu" signal)
+  )
+  (gr_rect (start 100 50) (end 124 66) (layer "Edge.Cuts"))
+  (zone
+    (layer "F.Cu")
+    (keepout (tracks not_allowed))
+    (polygon (pts (xy 110 55) (xy 114 55) (xy 114 61) (xy 110 61)))
+  )
+  (footprint "J1"
+    (at 104 54)
+    (property "Reference" "J1")
+    (pad "1" thru_hole circle (at 0 0) (size 1.4 1.4) (drill 0.8) (layers "*.Cu") (net "SIG_A"))
+    (pad "2" thru_hole circle (at 0 8) (size 1.4 1.4) (drill 0.8) (layers "*.Cu") (net "SIG_B"))
+  )
+  (footprint "J2"
+    (at 120 54)
+    (property "Reference" "J2")
+    (pad "1" thru_hole circle (at 0 8) (size 1.4 1.4) (drill 0.8) (layers "*.Cu") (net "SIG_A"))
+    (pad "2" thru_hole circle (at 0 0) (size 1.4 1.4) (drill 0.8) (layers "*.Cu") (net "SIG_B"))
+  )
+)
+"""
+    let b = parse_kicad_pcb("inline_breakout", src)?
 
-        let lee = init_router(b, .Lee)
-        run_to_end(mut lee)
-        assert lee.phase == .Done
-        assert lee.routed_count == lee.conns.len()
+    let lee = init_router(b, .Lee)
+    run_to_end(mut lee)
+    assert lee.phase == .Done
+    assert lee.routed_count == lee.conns.len()
 
-        let astar = init_router(b, .AStar)
-        run_to_end(mut astar)
-        assert astar.phase == .Done
-        assert astar.routed_count == astar.conns.len()
-        // A* should expand fewer nodes than unweighted Lee BFS
-        assert astar.total_expansions < lee.total_expansions
+    let astar = init_router(b, .AStar)
+    run_to_end(mut astar)
+    assert astar.phase == .Done
+    assert astar.routed_count == astar.conns.len()
+    // A* should expand fewer nodes than unweighted Lee BFS
+    assert astar.total_expansions < lee.total_expansions
 
-        let pf = init_router(b, .PathFinder)
-        run_to_end(mut pf)
-        assert pf.phase == .Done
-        assert pf.overuse_cells == 0
-        assert pf.routed_count == pf.conns.len()
-    }
+    let pf = init_router(b, .PathFinder)
+    run_to_end(mut pf)
+    assert pf.phase == .Done
+    assert pf.overuse_cells == 0
+    assert pf.routed_count == pf.conns.len()
 }

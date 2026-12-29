@@ -1,4 +1,4 @@
-namespace pcbviz
+namespace pcbviz.core
 
 @derive(Show, Eq)
 pub struct ParseError {
