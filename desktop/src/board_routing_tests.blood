@@ -130,6 +130,7 @@ fn route_and_verify(name: str) needs { std.sys.Fs } fails { std.sys.IoError, std
     assert b.edge_lines.len() > 0
 
     let pf = pcbviz.core.init_router(b, .PathFinder)
+    assert pf.pitch == 0.40
     assert pf.conns.len() > 0
     verify_grid_integrity(b, pf)
     pcbviz.core.run_to_end(mut pf)

@@ -826,7 +826,7 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 return
             }
             if s.router.phase == .IterComplete || s.router.phase == .Idle {
-                let _ = step_micro(mut s.router, 1)
+                let _ = step_micro(mut s.router, 0)
                 if s.router.phase != .Searching {
                     stop_run_mode(mut s)
                     return

@@ -481,3 +481,67 @@ test "headless ui.Scene and ui.lint_layout pass across desktop, floor, and narro
     handle_msg(mut narrow_state, Msg.StepNet, mut cmds)
     assert_viewport_lints_clean(move narrow_state, 320.0, 240.0)
 }
+
+test "RouterPhase.Idle vs RunMode.Idle across Reset, SelectAlgo, SelectBoard, Pause, and StepNet" {
+    let app = loaded_paused_app(wide_inline_pcb(), .Lee)
+    let cmds = ui.Cmds.new<Msg>()
+    assert app.run_mode == .Idle
+    assert app.router.phase == .Idle
+
+    // Play + one tick moves router into Searching; TogglePlay (Pause) sets RunMode.Idle while keeping RouterPhase.Searching
+    handle_msg(mut app, Msg.TogglePlay, mut cmds)
+    let gen = app.tick_gen
+    let _ = cmds.pop()
+    handle_msg(mut app, Msg.Tick(gen), mut cmds)
+    let _ = cmds.pop()
+    assert app.router.phase == .Searching
+    assert app.router.total_expansions > 0
+
+    handle_msg(mut app, Msg.TogglePlay, mut cmds)
+    assert app.run_mode == .Idle
+    assert app.router.phase == .Searching
+
+    // Reset returns both RunMode.Idle and RouterPhase.Idle
+    handle_msg(mut app, Msg.Reset, mut cmds)
+    assert app.run_mode == .Idle
+    assert app.router.phase == .Idle
+    assert app.router.total_expansions == 0
+
+    // SelectAlgo returns both RunMode.Idle and RouterPhase.Idle
+    handle_msg(mut app, Msg.StepMicro, mut cmds)
+    assert app.router.phase == .Searching
+    handle_msg(mut app, Msg.SelectAlgo(.PathFinder), mut cmds)
+    assert app.run_mode == .Idle
+    assert app.router.phase == .Idle
+
+    // SelectBoard + apply_board_source returns both RunMode.Idle and RouterPhase.Idle
+    handle_msg(mut app, Msg.SelectBoard(0), mut cmds)
+    apply_board_source(mut app, 0, wide_inline_pcb(), mut cmds)
+    assert app.run_mode == .Idle
+    assert app.router.phase == .Idle
+
+    // StepNet from Idle primes Searching with 0 synchronous expansions and exact 4096-expansion first chunk
+    handle_msg(mut app, Msg.SelectAlgo(.Lee), mut cmds)
+    assert app.router.phase == .Idle
+    handle_msg(mut app, Msg.StepNet, mut cmds)
+    assert app.router.phase == .Searching
+    assert app.router.total_expansions == 0
+    let net_gen = app.tick_gen
+    expect_after_tick(mut cmds, 1_000_000, net_gen)
+    handle_msg(mut app, Msg.Tick(net_gen), mut cmds)
+    assert app.router.total_expansions == 4096
+    assert app.run_mode == .SolvingNet { start_q: 0, start_iter: 1, spent: 4096 }
+
+    // StepNet from IterComplete also primes Searching with 0 synchronous expansions and exact 4096 first chunk
+    let iter_app = loaded_paused_app(wide_inline_pcb(), .Lee)
+    iter_app.router.phase = .IterComplete
+    let icmds = ui.Cmds.new<Msg>()
+    handle_msg(mut iter_app, Msg.StepNet, mut icmds)
+    assert iter_app.router.phase == .Searching
+    assert iter_app.router.total_expansions == 0
+    let igen = iter_app.tick_gen
+    expect_after_tick(mut icmds, 1_000_000, igen)
+    handle_msg(mut iter_app, Msg.Tick(igen), mut icmds)
+    assert iter_app.router.total_expansions == 4096
+    assert iter_app.run_mode == .SolvingNet { start_q: 0, start_iter: 1, spent: 4096 }
+}

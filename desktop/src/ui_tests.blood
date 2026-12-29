@@ -80,10 +80,11 @@ test "step_micro expands wavefront incrementally and grows rendered triangle mes
         let (app, _) = boot_desktop_app()
         let tris_initial = pcbviz.core.build_board_tris(app, 960.0, 800.0).len()
         assert app.router.total_expansions == 0
-        assert app.router.phase == .Searching
+        assert app.router.phase == .Idle
 
         let cmds = ui.Cmds.new<pcbviz.core.Msg>()
         pcbviz.core.handle_msg(mut app, pcbviz.core.Msg.StepMicro, mut cmds)
+        assert app.router.phase == .Searching
         assert app.router.total_expansions > 0
         let tris_after_step = pcbviz.core.build_board_tris(app, 960.0, 800.0).len()
         assert tris_after_step > tris_initial

@@ -38,6 +38,14 @@ pub struct HeapItem {
     pub idx: u64
 }
 
+pub const MAX_GRID_CELLS: u64 = 1_000_000
+
+@derive(Copy, Eq, Hash)
+pub struct NetCellKey {
+    pub idx: u64
+    pub net_id: u64
+}
+
 @derive(Copy, Eq, Show)
 pub enum RouterPhase {
     Idle
@@ -83,16 +91,16 @@ pub struct RouterState {
     pub pf_present_factor: f64
     pub occupancy: Vec<u32>
     pub owner_xor: Vec<u64>
-    pub cell_net_refs: Map<u64, u32>
+    pub cell_net_refs: Map<NetCellKey, u32>
     pub history: Vec<f64>
 
     // Diagonal edge tracking per (layer, min_x, min_y) square to forbid X-crossings
     pub diag_fwd_occ: Vec<u32>
     pub diag_fwd_xor: Vec<u64>
-    pub diag_fwd_refs: Map<u64, u32>
+    pub diag_fwd_refs: Map<NetCellKey, u32>
     pub diag_bwd_occ: Vec<u32>
     pub diag_bwd_xor: Vec<u64>
-    pub diag_bwd_refs: Map<u64, u32>
+    pub diag_bwd_refs: Map<NetCellKey, u32>
 
     // Committed routes per connection index
     pub routes: Vec<RoutedNet>
@@ -154,9 +162,15 @@ pub fn RouterState.is_open(st: RouterState, idx: u64) -> bool {
 }
 
 fn world_to_grid(val: f64, origin: f64, pitch: f64, limit: u64) -> u64 {
-    let rel = (val - origin) / pitch
-    if rel <= 0.0 {
+    if limit == 0 || !pitch.is_finite() || !(pitch > 0.0) {
         return 0
+    }
+    let rel = (val - origin) / pitch
+    if !(rel > 0.0) {
+        return 0
+    }
+    if !rel.is_finite() || rel >= limit.to_f64() {
+        return limit - 1
     }
     let idx = rel.to_u64()
     if idx >= limit { limit - 1 } else { idx }
@@ -179,6 +193,10 @@ fn mask_has_layer(mask: u32, layer: u64) -> bool {
     (mask & (1u32 << layer.to_u32())) != 0
 }
 
+// Octilinear lower-bound distance to any valid target layer (unit orthogonal step = 1.0,
+// diagonal = sqrt(2), via = 4.0). With `step_cost`, `.AStar` is strictly admissible on 2-pin nets
+// and intentionally operates as a greedy trunk-sharing octilinear heuristic on >2-pin nets
+// (where uncontested same-net cells receive the 0.2x Steiner-like reuse discount).
 fn heuristic_cost_mask(a: GridCell, dst_x: u64, dst_y: u64, dst_mask: u32) -> f64 {
     let dx = abs_diff_u64(a.x, dst_x).to_f64()
     let dy = abs_diff_u64(a.y, dst_y).to_f64()
@@ -258,6 +276,9 @@ fn build_ratsnest(b: Board, origin_x: f64, origin_y: f64, pitch: f64, cols: u64,
         let net_masks: Vec<u32> = []
         for p in b.pads {
             if p.net_id == net.id {
+                if !pad_is_finite(p) {
+                    continue
+                }
                 let gx = world_to_grid(p.x, origin_x, pitch, cols)
                 let gy = world_to_grid(p.y, origin_y, pitch, rows)
                 let pmask = if p.is_thru { all_mask } else { p.layer_mask & all_mask }
@@ -334,6 +355,30 @@ fn build_ratsnest(b: Board, origin_x: f64, origin_y: f64, pitch: f64, cols: u64,
     conns
 }
 
+fn pad_is_finite(p: Pad) -> bool {
+    p.x.is_finite() && p.y.is_finite() && p.w.is_finite() && p.h.is_finite() && p.w >= 0.0 && p.h >= 0.0
+}
+
+fn keepout_is_finite(ko: Keepout) -> bool {
+    if ko.pts.len() < 3 {
+        return false
+    }
+    if !ko.bounds.min_x.is_finite() || !ko.bounds.min_y.is_finite()
+        || !ko.bounds.max_x.is_finite() || !ko.bounds.max_y.is_finite()
+    {
+        return false
+    }
+    if ko.bounds.max_x < ko.bounds.min_x || ko.bounds.max_y < ko.bounds.min_y {
+        return false
+    }
+    for pt in ko.pts {
+        if !pt.x.is_finite() || !pt.y.is_finite() {
+            return false
+        }
+    }
+    true
+}
+
 fn pad_contains_point(p: Pad, wx: f64, wy: f64) -> bool {
     let dx = wx - p.x
     let dy = wy - p.y
@@ -353,18 +398,78 @@ fn pad_contains_point(p: Pad, wx: f64, wy: f64) -> bool {
 }
 
 pub fn init_router(b: Board, algo: Algo) -> RouterState {
-    let bw = b.bounds.width()
-    let bh = b.bounds.height()
-    // Real-world PCB grid pitch: 0.40 mm cleanly separates 1.27 mm SOIC pins & 0.25 mm traces
-    let pitch = 0.40
-    let origin_x = b.bounds.min_x
-    let origin_y = b.bounds.min_y
-    let cols = (bw / pitch).to_u64() + 1
-    let rows = (bh / pitch).to_u64() + 1
-    if cols < 4 { cols = 4 }
-    if rows < 4 { rows = 4 }
+    init_router_with_max_cells(b, algo, MAX_GRID_CELLS)
+}
+
+fn init_router_with_max_cells(b: Board, algo: Algo, max_cells: u64) -> RouterState {
     let layers = b.layer_count()
     if layers > 4 { layers = 4 }
+    let min_cells = 16 * layers
+    let cap = if max_cells < min_cells { min_cells } else { max_cells }
+    let max_plane = cap / layers
+    let max_plane_f = max_plane.to_f64()
+
+    // Real-world PCB grid pitch: 0.40 mm cleanly separates 1.27 mm SOIC pins & 0.25 mm traces
+    let pitch = 0.40
+    let origin_x = 0.0
+    let origin_y = 0.0
+    let cols: u64 = 4
+    let rows: u64 = 4
+
+    let bounds_ok = b.bounds.min_x.is_finite()
+        && b.bounds.min_y.is_finite()
+        && b.bounds.max_x.is_finite()
+        && b.bounds.max_y.is_finite()
+        && b.bounds.max_x >= b.bounds.min_x
+        && b.bounds.max_y >= b.bounds.min_y
+    if bounds_ok {
+        let bw = b.bounds.max_x - b.bounds.min_x
+        let bh = b.bounds.max_y - b.bounds.min_y
+        if bw.is_finite() && bh.is_finite() {
+            origin_x = b.bounds.min_x
+            origin_y = b.bounds.min_y
+            // Linear aspect-ratio bound accounting for cols >= 4, rows >= 4 clamps
+            let max_dim = max_plane / 4
+            let max_span_steps = (if max_dim > 1 { max_dim - 1 } else { 1 }).to_f64()
+            let min_pitch_x = bw / max_span_steps
+            let min_pitch_y = bh / max_span_steps
+            if min_pitch_x > pitch { pitch = min_pitch_x }
+            if min_pitch_y > pitch { pitch = min_pitch_y }
+
+            // 2D area bound with overflow-safe refinement loop
+            let cf = std.f64.floor(bw / pitch) + 1.0
+            if cf < 4.0 { cf = 4.0 }
+            let rf = std.f64.floor(bh / pitch) + 1.0
+            if rf < 4.0 { rf = 4.0 }
+            while cf * rf > max_plane_f {
+                let scale = std.f64.sqrt((cf * rf) / max_plane_f)
+                let factor = if scale > 1.0001 { scale } else { 1.05 }
+                let next_pitch = pitch * factor
+                if !next_pitch.is_finite() || next_pitch <= pitch {
+                    pitch = 0.40
+                    origin_x = 0.0
+                    origin_y = 0.0
+                    cf = 4.0
+                    rf = 4.0
+                    break
+                }
+                pitch = next_pitch
+                cf = std.f64.floor(bw / pitch) + 1.0
+                if cf < 4.0 { cf = 4.0 }
+                rf = std.f64.floor(bh / pitch) + 1.0
+                if rf < 4.0 { rf = 4.0 }
+            }
+            cols = cf.to_u64()
+            rows = rf.to_u64()
+            if cols < 4 { cols = 4 }
+            if rows < 4 { rows = 4 }
+            // Overflow-safe integer guard guaranteeing cols * rows * layers <= cap unconditionally
+            if cols > max_plane / rows {
+                cols = max_plane / rows
+                if cols < 4 { cols = 4 }
+            }
+        }
+    }
     let total = cols * rows * layers
     let all_mask: u32 = (1u32 << layers.to_u32()) - 1
 
@@ -373,7 +478,7 @@ pub fn init_router(b: Board, algo: Algo) -> RouterState {
 
     // Rasterize keepouts (AABB-prefiltered ray-casting point-in-polygon on cell centers)
     for ko in b.keepouts {
-        if ko.pts.len() < 3 {
+        if !keepout_is_finite(ko) {
             continue
         }
         let x0 = world_to_grid(ko.bounds.min_x, origin_x, pitch, cols)
@@ -405,11 +510,18 @@ pub fn init_router(b: Board, algo: Algo) -> RouterState {
     // a circular board defined solely by an Edge.Cuts circle must not be blocked solid.
     if b.edge_lines.len() > 0 {
         for c in b.edge_circles {
+            if !c.cx.is_finite() || !c.cy.is_finite() || !c.r.is_finite() || c.r < 0.0 {
+                continue
+            }
+            let eff_r = c.r + pitch * 0.4
+            let r2 = eff_r * eff_r
+            if !r2.is_finite() {
+                continue
+            }
             let x0 = world_to_grid(c.cx - c.r, origin_x, pitch, cols)
             let x1 = world_to_grid(c.cx + c.r, origin_x, pitch, cols)
             let y0 = world_to_grid(c.cy - c.r, origin_y, pitch, rows)
             let y1 = world_to_grid(c.cy + c.r, origin_y, pitch, rows)
-            let r2 = (c.r + pitch * 0.4) * (c.r + pitch * 0.4)
             for y in y0..=y1 {
                 for x in x0..=x1 {
                     let wx = origin_x + (x.to_f64() + 0.5) * pitch
@@ -428,6 +540,9 @@ pub fn init_router(b: Board, algo: Algo) -> RouterState {
 
     // Pass 1: Rasterize pad copper bodies so other nets avoid them
     for p in b.pads {
+        if !pad_is_finite(p) {
+            continue
+        }
         let hw = p.w * 0.5
         let hh = p.h * 0.5
         let x0 = world_to_grid(p.x - hw, origin_x, pitch, cols)
@@ -459,7 +574,7 @@ pub fn init_router(b: Board, algo: Algo) -> RouterState {
 
     // Pass 2: Stamp authoritative pad center cells (never overwritten by neighboring pads/keepouts)
     for p in b.pads {
-        if p.net_id == 0 { continue }
+        if p.net_id == 0 || !pad_is_finite(p) { continue }
         let gx = world_to_grid(p.x, origin_x, pitch, cols)
         let gy = world_to_grid(p.y, origin_y, pitch, rows)
         let pmask = if p.is_thru { all_mask } else { p.layer_mask & all_mask }
@@ -547,12 +662,11 @@ pub fn init_router(b: Board, algo: Algo) -> RouterState {
         overuse_cells: 0
         routed_count: 0
     }
-    begin_queue_item(mut st, 0)
     st
 }
 
-fn net_cell_key(idx: u64, net_id: u64) -> u64 {
-    idx * 65536 + net_id
+fn net_cell_key(idx: u64, net_id: u64) -> NetCellKey {
+    NetCellKey { idx, net_id }
 }
 
 fn add_cell_occ(mut st: RouterState, idx: u64, net_id: u64) {
@@ -708,8 +822,22 @@ fn mark_active_net_cells(mut st: RouterState, net_id: u64, skip_ci: u64) {
     if st.net_conns.get_view(net_id) is .Some(list) {
         for ci in list {
             if ci == skip_ci { continue }
-            for idx in st.routes[ci].cells {
+            let n = st.routes[ci].cells.len()
+            for i in 0..n {
+                let idx = st.routes[ci].cells[i]
                 st.same_net_gen[idx] = gen
+                if i > 0 && st.layers > 2 {
+                    let a = idx_to_cell(st.cols, st.rows, st.routes[ci].cells[i - 1])
+                    let b = idx_to_cell(st.cols, st.rows, idx)
+                    if a.layer != b.layer {
+                        for l in 0..st.layers {
+                            if l != a.layer && l != b.layer {
+                                let vidx = cell_idx(st.cols, st.rows, l, a.x, a.y)
+                                st.same_net_gen[vidx] = gen
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -968,7 +1096,10 @@ fn step_cost(st: RouterState, from_cell: GridCell, to_cell: GridCell, to_idx: u6
     let is_same = st.same_net_gen[to_idx] == st.search_gen
     let f_occ = foreign_occ(st, to_idx)
 
-    // Reuse existing copper of our own net cheaply (Steiner-like branching)
+    // Reuse existing copper of our own net cheaply (Steiner-like trunk sharing).
+    // Note: this 0.2x discount is kept for `.AStar` as well as `.PathFinder`, so `.AStar` is
+    // strictly admissible on 2-pin nets (where no prior same-net copper exists) and intentionally
+    // operates as a greedy trunk-sharing octilinear heuristic on >2-pin nets.
     if is_same && f_occ == 0 {
         return base * 0.2
     }
@@ -1094,13 +1225,11 @@ pub fn step_micro(mut st: RouterState, budget: u64) -> bool {
     if st.phase == .Done || st.phase == .Failed {
         return false
     }
-    if st.phase == .IterComplete {
+    if st.phase == .Idle || st.phase == .IterComplete {
         begin_queue_item(mut st, 0)
-        return true
-    }
-    if st.phase == .Idle {
-        begin_queue_item(mut st, 0)
-        return true
+        if st.phase != .Searching {
+            return false
+        }
     }
 
     let steps: u64 = 0
@@ -1109,7 +1238,7 @@ pub fn step_micro(mut st: RouterState, budget: u64) -> bool {
         if st.algo == .Lee {
             if st.bfs_head >= st.bfs_queue.len() {
                 begin_queue_item(mut st, st.queue_pos + 1)
-                return true
+                return st.phase == .Searching || st.phase == .IterComplete
             }
             let cur_idx = st.bfs_queue[st.bfs_head]
             st.bfs_head += 1
@@ -1123,7 +1252,7 @@ pub fn step_micro(mut st: RouterState, budget: u64) -> bool {
             if is_target_cell(st, cur_idx) {
                 commit_found_path(mut st, cur_idx)
                 begin_queue_item(mut st, st.queue_pos + 1)
-                return true
+                return st.phase == .Searching || st.phase == .IterComplete
             }
             expand_neighbors(mut st, cur_idx, st.g_score[cur_idx])
         } else {
@@ -1131,7 +1260,7 @@ pub fn step_micro(mut st: RouterState, budget: u64) -> bool {
             match popped {
                 .None => {
                     begin_queue_item(mut st, st.queue_pos + 1)
-                    return true
+                    return st.phase == .Searching || st.phase == .IterComplete
                 }
                 .Some(item) => {
                     if st.closed_gen[item.idx] == gen {
@@ -1144,7 +1273,7 @@ pub fn step_micro(mut st: RouterState, budget: u64) -> bool {
                     if is_target_cell(st, item.idx) {
                         commit_found_path(mut st, item.idx)
                         begin_queue_item(mut st, st.queue_pos + 1)
-                        return true
+                        return st.phase == .Searching || st.phase == .IterComplete
                     }
                     expand_neighbors(mut st, item.idx, item.g)
                 }
@@ -1158,9 +1287,11 @@ pub fn step_net(mut st: RouterState) {
     if st.phase == .Done || st.phase == .Failed {
         return
     }
-    if st.phase == .IterComplete {
+    if st.phase == .Idle || st.phase == .IterComplete {
         begin_queue_item(mut st, 0)
-        return
+        if st.phase != .Searching {
+            return
+        }
     }
     let start_q = st.queue_pos
     let start_iter = st.pf_iter
@@ -1228,9 +1359,357 @@ test "all three algorithms route inline board" {
     assert pf.routed_count == pf.conns.len()
 
     let stepped = init_router(b, .AStar)
+    assert stepped.phase == .Idle
     step_net(mut stepped)
     assert stepped.routed_count == 1
     step_net(mut stepped)
     assert stepped.phase == .Done
     assert stepped.routed_count == stepped.conns.len()
+}
+
+fn make_bounds_test_board(bounds: Bounds, layers: u64) -> Board {
+    let copper: Vec<str> = []
+    for l in 0..layers {
+        copper.push("L$l.Cu")
+    }
+    Board {
+        name: "bounds_test"
+        copper_layers: move copper
+        nets: []
+        pads: []
+        edge_lines: []
+        edge_circles: []
+        keepouts: []
+        ref_tracks: []
+        ref_vias: []
+        bounds
+    }
+}
+
+test "init_router bounds safety: NaN, Inf, inverted, huge, and extreme aspect ratios" {
+    // 1. NaN, Inf, -Inf, inverted, and non-finite span fall back to minimal 4x4 grid
+    let bad_bounds: [Bounds; 6] = [
+        Bounds { min_x: std.f64.NAN, min_y: 0.0, max_x: 10.0, max_y: 10.0 },
+        Bounds { min_x: 0.0, min_y: 0.0, max_x: std.f64.INFINITY, max_y: 10.0 },
+        Bounds { min_x: std.f64.NEG_INFINITY, min_y: 0.0, max_x: 10.0, max_y: 10.0 },
+        Bounds { min_x: 20.0, min_y: 0.0, max_x: 10.0, max_y: 10.0 },
+        Bounds { min_x: 0.0, min_y: 20.0, max_x: 10.0, max_y: 10.0 },
+        Bounds { min_x: -1e308, min_y: 0.0, max_x: 1e308, max_y: 10.0 }
+    ]
+    for bb in bad_bounds {
+        let st = init_router(make_bounds_test_board(bb, 2), .PathFinder)
+        assert st.cols == 4
+        assert st.rows == 4
+        assert st.origin_x == 0.0
+        assert st.origin_y == 0.0
+        assert st.pitch == 0.40
+        assert st.phase == .Done
+    }
+
+    // 2. Huge 1e9 x 1e9 mm square board adapts pitch to stay within MAX_GRID_CELLS
+    let huge = init_router(
+        make_bounds_test_board(Bounds { min_x: 0.0, min_y: 0.0, max_x: 1e9, max_y: 1e9 }, 2),
+        .PathFinder
+    )
+    assert huge.pitch.is_finite() && huge.pitch > 0.40
+    assert huge.cols >= 4 && huge.rows >= 4
+    assert huge.cols * huge.rows * huge.layers <= MAX_GRID_CELLS
+
+    // 3. Extreme aspect ratios (1e9 x 0.1 mm and 0.1 x 1e9 mm) stay within MAX_GRID_CELLS
+    let wide = init_router(
+        make_bounds_test_board(Bounds { min_x: 0.0, min_y: 0.0, max_x: 1e9, max_y: 0.1 }, 2),
+        .PathFinder
+    )
+    assert wide.pitch.is_finite() && wide.pitch > 0.40
+    assert wide.rows == 4
+    assert wide.cols * wide.rows * wide.layers <= MAX_GRID_CELLS
+
+    let tall = init_router(
+        make_bounds_test_board(Bounds { min_x: 0.0, min_y: 0.0, max_x: 0.1, max_y: 1e9 }, 4),
+        .PathFinder
+    )
+    assert tall.pitch.is_finite() && tall.pitch > 0.40
+    assert tall.cols == 4
+    assert tall.cols * tall.rows * tall.layers <= MAX_GRID_CELLS
+
+    // 4. Custom cap via init_router_with_max_cells
+    let capped = init_router_with_max_cells(
+        make_bounds_test_board(Bounds { min_x: 0.0, min_y: 0.0, max_x: 500.0, max_y: 500.0 }, 2),
+        .AStar,
+        16_384
+    )
+    assert capped.cols * capped.rows * capped.layers <= 16_384
+
+    // 5. world_to_grid handles NaN, -Inf, +Inf, and out-of-range safely
+    assert world_to_grid(std.f64.NAN, 0.0, 0.4, 10) == 0
+    assert world_to_grid(std.f64.NEG_INFINITY, 0.0, 0.4, 10) == 0
+    assert world_to_grid(std.f64.INFINITY, 0.0, 0.4, 10) == 9
+    assert world_to_grid(1e308, -1e308, 0.4, 10) == 9
+    assert world_to_grid(-5.0, 0.0, 0.4, 10) == 0
+
+    // 6. Non-finite keepouts, edge_circles, and pads are skipped cleanly
+    let dirty = Board {
+        name: "dirty_geom"
+        copper_layers: ["F.Cu", "B.Cu"]
+        nets: [Net { id: 1, name: "N1" }]
+        pads: [
+            Pad { fp_ref: "U1", number: "1", x: std.f64.NAN, y: 2.0, w: 1.0, h: 1.0, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 1, is_thru: false, layer_mask: 1 },
+            Pad { fp_ref: "U1", number: "2", x: 2.0, y: 2.0, w: std.f64.INFINITY, h: 1.0, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 1, is_thru: false, layer_mask: 1 }
+        ]
+        edge_lines: [EdgeLine { x1: 0.0, y1: 0.0, x2: 10.0, y2: 0.0 }]
+        edge_circles: [EdgeCircle { cx: 5.0, cy: 5.0, r: std.f64.NAN }]
+        keepouts: [
+            Keepout {
+                pts: [Point { x: 1.0, y: 1.0 }, Point { x: std.f64.INFINITY, y: 1.0 }, Point { x: 1.0, y: 3.0 }]
+                bounds: Bounds { min_x: 1.0, min_y: 1.0, max_x: std.f64.INFINITY, max_y: 3.0 }
+                tris: []
+                layer_mask: 1
+            }
+        ]
+        ref_tracks: []
+        ref_vias: []
+        bounds: Bounds { min_x: 0.0, min_y: 0.0, max_x: 10.0, max_y: 10.0 }
+    }
+    let dirty_st = init_router(dirty, .PathFinder)
+    assert dirty_st.conns.len() == 0
+    assert dirty_st.phase == .Done
+}
+
+test "NetCellKey prevents collisions for KiCad 8 net IDs >= 65536" {
+    let src = """
+(kicad_pcb
+  (version 20240108)
+  (layers
+    (0 "F.Cu" signal)
+    (31 "B.Cu" signal)
+  )
+  (net 0 "")
+  (net 1 "NET_LOW")
+  (net 65536 "NET_64K")
+  (net 65537 "NET_64K_PLUS_1")
+  (net 131072 "NET_128K")
+  (gr_rect (start 0 0) (end 20 14) (layer "Edge.Cuts"))
+  (footprint "J1" (at 3 3)
+    (pad "1" thru_hole circle (at 0 0) (size 1.0 1.0) (drill 0.5) (layers "*.Cu") (net 65536 "NET_64K"))
+    (pad "2" thru_hole circle (at 0 4) (size 1.0 1.0) (drill 0.5) (layers "*.Cu") (net 65537 "NET_64K_PLUS_1"))
+    (pad "3" thru_hole circle (at 0 8) (size 1.0 1.0) (drill 0.5) (layers "*.Cu") (net 131072 "NET_128K"))
+  )
+  (footprint "J2" (at 17 3)
+    (pad "1" thru_hole circle (at 0 8) (size 1.0 1.0) (drill 0.5) (layers "*.Cu") (net 65536 "NET_64K"))
+    (pad "2" thru_hole circle (at 0 4) (size 1.0 1.0) (drill 0.5) (layers "*.Cu") (net 65537 "NET_64K_PLUS_1"))
+    (pad "3" thru_hole circle (at 0 0) (size 1.0 1.0) (drill 0.5) (layers "*.Cu") (net 131072 "NET_128K"))
+  )
+)
+"""
+    let b = parse_kicad_pcb("high_net_ids", src)?
+    let st = init_router(b, .PathFinder)
+    assert st.conns.len() == 3
+
+    // Directly verify no key collision between (idx=0, net_id=65537) and (idx=1, net_id=1)
+    add_cell_occ(mut st, 0, 65537)
+    add_cell_occ(mut st, 1, 1)
+    assert st.occupancy[0] == 1
+    assert st.occupancy[1] == 1
+    assert st.overuse_cells == 0
+    remove_cell_occ(mut st, 0, 65537)
+    assert st.occupancy[0] == 0
+    assert st.occupancy[1] == 1
+    remove_cell_occ(mut st, 1, 1)
+    assert st.occupancy[1] == 0
+
+    // Route all high-net-ID connections cleanly with 0 conflicts
+    run_to_end(mut st)
+    assert st.phase == .Done
+    assert st.routed_count == 3
+    assert st.overuse_cells == 0
+}
+
+test "4-layer through-via barrel stamps intermediate layers in same_net_gen" {
+    let pitch = 0.40
+    let b = Board {
+        name: "via_barrel_4l"
+        copper_layers: ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]
+        nets: [
+            Net { id: 1, name: "SIG_3PIN" },
+            Net { id: 2, name: "OTHER" }
+        ]
+        pads: [
+            Pad { fp_ref: "P1", number: "1", x: 1.5 * pitch, y: 2.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 1, is_thru: false, layer_mask: 1 },
+            Pad { fp_ref: "P2", number: "1", x: 4.5 * pitch, y: 2.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 1, is_thru: false, layer_mask: 8 },
+            Pad { fp_ref: "P3", number: "1", x: 8.5 * pitch, y: 2.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 1, is_thru: false, layer_mask: 2 }
+        ]
+        edge_lines: []
+        edge_circles: []
+        keepouts: []
+        ref_tracks: []
+        ref_vias: []
+        bounds: Bounds { min_x: 0.0, min_y: 0.0, max_x: 10.0 * pitch, max_y: 6.0 * pitch }
+    }
+    let st = init_router(b, .PathFinder)
+    assert st.layers == 4
+    assert st.conns.len() == 2
+
+    // Commit branch 0 with a through-via from layer 0 to layer 3 at (3, 2)
+    let c0 = cell_idx(st.cols, st.rows, 0, 1, 2)
+    let c1 = cell_idx(st.cols, st.rows, 0, 2, 2)
+    let c2 = cell_idx(st.cols, st.rows, 0, 3, 2)
+    let c3 = cell_idx(st.cols, st.rows, 3, 3, 2)
+    let c4 = cell_idx(st.cols, st.rows, 3, 4, 2)
+    st.routes[0].cells = [c0, c1, c2, c3, c4]
+    add_cell_occ(mut st, c0, 1)
+    add_cell_occ(mut st, c1, 1)
+    add_cell_occ(mut st, c2, 1)
+    add_cell_occ(mut st, c3, 1)
+    add_cell_occ(mut st, c4, 1)
+    let mid1 = cell_idx(st.cols, st.rows, 1, 3, 2)
+    let mid2 = cell_idx(st.cols, st.rows, 2, 3, 2)
+    add_cell_occ(mut st, mid1, 1)
+    add_cell_occ(mut st, mid2, 1)
+    // Add foreign net 2 on mid1 so occupancy[mid1] == 2 (tests foreign_occ > 1 branch)
+    add_cell_occ(mut st, mid1, 2)
+
+    // Begin searching branch 1 of net 1: mark_active_net_cells must stamp mid1 and mid2
+    begin_queue_item(mut st, 1)
+    assert st.active_net_id == 1
+    assert st.same_net_gen[mid1] == st.search_gen
+    assert st.same_net_gen[mid2] == st.search_gen
+    assert foreign_occ(st, mid1) == 1
+    assert foreign_occ(st, mid2) == 0
+}
+
+test "RouterPhase.Idle lifecycle, step_micro budget=0/N, and step_net transitions" {
+    // 1. 0-conn board starts in Done and step_micro/step_net are no-ops
+    let empty_st = init_router(
+        make_bounds_test_board(Bounds { min_x: 0.0, min_y: 0.0, max_x: 10.0, max_y: 10.0 }, 2),
+        .PathFinder
+    )
+    assert empty_st.phase == .Done
+    assert !step_micro(mut empty_st, 10)
+    step_net(mut empty_st)
+    assert empty_st.phase == .Done
+
+    // 2. Non-empty board starts in Idle with empty wavefront
+    let src = """
+(kicad_pcb
+  (version 20260101)
+  (layers
+    (0 "F.Cu" signal)
+    (31 "B.Cu" signal)
+  )
+  (gr_rect (start 0 0) (end 20 12) (layer "Edge.Cuts"))
+  (footprint "J1" (at 3 3)
+    (pad "1" thru_hole circle (at 0 0) (size 1.0 1.0) (drill 0.5) (layers "*.Cu") (net "A"))
+    (pad "2" thru_hole circle (at 0 6) (size 1.0 1.0) (drill 0.5) (layers "*.Cu") (net "B"))
+  )
+  (footprint "J2" (at 17 3)
+    (pad "1" thru_hole circle (at 0 6) (size 1.0 1.0) (drill 0.5) (layers "*.Cu") (net "A"))
+    (pad "2" thru_hole circle (at 0 0) (size 1.0 1.0) (drill 0.5) (layers "*.Cu") (net "B"))
+  )
+)
+"""
+    let b = parse_kicad_pcb("lifecycle_board", src)?
+    let st0 = init_router(b, .AStar)
+    assert st0.phase == .Idle
+    assert st0.conn_idx == 0
+    assert st0.queue_pos == 0
+    assert st0.active_net_id == 0
+    assert st0.search_gen == 0
+    assert st0.touched_cells.len() == 0
+    assert st0.open_heap.len() == 0
+    assert st0.bfs_queue.len() == 0
+
+    // step_micro(budget=0) primes Searching with 0 expansions and returns true
+    assert step_micro(mut st0, 0)
+    assert st0.phase == .Searching
+    assert st0.total_expansions == 0
+    assert st0.search_gen == 1
+
+    // step_micro(budget=5) from Idle expands immediately
+    let st1 = init_router(b, .Lee)
+    assert st1.phase == .Idle
+    assert step_micro(mut st1, 5)
+    assert st1.phase == .Searching
+    assert st1.total_expansions == 5
+
+    // step_micro returns false when transitioning into terminal Done
+    let last_ret = true
+    let guard: u64 = 0
+    while last_ret && guard < 1000 {
+        last_ret = step_micro(mut st1, 512)
+        guard += 1
+    }
+    assert !last_ret
+    assert st1.phase == .Done
+    assert !step_micro(mut st1, 512)
+
+    // step_net from Idle, Searching, Done, and Failed
+    let st2 = init_router(b, .AStar)
+    assert st2.phase == .Idle
+    step_net(mut st2)
+    assert st2.routed_count == 1
+    assert st2.phase == .Searching
+    // Advance partially then finish current connection with step_net from Searching
+    let _ = step_micro(mut st2, 2)
+    step_net(mut st2)
+    assert st2.routed_count == 2
+    assert st2.phase == .Done
+    let exp_done = st2.total_expansions
+    step_net(mut st2)
+    assert st2.total_expansions == exp_done
+
+    // Failed state: step_micro returns false and step_net is a no-op
+    let st_fail = init_router(b, .AStar)
+    st_fail.phase = .Failed
+    assert !step_micro(mut st_fail, 10)
+    step_net(mut st_fail)
+    assert st_fail.phase == .Failed
+    assert st_fail.total_expansions == 0
+
+    // Multi-iteration PathFinder: test IterComplete with step_micro(0), step_micro(>0), and step_net
+    let pitch = 0.40
+    let conflict_board = Board {
+        name: "iter_complete_1l"
+        copper_layers: ["F.Cu"]
+        nets: [
+            Net { id: 1, name: "N1" },
+            Net { id: 2, name: "N2" }
+        ]
+        pads: [
+            Pad { fp_ref: "P1", number: "1", x: 1.5 * pitch, y: 1.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 1, is_thru: false, layer_mask: 1 },
+            Pad { fp_ref: "P2", number: "1", x: 6.5 * pitch, y: 6.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 1, is_thru: false, layer_mask: 1 },
+            Pad { fp_ref: "P3", number: "1", x: 1.5 * pitch, y: 6.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 2, is_thru: false, layer_mask: 1 },
+            Pad { fp_ref: "P4", number: "1", x: 6.5 * pitch, y: 1.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 2, is_thru: false, layer_mask: 1 }
+        ]
+        edge_lines: []
+        edge_circles: []
+        keepouts: []
+        ref_tracks: []
+        ref_vias: []
+        bounds: Bounds { min_x: 0.0, min_y: 0.0, max_x: 8.0 * pitch, max_y: 8.0 * pitch }
+    }
+    let pf_a = init_router(conflict_board, .PathFinder)
+    step_net(mut pf_a)
+    step_net(mut pf_a)
+    assert pf_a.phase == .IterComplete
+    assert pf_a.pf_iter == 2
+    let exp_before_zero = pf_a.total_expansions
+    assert step_micro(mut pf_a, 0)
+    assert pf_a.phase == .Searching
+    assert pf_a.total_expansions == exp_before_zero
+
+    let pf_b = init_router(conflict_board, .PathFinder)
+    step_net(mut pf_b)
+    step_net(mut pf_b)
+    assert pf_b.phase == .IterComplete
+    let exp_before_pos = pf_b.total_expansions
+    let _ = step_micro(mut pf_b, 3)
+    assert pf_b.total_expansions > exp_before_pos
+
+    let pf_c = init_router(conflict_board, .PathFinder)
+    step_net(mut pf_c)
+    step_net(mut pf_c)
+    assert pf_c.phase == .IterComplete
+    let exp_before_net = pf_c.total_expansions
+    step_net(mut pf_c)
+    assert pf_c.total_expansions > exp_before_net
 }
