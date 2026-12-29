@@ -1,258 +1,26 @@
 namespace pcbviz.core
 
 // ============================================================================
-// 1. Router & Grid Integrity Audit Helpers
+// 1. Router & Grid Integrity Audit Helpers (Wrapping Shared pcbviz.core Auditors)
 // ============================================================================
 
-fn audit_grid_integrity(b: Board, st: RouterState) -> verify.Check {
-    let all_mask: u32 = (1u32 << st.layers.to_u32()) - 1
-    for p in b.pads {
-        if p.net_id == 0 { continue }
-        let rel_x = (p.x - st.origin_x) / st.pitch
-        let rel_y = (p.y - st.origin_y) / st.pitch
-        let gx = if rel_x <= 0.0 { 0 } else { rel_x.to_u64() }
-        let gy = if rel_y <= 0.0 { 0 } else { rel_y.to_u64() }
-        let cx = if gx >= st.cols { st.cols - 1 } else { gx }
-        let cy = if gy >= st.rows { st.rows - 1 } else { gy }
-        let pmask = if p.is_thru { all_mask } else { p.layer_mask & all_mask }
-        for l in 0..st.layers {
-            if (pmask & (1u32 << l.to_u32())) != 0 {
-                let idx = cell_idx(st.cols, st.rows, l, cx, cy)
-                if st.pad_net[idx] != p.net_id {
-                    return verify.Check.fail(
-                        "verify_grid_integrity",
-                        .Custom("grid_pad_net"),
-                        "pad center ($cx,$cy,l=$l) expected net ${p.net_id}, got ${st.pad_net[idx]}"
-                    )
-                }
-                if st.blocked[idx] != 0 {
-                    return verify.Check.fail(
-                        "verify_grid_integrity",
-                        .Custom("grid_pad_blocked"),
-                        "pad center ($cx,$cy,l=$l) for net ${p.net_id} is blocked"
-                    )
-                }
-            }
-        }
+fn audit_to_check(res: Option<AuditFailure>) -> verify.Check {
+    match res {
+        .None => .Pass
+        .Some(f) => verify.Check.fail(f.op, .Custom(f.kind.clone()), f.message)
     }
-    .Pass
 }
 
-fn audit_committed_routes(st: RouterState, require_all_done: bool) -> verify.Check {
-    if require_all_done {
-        if st.phase != .Done {
-            return verify.Check.fail("verify_routed_board", .Custom("not_done"), "router phase is not Done")
-        }
-        if st.routed_count != st.conns.len() {
-            return verify.Check.fail(
-                "verify_routed_board",
-                .Custom("routed_count_mismatch"),
-                "routed_count ${st.routed_count} != conns ${st.conns.len()}"
-            )
-        }
-        if st.overuse_cells != 0 {
-            return verify.Check.fail(
-                "verify_routed_board",
-                .Custom("overuse_nonzero"),
-                "overuse_cells is ${st.overuse_cells}"
-            )
-        }
-    }
-
-    let total = st.cols * st.rows * st.layers
-    let owner = Vec.filled<u64>(total, 0)
-    // 1 if the cell ownership came from an inner-layer through-via barrel
-    let via_owner = Vec.filled<u8>(total, 0)
-    let diag_fwd = Vec.filled<u64>(total, 0)
-    let diag_bwd = Vec.filled<u64>(total, 0)
-
-    for ci in 0..st.conns.len() {
-        let conn = st.conns[ci]
-        let route = st.routes[ci]
-        if route.net_id != conn.net_id {
-            return verify.Check.fail(
-                "verify_routed_board",
-                .Custom("route_net_mismatch"),
-                "route[$ci].net_id ${route.net_id} != conn.net_id ${conn.net_id}"
-            )
-        }
-        if route.cells.len() < 2 {
-            if require_all_done {
-                return verify.Check.fail(
-                    "verify_routed_board",
-                    .Custom("route_empty"),
-                    "route[$ci] for net ${conn.net_id} has < 2 cells"
-                )
-            }
-            continue
-        }
-
-        let first = idx_to_cell(st.cols, st.rows, route.cells[0])
-        let last = idx_to_cell(st.cols, st.rows, route.cells[route.cells.len() - 1])
-        if first.x != conn.src.x || first.y != conn.src.y || (conn.src_mask & (1u32 << first.layer.to_u32())) == 0 {
-            return verify.Check.fail(
-                "verify_routed_board",
-                .Custom("endpoint_mismatch"),
-                "route[$ci] start cell does not match src pad"
-            )
-        }
-        if last.x != conn.dst.x || last.y != conn.dst.y || (conn.dst_mask & (1u32 << last.layer.to_u32())) == 0 {
-            return verify.Check.fail(
-                "verify_routed_board",
-                .Custom("endpoint_mismatch"),
-                "route[$ci] end cell does not match dst pad"
-            )
-        }
-
-        for i in 0..route.cells.len() {
-            let idx = route.cells[i]
-            if idx >= total {
-                return verify.Check.fail(
-                    "verify_routed_board",
-                    .Custom("cell_oob"),
-                    "route[$ci] cell index $idx >= $total"
-                )
-            }
-            // Check keepout and foreign pad intrusions on non-endpoint cells first
-            if i > 0 && i + 1 < route.cells.len() {
-                if st.blocked[idx] != 0 {
-                    return verify.Check.fail(
-                        "verify_routed_board",
-                        .Custom("keepout_intrusion"),
-                        "net ${conn.net_id} enters blocked keepout cell $idx"
-                    )
-                }
-                let pn = st.pad_net[idx]
-                if pn != 0 && pn != conn.net_id {
-                    return verify.Check.fail(
-                        "verify_routed_board",
-                        .Custom("foreign_pad_intrusion"),
-                        "net ${conn.net_id} enters foreign pad cell $idx owned by net $pn"
-                    )
-                }
-            }
-            // No two different nets may share any grid cell (nor collide with an inner-layer via barrel)
-            if owner[idx] != 0 && owner[idx] != conn.net_id {
-                if via_owner[idx] != 0 {
-                    return verify.Check.fail(
-                        "verify_routed_board",
-                        .Custom("via_barrel_collision"),
-                        "net ${conn.net_id} collides with through-via barrel of net ${owner[idx]} at cell $idx"
-                    )
-                }
-                return verify.Check.fail(
-                    "verify_routed_board",
-                    .Custom("net_short"),
-                    "net ${conn.net_id} shorts with net ${owner[idx]} at cell $idx"
-                )
-            }
-            if owner[idx] == 0 {
-                owner[idx] = conn.net_id
-            }
-
-            if i > 0 {
-                let a = idx_to_cell(st.cols, st.rows, route.cells[i - 1])
-                let b = idx_to_cell(st.cols, st.rows, idx)
-                if a.layer != b.layer {
-                    if a.x != b.x || a.y != b.y {
-                        return verify.Check.fail(
-                            "verify_routed_board",
-                            .Custom("step_discontinuous"),
-                            "via step moved (x,y) from (${a.x},${a.y}) to (${b.x},${b.y})"
-                        )
-                    }
-                    // Through-via barrel must not collide with any foreign net or obstacle on inner layers
-                    if st.layers > 2 {
-                        for l in 0..st.layers {
-                            if l != a.layer && l != b.layer {
-                                let vidx = cell_idx(st.cols, st.rows, l, a.x, a.y)
-                                if st.blocked[vidx] != 0 {
-                                    return verify.Check.fail(
-                                        "verify_routed_board",
-                                        .Custom("via_barrel_collision"),
-                                        "via barrel at (${a.x},${a.y},l=$l) hits keepout"
-                                    )
-                                }
-                                let pn = st.pad_net[vidx]
-                                if pn != 0 && pn != conn.net_id {
-                                    return verify.Check.fail(
-                                        "verify_routed_board",
-                                        .Custom("via_barrel_collision"),
-                                        "via barrel at (${a.x},${a.y},l=$l) hits foreign pad of net $pn"
-                                    )
-                                }
-                                if owner[vidx] != 0 && owner[vidx] != conn.net_id {
-                                    return verify.Check.fail(
-                                        "verify_routed_board",
-                                        .Custom("via_barrel_collision"),
-                                        "via barrel of net ${conn.net_id} collides with net ${owner[vidx]} at (${a.x},${a.y},l=$l)"
-                                    )
-                                }
-                                if owner[vidx] == 0 {
-                                    owner[vidx] = conn.net_id
-                                    via_owner[vidx] = 1
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    let dx = if a.x >= b.x { a.x - b.x } else { b.x - a.x }
-                    let dy = if a.y >= b.y { a.y - b.y } else { b.y - a.y }
-                    if dx > 1 || dy > 1 || dx + dy == 0 {
-                        return verify.Check.fail(
-                            "verify_routed_board",
-                            .Custom("step_discontinuous"),
-                            "non-adjacent step from (${a.x},${a.y}) to (${b.x},${b.y})"
-                        )
-                    }
-                    if dx == 1 && dy == 1 {
-                        let mx = if a.x < b.x { a.x } else { b.x }
-                        let my = if a.y < b.y { a.y } else { b.y }
-                        let sq = cell_idx(st.cols, st.rows, a.layer, mx, my)
-                        let is_fwd = (a.x < b.x && a.y < b.y) || (b.x < a.x && b.y < a.y)
-                        if is_fwd {
-                            if diag_bwd[sq] != 0 && diag_bwd[sq] != conn.net_id {
-                                return verify.Check.fail(
-                                    "verify_routed_board",
-                                    .Custom("diag_x_crossing"),
-                                    "net ${conn.net_id} forward diag crosses net ${diag_bwd[sq]} at ($mx,$my,l=${a.layer})"
-                                )
-                            }
-                            if diag_fwd[sq] != 0 && diag_fwd[sq] != conn.net_id {
-                                return verify.Check.fail(
-                                    "verify_routed_board",
-                                    .Custom("net_short"),
-                                    "net ${conn.net_id} shares forward diag with net ${diag_fwd[sq]}"
-                                )
-                            }
-                            diag_fwd[sq] = conn.net_id
-                        } else {
-                            if diag_fwd[sq] != 0 && diag_fwd[sq] != conn.net_id {
-                                return verify.Check.fail(
-                                    "verify_routed_board",
-                                    .Custom("diag_x_crossing"),
-                                    "net ${conn.net_id} backward diag crosses net ${diag_fwd[sq]} at ($mx,$my,l=${a.layer})"
-                                )
-                            }
-                            if diag_bwd[sq] != 0 && diag_bwd[sq] != conn.net_id {
-                                return verify.Check.fail(
-                                    "verify_routed_board",
-                                    .Custom("net_short"),
-                                    "net ${conn.net_id} shares backward diag with net ${diag_bwd[sq]}"
-                                )
-                            }
-                            diag_bwd[sq] = conn.net_id
-                        }
-                    }
-                }
-            }
-        }
-    }
-    .Pass
+fn check_grid_integrity(b: Board, st: RouterState) -> verify.Check {
+    audit_to_check(audit_grid_integrity(b, st))
 }
 
-fn audit_routed_board(st: RouterState) -> verify.Check {
-    audit_committed_routes(st, true)
+fn check_committed_routes(st: RouterState, require_all_done: bool) -> verify.Check {
+    audit_to_check(audit_committed_routes(st, require_all_done))
+}
+
+fn check_routed_board(st: RouterState) -> verify.Check {
+    audit_to_check(audit_routed_board(st))
 }
 
 fn check_is_pass(c: verify.Check) -> bool {
@@ -426,6 +194,18 @@ fn gen_malformed_sexpr(mut t: std.Tape) -> str {
     out.to_str() catch { std.Malformed { .. } => "(" }
 }
 
+fn gen_coord_str(mut t: std.Tape) -> str {
+    let kind = t.pick(10)
+    if kind == 0 { return "1e9" }
+    if kind == 1 { return "1e20" }
+    if kind == 2 { return "1e308" }
+    if kind == 3 { return "nan" }
+    if kind == 4 { return "inf" }
+    if kind == 5 { return "-inf" }
+    let v = t.uint_span(0, 30)
+    "$v"
+}
+
 fn gen_kicad_like_src(mut t: std.Tape) -> str {
     let mode = t.pick(3)
     if mode == 0 {
@@ -435,7 +215,10 @@ fn gen_kicad_like_src(mut t: std.Tape) -> str {
         let tree = gen_sexpr(mut t, 0)
         return format_sexpr(tree)
     }
-    // Semi-structured KiCad PCB with randomized edge cases (rotations, shapes, layers, keepouts, huge numbers)
+    // Semi-structured KiCad PCB with randomized edge cases:
+    // rotations, shapes, layers, huge/non-finite coords, KiCad 8 high net IDs (>= 65536),
+    // polygon keepouts (concave, degenerate, self-intersecting), Edge.Cuts gr_poly/gr_circle,
+    // and trailing non-whitespace tokens.
     let out = std.bytes.Bytes.new()
     out.push_str("(kicad_pcb (version 20260101) (layers ")
     let nlayers = t.uint_span(0, 36)
@@ -447,30 +230,60 @@ fn gen_kicad_like_src(mut t: std.Tape) -> str {
         out.push_str(".Cu\" signal) ")
     }
     out.push_str(") ")
-    let nitems = t.uint_span(0, 8)
+    let use_high_nets = t.bool()
+    if use_high_nets {
+        out.push_str("(net 0 \"\") (net 65536 \"HI_A\") (net 70000 \"HI_B\") (net 131072 \"HI_C\") ")
+    }
+    let nitems = t.uint_span(0, 10)
     let shapes: [str; 4] = ["circle", "oval", "rect", "roundrect"]
     let ptypes: [str; 3] = ["smd", "thru_hole", "np_thru_hole"]
-    let angles: [str; 6] = ["0", "90", "-90", "45.5", "1e20", "nan"]
+    let angles: [str; 7] = ["0", "90", "-90", "45.5", "1e20", "nan", "inf"]
+    let high_net_ids: [u64; 3] = [65536, 70000, 131072]
+    let high_net_names: [str; 3] = ["HI_A", "HI_B", "HI_C"]
     for i in 0..nitems {
-        let kind = t.pick(5)
+        let kind = t.pick(7)
         if kind == 0 {
+            let ex = if t.pick(4) == 0 { gen_coord_str(mut t) } else { "${t.uint_span(1, 30)}" }
+            let ey = if t.pick(4) == 0 { gen_coord_str(mut t) } else { "${t.uint_span(1, 30)}" }
             out.push_str("(gr_rect (start 0 0) (end ")
-            out.push_u64(t.uint_span(1, 30))
+            out.push_str(ex)
             out.push_str(" ")
-            out.push_u64(t.uint_span(1, 30))
+            out.push_str(ey)
             out.push_str(") (layer \"Edge.Cuts\")) ")
         } else if kind == 1 {
-            out.push_str("(gr_circle (center 10 10) (end ")
-            out.push_u64(t.uint_span(10, 20))
+            let cx = if t.pick(4) == 0 { gen_coord_str(mut t) } else { "10" }
+            let ex = if t.pick(4) == 0 { gen_coord_str(mut t) } else { "${t.uint_span(10, 20)}" }
+            out.push_str("(gr_circle (center ")
+            out.push_str(cx)
+            out.push_str(" 10) (end ")
+            out.push_str(ex)
             out.push_str(" 10) (layer \"Edge.Cuts\")) ")
         } else if kind == 2 {
-            let rot = angles[t.pick(6)]
+            // Edge.Cuts gr_poly primitive (valid or degenerate)
+            let pkind = t.pick(3)
+            if pkind == 0 {
+                out.push_str("(gr_poly (pts (xy 0 0) (xy 20 0) (xy 24 10) (xy 14 20) (xy 0 16)) (layer \"Edge.Cuts\")) ")
+            } else if pkind == 1 {
+                let x2 = gen_coord_str(mut t)
+                let y2 = gen_coord_str(mut t)
+                out.push_str("(gr_poly (pts (xy 0 0) (xy ")
+                out.push_str(x2)
+                out.push_str(" 0) (xy 10 ")
+                out.push_str(y2)
+                out.push_str(")) (layer \"Edge.Cuts\")) ")
+            } else {
+                out.push_str("(gr_poly (pts (xy 1 1) (xy 5 5)) (layer \"Edge.Cuts\")) ")
+            }
+        } else if kind == 3 {
+            let rot = angles[t.pick(7)]
             let sh = shapes[t.pick(4)]
             let pt = ptypes[t.pick(3)]
+            let fx = if t.pick(5) == 0 { gen_coord_str(mut t) } else { "${t.uint_span(0, 25)}" }
+            let fy = if t.pick(5) == 0 { gen_coord_str(mut t) } else { "${t.uint_span(0, 25)}" }
             out.push_str("(footprint \"F\" (at ")
-            out.push_u64(t.uint_span(0, 25))
+            out.push_str(fx)
             out.push_str(" ")
-            out.push_u64(t.uint_span(0, 25))
+            out.push_str(fy)
             out.push_str(" ")
             out.push_str(rot)
             out.push_str(") (property \"Reference\" \"U")
@@ -480,17 +293,76 @@ fn gen_kicad_like_src(mut t: std.Tape) -> str {
             out.push_str(" ")
             out.push_str(sh)
             out.push_str(" (at 1 0 ")
-            out.push_str(angles[t.pick(6)])
-            out.push_str(") (size 1.0 1.2) (drill oval 0.5 0.4) (layers \"*.Cu\") (net \"N")
-            out.push_u64(t.uint_span(0, 4))
-            out.push_str("\"))) ")
-        } else if kind == 3 {
-            out.push_str("(zone (layer \"L0.Cu\") (keepout (tracks not_allowed)) (polygon (pts (xy 4 4) (xy 6 4) (xy 6 6) (xy 4 6)))) ")
+            out.push_str(angles[t.pick(7)])
+            out.push_str(") (size 1.0 1.2) (drill oval 0.5 0.4) (layers \"*.Cu\") ")
+            if use_high_nets {
+                let ni = t.pick(3)
+                out.push_str("(net ")
+                out.push_u64(high_net_ids[ni])
+                out.push_str(" \"")
+                out.push_str(high_net_names[ni])
+                out.push_str("\"))) ")
+            } else {
+                out.push_str("(net \"N")
+                out.push_u64(t.uint_span(0, 4))
+                out.push_str("\"))) ")
+            }
+        } else if kind == 4 {
+            // Polygon Keepout Zone: convex, concave, degenerate (< 3 vertices), or self-intersecting
+            let zkind = t.pick(5)
+            out.push_str("(zone (layer \"L0.Cu\") (keepout (tracks not_allowed)) (polygon (pts ")
+            if zkind == 0 {
+                // Concave L-shape
+                out.push_str("(xy 4 2) (xy 10 2) (xy 10 5) (xy 7 5) (xy 7 9) (xy 4 9)")
+            } else if zkind == 1 {
+                // Degenerate < 3 vertices (0, 1, or 2 points)
+                let dv = t.pick(3)
+                if dv == 1 {
+                    out.push_str("(xy 4 4)")
+                } else if dv == 2 {
+                    out.push_str("(xy 4 4) (xy 8 8)")
+                }
+            } else if zkind == 2 {
+                // Self-intersecting bowtie
+                out.push_str("(xy 3 3) (xy 9 9) (xy 9 3) (xy 3 9)")
+            } else if zkind == 3 {
+                // Convex with potentially huge/non-finite coord
+                let kx = gen_coord_str(mut t)
+                out.push_str("(xy 4 4) (xy ")
+                out.push_str(kx)
+                out.push_str(" 4) (xy 6 6) (xy 4 6)")
+            } else {
+                // Standard rectangle
+                out.push_str("(xy 4 4) (xy 6 4) (xy 6 6) (xy 4 6)")
+            }
+            out.push_str("))) ")
+        } else if kind == 5 {
+            out.push_str("(segment (start 2 2) (end 8 8) (width 0.25) (layer \"L0.Cu\") ")
+            if use_high_nets {
+                out.push_str("(net 65536)) (via (at 5 5) (size 0.6) (drill 0.3) (net 65536)) ")
+            } else {
+                out.push_str("(net \"N1\")) (via (at 5 5) (size 0.6) (drill 0.3) (net \"N1\")) ")
+            }
         } else {
-            out.push_str("(segment (start 2 2) (end 8 8) (width 0.25) (layer \"L0.Cu\") (net \"N1\")) (via (at 5 5) (size 0.6) (drill 0.3) (net \"N1\")) ")
+            // Two-pad pair on a valid net so router & renderer have active connections
+            let net_clause = if use_high_nets { "(net 65536 \"HI_A\")" } else { "(net \"N1\")" }
+            out.push_str("(footprint \"P\" (at 3 3) (property \"Reference\" \"P")
+            out.push_u64(i)
+            out.push_str("\") (pad \"1\" thru_hole circle (at 0 0) (size 0.8 0.8) (drill 0.4) (layers \"*.Cu\") ")
+            out.push_str(net_clause)
+            out.push_str(") (pad \"2\" thru_hole circle (at 10 8) (size 0.8 0.8) (drill 0.4) (layers \"*.Cu\") ")
+            out.push_str(net_clause)
+            out.push_str(")) ")
         }
     }
     out.push_str(")")
+    // Occasionally emit trailing non-whitespace tokens after the root S-expression
+    let trailing = t.pick(8)
+    if trailing == 0 {
+        out.push_str(" trailing_atom")
+    } else if trailing == 1 {
+        out.push_str(" (extra_root)")
+    }
     out.to_str() catch { std.Malformed { .. } => "(kicad_pcb)" }
 }
 
@@ -662,12 +534,12 @@ struct RouterAuditSummary {
 fn evaluate_router_algo(spec: SynthBoardSpec, algo: Algo) -> RouterAuditSummary {
     let b = build_synth_board(spec)
     let st = init_router(b, algo)
-    let grid_ok = check_is_pass(audit_grid_integrity(b, st))
+    let grid_ok = check_is_pass(check_grid_integrity(b, st))
     run_to_end(mut st)
-    let routes_ok = check_is_pass(audit_committed_routes(st, false))
+    let routes_ok = check_is_pass(check_committed_routes(st, false))
     let phase_done = st.phase == .Done
     let done_valid = if phase_done {
-        check_is_pass(audit_routed_board(st))
+        check_is_pass(check_routed_board(st))
     } else {
         true
     }
@@ -802,26 +674,90 @@ fn make_clean_routed_4l() -> (Board, RouterState) {
     (move b, move st)
 }
 
+fn make_polygon_keepout_4l() -> (Board, RouterState) {
+    let pitch = 0.40
+    let bw = 12.0 * pitch
+    let bh = 10.0 * pitch
+    let pads: Vec<Pad> = [
+        // Net 1: thru-hole at (2, 3) and (8, 3)
+        Pad { fp_ref: "J1", number: "1", x: 2.5 * pitch, y: 3.5 * pitch, w: 0.32, h: 0.32, shape: .Circle, drill_w: 0.2, drill_h: 0.2, net_id: 1, is_thru: true, layer_mask: 15 },
+        Pad { fp_ref: "J2", number: "1", x: 8.5 * pitch, y: 3.5 * pitch, w: 0.32, h: 0.32, shape: .Circle, drill_w: 0.2, drill_h: 0.2, net_id: 1, is_thru: true, layer_mask: 15 }
+    ]
+    // Non-rectangular concave L-shaped Keepout Zone on F.Cu:
+    //   AABB is [4, 6] x [1, 3] in grid units.
+    //   Inside polygon: (4, 1), (5, 1), (4, 2) -> blocked.
+    //   Outside polygon but inside AABB: (5, 2) -> unblocked and routable.
+    let l_pts: Vec<Point> = [
+        Point { x: 4.0 * pitch, y: 1.0 * pitch },
+        Point { x: 6.0 * pitch, y: 1.0 * pitch },
+        Point { x: 6.0 * pitch, y: 2.0 * pitch },
+        Point { x: 5.0 * pitch, y: 2.0 * pitch },
+        Point { x: 5.0 * pitch, y: 3.0 * pitch },
+        Point { x: 4.0 * pitch, y: 3.0 * pitch }
+    ]
+    let keepouts: Vec<Keepout> = []
+    match Keepout.from_polygon(move l_pts, 1) {
+        .Some(ko) => keepouts.push(move ko)
+        .None => assert false
+    }
+    let b = Board {
+        name: "mutation_poly_keepout"
+        copper_layers: ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]
+        nets: [Net { id: 1, name: "NET_1" }]
+        pads: move pads
+        edge_lines: [
+            EdgeLine { x1: 0.0, y1: 0.0, x2: bw, y2: 0.0 },
+            EdgeLine { x1: bw, y1: 0.0, x2: bw, y2: bh },
+            EdgeLine { x1: bw, y1: bh, x2: 0.0, y2: bh },
+            EdgeLine { x1: 0.0, y1: bh, x2: 0.0, y2: 0.0 }
+        ]
+        edge_circles: []
+        keepouts: move keepouts
+        ref_tracks: []
+        ref_vias: []
+        bounds: Bounds { min_x: 0.0, min_y: 0.0, max_x: bw, max_y: bh }
+    }
+    let st = init_router(b, .PathFinder)
+    run_to_end(mut st)
+    (move b, move st)
+}
+
 fn cidx(st: RouterState, l: u64, x: u64, y: u64) -> u64 {
     cell_idx(st.cols, st.rows, l, x, y)
 }
 
 test "fail-first mutation gates: verify_routed_board and verify_grid_integrity catch all deliberate bugs" {
-    // Baseline: clean routed 4-layer board passes both auditors
+    // Baseline 1: clean routed 4-layer board passes both auditors
     let baseline = verify.simulate(
         "clean_4l_baseline",
         verify.CampaignOptions { seed: 1310, trials: 4, max_steps: 1, name: "clean_4l_baseline" }
     ) { mut t, mut _reach =>
         let _ = t.pick(2)
         let (b, st) = make_clean_routed_4l()
-        let g = audit_grid_integrity(b, st)
+        let g = check_grid_integrity(b, st)
         if !check_is_pass(g) {
             g
         } else {
-            audit_routed_board(st)
+            check_routed_board(st)
         }
     }
     baseline.assert_ok()
+
+    // Baseline 2: non-rectangular concave polygon Keepout Zone blocks inside-polygon cells
+    // while keeping outside-polygon AABB cell (5, 2) unblocked and routable
+    let (poly_b, poly_st) = make_polygon_keepout_4l()
+    assert poly_st.blocked[cidx(poly_st, 0, 4, 1)] == 1
+    assert poly_st.blocked[cidx(poly_st, 0, 5, 1)] == 1
+    assert poly_st.blocked[cidx(poly_st, 0, 4, 2)] == 1
+    assert poly_st.blocked[cidx(poly_st, 0, 5, 2)] == 0
+    assert check_is_pass(check_grid_integrity(poly_b, poly_st))
+    let r_aabb_outside: Vec<u64> = [
+        cidx(poly_st, 0, 2, 3), cidx(poly_st, 0, 3, 3), cidx(poly_st, 0, 4, 3),
+        cidx(poly_st, 0, 5, 2), cidx(poly_st, 0, 6, 3), cidx(poly_st, 0, 7, 3), cidx(poly_st, 0, 8, 3)
+    ]
+    set_net_route(mut poly_st, 1, move r_aabb_outside)
+    poly_st.overuse_cells = 0
+    assert check_is_pass(check_routed_board(poly_st))
 
     let checks: Vec<verify.BreakVerdict> = []
 
@@ -843,7 +779,7 @@ test "fail-first mutation gates: verify_routed_board and verify_grid_integrity c
         set_net_route(mut st, 1, move r1)
         set_net_route(mut st, 2, move r2)
         st.overuse_cells = 0
-        audit_routed_board(st)
+        check_routed_board(st)
     }
     checks.push(verify.breaks(
         "net_short_circuit",
@@ -869,7 +805,7 @@ test "fail-first mutation gates: verify_routed_board and verify_grid_integrity c
         set_net_route(mut st, 1, move r1)
         set_net_route(mut st, 2, move r2)
         st.overuse_cells = 0
-        audit_routed_board(st)
+        check_routed_board(st)
     }
     checks.push(verify.breaks(
         "same_layer_diag_x_crossing",
@@ -895,7 +831,7 @@ test "fail-first mutation gates: verify_routed_board and verify_grid_integrity c
         set_net_route(mut st, 1, move r1)
         set_net_route(mut st, 2, move r2)
         st.overuse_cells = 0
-        audit_routed_board(st)
+        check_routed_board(st)
     }
     checks.push(verify.breaks(
         "inner_layer_via_barrel_collision",
@@ -921,7 +857,7 @@ test "fail-first mutation gates: verify_routed_board and verify_grid_integrity c
         set_net_route(mut st, 1, move r1)
         set_net_route(mut st, 2, move r2)
         st.overuse_cells = 0
-        audit_routed_board(st)
+        check_routed_board(st)
     }
     checks.push(verify.breaks(
         "keepout_intrusion",
@@ -947,7 +883,7 @@ test "fail-first mutation gates: verify_routed_board and verify_grid_integrity c
         set_net_route(mut st, 1, move r1)
         set_net_route(mut st, 2, move r2)
         st.overuse_cells = 0
-        audit_routed_board(st)
+        check_routed_board(st)
     }
     checks.push(verify.breaks(
         "foreign_pad_intrusion",
@@ -964,12 +900,30 @@ test "fail-first mutation gates: verify_routed_board and verify_grid_integrity c
         let (b, st) = make_clean_routed_4l()
         let pidx = cidx(st, 0, 2, 3)
         st.blocked[pidx] = 1
-        audit_grid_integrity(b, st)
+        check_grid_integrity(b, st)
     }
     checks.push(verify.breaks(
         "grid_integrity_pad_blocked",
         grid_proof,
         verify.BreakOptions { op: .Some("verify_grid_integrity"), kind: .Some(.Custom("grid_pad_blocked")) }
+    ))
+
+    // Mutant 7: Non-rectangular polygon Keepout Zone inside-polygon cell unblocked
+    let poly_ko_proof = verify.simulate(
+        "mutant_polygon_keepout_unblocked",
+        verify.CampaignOptions { seed: 1317, trials: 4, max_steps: 1, name: "mutant_polygon_keepout_unblocked" }
+    ) { mut t, mut _reach =>
+        let _ = t.pick(2)
+        let (b, st) = make_polygon_keepout_4l()
+        // Clear an inside-polygon cell (4, 2) of the L-shaped Keepout Zone on F.Cu
+        let kidx = cidx(st, 0, 4, 2)
+        st.blocked[kidx] = 0
+        check_grid_integrity(b, st)
+    }
+    checks.push(verify.breaks(
+        "polygon_keepout_unblocked",
+        poly_ko_proof,
+        verify.BreakOptions { op: .Some("verify_grid_integrity"), kind: .Some(.Custom("grid_keepout_unblocked")) }
     ))
 
     verify.assert_all_break(checks)
@@ -980,24 +934,60 @@ test "fail-first mutation gates: verify_routed_board and verify_grid_integrity c
 // ============================================================================
 
 // Measured deterministic baseline (wide_inline_pcb, PathFinder, after 32-step warmup):
-//   step_micro(mut st, 64) -> 3 heap allocs, 0 buffer copies.
-@budget(max_heap_allocs: 6, max_buffer_copies: 0)
+//   step_micro(mut st, 64) -> 3 heap allocs, 0 buffer copies (~1.5x ceiling: 5).
+@budget(max_heap_allocs: 5, max_buffer_copies: 0)
 fn budgeted_step_micro(mut st: RouterState, budget: u64) -> bool {
     step_micro(mut st, budget)
 }
 
 // Measured deterministic baseline (routed sample_inline_pcb, 990x820 canvas):
-//   build_board_tris(app, 990.0, 820.0) -> 7 heap allocs, 0 buffer copies.
-@budget(max_heap_allocs: 11, max_buffer_copies: 0)
+//   build_board_tris(app, 990.0, 820.0) -> 1 heap alloc, 0 buffer copies (~1.5x ceiling: 2).
+@budget(max_heap_allocs: 2, max_buffer_copies: 0)
 fn budgeted_build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst> {
     build_board_tris(s, cw, ch)
 }
 
 // Measured deterministic baseline (routed sample_inline_pcb, 1280x820 viewport):
-//   draw(a.state, mut v) -> 16 heap allocs, 0 buffer copies.
-@budget(max_heap_allocs: 24, max_buffer_copies: 0)
+//   draw(a.state, mut v) -> 10 heap allocs, 0 buffer copies (~1.5x ceiling: 15).
+@budget(max_heap_allocs: 15, max_buffer_copies: 0)
 fn budgeted_draw(s: AppState, mut v: ui.View<Msg>) {
     draw(s, mut v)
+}
+
+// Measured deterministic baseline (routed heatmap_keepout_inline_pcb, show_heatmap=true, concave polygon keepout):
+//   build_board_tris(app, 990.0, 820.0) -> 1 heap alloc, 0 buffer copies (~1.5x ceiling: 2).
+@budget(max_heap_allocs: 2, max_buffer_copies: 0)
+fn budgeted_build_board_tris_heatmap_keepout(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst> {
+    build_board_tris(s, cw, ch)
+}
+
+fn heatmap_keepout_inline_pcb() -> str {
+    """
+(kicad_pcb
+  (version 20260101)
+  (layers
+    (0 "F.Cu" signal)
+    (31 "B.Cu" signal)
+  )
+  (gr_rect (start 0 0) (end 24 16) (layer "Edge.Cuts"))
+  (zone (layer "F.Cu") (keepout (tracks not_allowed))
+    (polygon (pts (xy 9 3) (xy 15 3) (xy 15 6) (xy 12 6) (xy 12 11) (xy 9 11))))
+  (footprint "J1"
+    (at 4 4)
+    (property "Reference" "J1")
+    (pad "1" smd circle (at 0 0) (size 1.0 1.0) (layers "F.Cu") (net "SIG_A"))
+    (pad "2" smd circle (at 0 4) (size 1.0 1.0) (layers "F.Cu") (net "SIG_B"))
+    (pad "3" smd circle (at 0 8) (size 1.0 1.0) (layers "F.Cu") (net "SIG_C"))
+  )
+  (footprint "J2"
+    (at 20 4)
+    (property "Reference" "J2")
+    (pad "1" smd circle (at 0 8) (size 1.0 1.0) (layers "F.Cu") (net "SIG_A"))
+    (pad "2" smd circle (at 0 4) (size 1.0 1.0) (layers "F.Cu") (net "SIG_B"))
+    (pad "3" smd circle (at 0 0) (size 1.0 1.0) (layers "F.Cu") (net "SIG_C"))
+  )
+)
+"""
 }
 
 struct BudgetTestApp {
@@ -1044,9 +1034,58 @@ test "budget guard: draw stays within allocation and copy ceilings" {
     assert shell.quads > 0
 }
 
+test "budget guard: build_board_tris with heatmap and polygon keepout stays within ceilings" {
+    let app = loaded_paused_app(heatmap_keepout_inline_pcb(), .PathFinder)
+    run_to_end(mut app.router)
+    app.show_heatmap = true
+    assert app.board.keepouts.len() == 1
+    assert app.board.keepouts[0].tris.len() >= 4
+    // Ensure sparse heatmap rendering path is active (pf_iter > 1 or overuse > 0 with tracked cells)
+    if app.router.heatmap_cells.len() == 0 {
+        let xy = 3 * app.router.cols + 5
+        app.router.history[xy] = 1.5
+        app.router.heatmap_cells.push(xy)
+        app.router.heatmap_seen[xy] = 1
+        if app.router.pf_iter < 2 {
+            app.router.pf_iter = 2
+        }
+    }
+    let tris = budgeted_build_board_tris_heatmap_keepout(app, 990.0, 820.0)
+    assert tris.len() > 20
+}
+
 // ============================================================================
 // 6. Tagged Seeded Tests (--tag seeded --seeds 0:64)
 // ============================================================================
+
+fn smoke_board_route_and_render(move board: Board, algo: Algo) -> bool {
+    let st = init_router_with_max_cells(board, algo, 16_384)
+    if st.cols * st.rows * st.layers > 16_384 {
+        return false
+    }
+    let _ = step_micro(mut st, 16)
+    let app = AppState {
+        board_idx: 0
+        pending_board: .None
+        auto_play_on_load: false
+        board_names: []
+        board: move board
+        router: move st
+        run_mode: .Idle
+        tick_gen: 0
+        speed: .Med
+        show_wavefront: true
+        show_heatmap: true
+        show_ref_tracks: true
+        show_ratsnest: true
+        zoom: 1.0
+        pan_x: 0.0
+        pan_y: 0.0
+        status_msg: ""
+    }
+    let tris = build_board_tris(app, 640.0, 480.0)
+    tris.len() >= 2
+}
 
 @tag("seeded")
 test "seeded: sexpr and kicad parser never trap and valid trees round-trip" (seed: u64) {
@@ -1062,12 +1101,21 @@ test "seeded: sexpr and kicad parser never trap and valid trees round-trip" (see
     let bad = gen_malformed_sexpr(mut t)
     let _ = try parse_sexpr(bad)
 
-    // 3. Randomized KiCad PCB source must never trap
+    // 3. Randomized KiCad PCB source -> bounded router -> micro-step -> render smoke
     let ksrc = gen_kicad_like_src(mut t)
+    let algo_idx = t.pick(3)
+    let algo = if algo_idx == 0 {
+        Algo.PathFinder
+    } else if algo_idx == 1 {
+        Algo.AStar
+    } else {
+        Algo.Lee
+    }
     let kres = try parse_kicad_pcb("seeded_board", ksrc)
     match kres {
         .Ok(board) => {
             assert board.layer_count() >= 1
+            assert smoke_board_route_and_render(move board, algo)
         }
         .Err(_) => {}
     }
@@ -1080,27 +1128,27 @@ test "seeded: synthetic mini-board routing satisfies grid and route invariants" 
     let b = build_synth_board(spec)
 
     let pf = init_router(b, .PathFinder)
-    assert check_is_pass(audit_grid_integrity(b, pf))
+    assert check_is_pass(check_grid_integrity(b, pf))
     run_to_end(mut pf)
-    assert check_is_pass(audit_committed_routes(pf, false))
+    assert check_is_pass(check_committed_routes(pf, false))
     if pf.phase == .Done {
-        assert check_is_pass(audit_routed_board(pf))
+        assert check_is_pass(check_routed_board(pf))
     }
 
     let astar = init_router(b, .AStar)
-    assert check_is_pass(audit_grid_integrity(b, astar))
+    assert check_is_pass(check_grid_integrity(b, astar))
     run_to_end(mut astar)
-    assert check_is_pass(audit_committed_routes(astar, false))
+    assert check_is_pass(check_committed_routes(astar, false))
     if astar.phase == .Done {
-        assert check_is_pass(audit_routed_board(astar))
+        assert check_is_pass(check_routed_board(astar))
     }
 
     let lee = init_router(b, .Lee)
-    assert check_is_pass(audit_grid_integrity(b, lee))
+    assert check_is_pass(check_grid_integrity(b, lee))
     run_to_end(mut lee)
-    assert check_is_pass(audit_committed_routes(lee, false))
+    assert check_is_pass(check_committed_routes(lee, false))
     if lee.phase == .Done {
-        assert check_is_pass(audit_routed_board(lee))
+        assert check_is_pass(check_routed_board(lee))
     }
 }
 
@@ -1131,8 +1179,18 @@ test "fuzz: sexpr and kicad parser crash-free and round-trip invariant" (seed: u
         }
     } else {
         let ksrc = gen_kicad_like_src(mut t)
+        let algo_idx = t.pick(3)
+        let algo = if algo_idx == 0 {
+            Algo.PathFinder
+        } else if algo_idx == 1 {
+            Algo.AStar
+        } else {
+            Algo.Lee
+        }
         match try parse_kicad_pcb("fuzz_board", ksrc) {
-            .Ok(board) => board.layer_count() >= 1
+            .Ok(board) => {
+                board.layer_count() >= 1 && smoke_board_route_and_render(move board, algo)
+            }
             .Err(err) => err.message.len() > 0
         }
     }
@@ -1153,10 +1211,10 @@ test "fuzz: synthetic mini-board routing invariants" (seed: u64, mut t: std.Tape
         Algo.Lee
     }
     let st = init_router(b, algo)
-    assert check_is_pass(audit_grid_integrity(b, st))
+    assert check_is_pass(check_grid_integrity(b, st))
     run_to_end(mut st)
-    assert check_is_pass(audit_committed_routes(st, false))
+    assert check_is_pass(check_committed_routes(st, false))
     if st.phase == .Done {
-        assert check_is_pass(audit_routed_board(st))
+        assert check_is_pass(check_routed_board(st))
     }
 }
