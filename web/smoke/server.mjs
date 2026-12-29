@@ -36,8 +36,15 @@ export function createSmokeServer(distDir = DIST_DIR) {
         return
       }
 
-      const url = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`)
-      const pathname = decodeURIComponent(url.pathname)
+      let pathname
+      try {
+        const url = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`)
+        pathname = decodeURIComponent(url.pathname)
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' })
+        res.end('Bad Request')
+        return
+      }
 
       if (pathname === '/pcbviz') {
         res.writeHead(301, { Location: MOUNT_PREFIX })
