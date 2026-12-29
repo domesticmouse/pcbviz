@@ -95,11 +95,14 @@ fn parse_string(src: str, start: u64) -> (str, u64) fails { ParseError } {
     fail ParseError { message: "unterminated string", pos: start }
 }
 
-fn parse_node(src: str, start: u64) -> (SExpr, u64) fails { ParseError } {
+fn parse_node_depth(src: str, start: u64, depth: u64) -> (SExpr, u64) fails { ParseError } {
     let pos = skip_ws(src, start)
     let n = src.len()
     if pos >= n {
         fail ParseError { message: "unexpected end of input", pos }
+    }
+    if depth > 512 {
+        fail ParseError { message: "maximum nesting depth exceeded", pos }
     }
     let b = src.byte(pos)
     if b == 40 {
@@ -107,7 +110,7 @@ fn parse_node(src: str, start: u64) -> (SExpr, u64) fails { ParseError } {
         let items: Vec<SExpr> = []
         let cur = skip_ws(src, pos + 1)
         while cur < n && src.byte(cur) != 41 {
-            let (child, next_pos) = parse_node(src, cur)?
+            let (child, next_pos) = parse_node_depth(src, cur, depth + 1)?
             items.push(move child)
             cur = skip_ws(src, next_pos)
         }
@@ -136,7 +139,7 @@ fn parse_node(src: str, start: u64) -> (SExpr, u64) fails { ParseError } {
 }
 
 pub fn parse_sexpr(src: str) -> SExpr fails { ParseError } {
-    let (node, _) = parse_node(src, 0)?
+    let (node, _) = parse_node_depth(src, 0, 0)?
     node
 }
 

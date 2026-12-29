@@ -133,10 +133,14 @@ fn u64_at(items: Vec<SExpr>, idx: u64, fallback: u64) -> u64 {
 }
 
 fn cos_sin_deg(deg: f64) -> (f64, f64) {
-    // Normalize to [-180, 180]
-    let d = deg
-    while d > 180.0 { d -= 360.0 }
-    while d < -180.0 { d += 360.0 }
+    // Normalize to [-180, 180] in O(1), guarding against NaN/Inf/huge floats
+    if !(deg >= -1000000.0 && deg <= 1000000.0) {
+        return (1.0, 0.0)
+    }
+    let turns = (deg / 360.0).to_i64()
+    let d = deg - turns.to_f64() * 360.0
+    if d > 180.0 { d -= 360.0 }
+    if d < -180.0 { d += 360.0 }
     if d == 0.0 { return (1.0, 0.0) }
     if d == 90.0 { return (0.0, 1.0) }
     if d == -90.0 { return (0.0, -1.0) }
@@ -162,13 +166,15 @@ fn layer_index(copper_layers: Vec<str>, name: str) -> u32 {
 fn layer_mask_for_name(copper_layers: Vec<str>, name: str) -> u32 {
     if name == "*.Cu" {
         let n = if copper_layers.len() > 0 { copper_layers.len() } else { 2 }
+        if n > 31 { n = 31 }
         let mask: u32 = 0
         for i in 0..n {
             mask = mask | (1u32 << i.to_u32())
         }
         return mask
     }
-    for i in 0..copper_layers.len() {
+    let limit = if copper_layers.len() > 31 { 31 } else { copper_layers.len() }
+    for i in 0..limit {
         if copper_layers[i] == name {
             return 1u32 << i.to_u32()
         }
@@ -218,7 +224,7 @@ fn find_child_f64(items: Vec<SExpr>, tag: str, fallback: f64) -> f64 {
 }
 
 fn sqrt_f64(x: f64) -> f64 {
-    if x <= 0.0 { return 0.0 }
+    if !(x > 0.0) || x > 1.0e150 { return 0.0 }
     let g = x
     for _ in 0..16 {
         g = 0.5 * (g + x / g)
@@ -239,9 +245,13 @@ fn parse_pad_shape(s: str) -> PadShape {
 }
 
 fn is_quarter_turn(deg: f64) -> bool {
-    let d = deg
-    while d >= 180.0 { d -= 180.0 }
-    while d < 0.0 { d += 180.0 }
+    if !(deg >= -1000000.0 && deg <= 1000000.0) {
+        return false
+    }
+    let turns = (deg / 180.0).to_i64()
+    let d = deg - turns.to_f64() * 180.0
+    if d >= 180.0 { d -= 180.0 }
+    if d < 0.0 { d += 180.0 }
     d > 45.0 && d < 135.0
 }
 
