@@ -1146,6 +1146,29 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
                 }
             }
 
+            // Live Telemetry
+            v.col("stats_card", ui.Box { gap: 3.0, style: card_st }) { mut v =>
+                v.label_styled("Live Telemetry", heading_st)
+                let phase_str = match s.router.phase {
+                    .Idle => "Idle"
+                    .Searching => "Searching"
+                    .IterComplete => "Iter Done (Negotiating)"
+                    .Done => "Routed (0 conflicts)"
+                    .Failed => "Stopped (conflicts left)"
+                }
+                v.label("State: $phase_str")
+                v.label("Nets: ${s.router.routed_count} / ${s.router.conns.len()}")
+                if s.router.algo == .PathFinder {
+                    v.label("PF Iter: ${s.router.pf_iter} | Overuse: ${s.router.overuse_cells}")
+                }
+                v.label("Expanded: ${s.router.total_expansions} cells")
+                let wl = format_f64_1(s.router.total_wirelength_mm)
+                v.label("Wire: $wl mm | Vias: ${s.router.total_vias}")
+                let pitch_s = format_f64_1(s.router.pitch)
+                v.label("Grid: ${s.router.cols}x${s.router.rows}x${s.router.layers} ($pitch_s mm)")
+                v.label_styled(s.status_msg.clone(), heading_st)
+            }
+
             // Layers & Face Presets
             v.col("layers_card", ui.Box { gap: 4.0, style: card_st }) { mut v =>
                 v.label_styled("Layers", heading_st)
@@ -1190,29 +1213,6 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
                     v.button_styled("ls_cmts", "Cmts", if s.layers.user_cmts { active_btn_st } else { btn_st }, Msg.ToggleGraphicLayer(.CmtsUser))
                     v.button_styled("ls_edge", "Edge", if s.layers.edge_cuts { active_btn_st } else { btn_st }, Msg.ToggleEdgeCuts)
                 }
-            }
-
-            // Live Telemetry
-            v.col("stats_card", ui.Box { gap: 3.0, style: card_st }) { mut v =>
-                v.label_styled("Live Telemetry", heading_st)
-                let phase_str = match s.router.phase {
-                    .Idle => "Idle"
-                    .Searching => "Searching"
-                    .IterComplete => "Iter Done (Negotiating)"
-                    .Done => "Routed (0 conflicts)"
-                    .Failed => "Stopped (conflicts left)"
-                }
-                v.label("State: $phase_str")
-                v.label("Nets: ${s.router.routed_count} / ${s.router.conns.len()}")
-                if s.router.algo == .PathFinder {
-                    v.label("PF Iter: ${s.router.pf_iter} | Overuse: ${s.router.overuse_cells}")
-                }
-                v.label("Expanded: ${s.router.total_expansions} cells")
-                let wl = format_f64_1(s.router.total_wirelength_mm)
-                v.label("Wire: $wl mm | Vias: ${s.router.total_vias}")
-                let pitch_s = format_f64_1(s.router.pitch)
-                v.label("Grid: ${s.router.cols}x${s.router.rows}x${s.router.layers} ($pitch_s mm)")
-                v.label_styled(s.status_msg.clone(), heading_st)
             }
         }
 
