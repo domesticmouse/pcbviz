@@ -1291,6 +1291,7 @@ fn smoke_board_route_and_render(move board: Board, algo: Algo) -> bool {
         zoom: 1.0
         pan_x: 0.0
         pan_y: 0.0
+        drag_last: .None
         status_msg: ""
     }
     let tris = build_board_tris(app, 640.0, 480.0)
