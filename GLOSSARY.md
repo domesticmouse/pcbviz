@@ -17,11 +17,15 @@ A named rule profile assigning target track width, copper clearance, and through
 _Avoid_: Net group, wire class
 
 **Keepout Zone**:
-A polygonal region on one or more copper layers of a **Board** where autorouted tracks are forbidden.
+A polygonal rule area on one or more copper layers of a **Board** that independently forbids autorouted tracks, through-hole vias, and/or copper pours, tested against copper bodies at zero extra clearance.
 _Avoid_: Keepout rect, bounding box, cutout
 
+**Board Outline**:
+One or more closed exterior loops on a **Board**'s `Edge.Cuts` layer defining the physical substrate boundary within which all copper must lie.
+_Avoid_: Bounding box, board rect, AABB
+
 **Board Cutout**:
-An all-layer mechanical hole on a **Board**'s `Edge.Cuts` layer (as distinct from an outer board outline) through which no tracks or vias may pass.
+An all-layer mechanical opening bounded by an interior closed loop on a **Board**'s `Edge.Cuts` layer (circular, slotted, rectangular, or polygonal) through which no copper — tracks, vias, or pours — may pass.
 _Avoid_: Keepout, circular board outline
 
 **Net**:
