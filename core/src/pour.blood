@@ -311,21 +311,24 @@ pub fn build_pour_context(
         let py0 = world_to_grid(src_z.bounds.min_y, origin_y, pour_pitch, pour_rows)
         let py1 = world_to_grid(src_z.bounds.max_y, origin_y, pour_pitch, pour_rows)
         let zi_i32 = zi.to_i32()
-        for py in py0..=py1 {
-            let cy = origin_y + (py.to_f64() + 0.5) * pour_pitch
-            if cy < src_z.bounds.min_y || cy > src_z.bounds.max_y {
+        for l in 0..layers {
+            if (zmeta.layer_mask & (1u32 << l.to_u32())) == 0u32 {
                 continue
             }
-            for px in px0..=px1 {
-                let cx = origin_x + (px.to_f64() + 0.5) * pour_pitch
-                if cx < src_z.bounds.min_x || cx > src_z.bounds.max_x {
+            let l_base = l * pour_plane
+            for py in py0..=py1 {
+                let cy = origin_y + (py.to_f64() + 0.5) * pour_pitch
+                if cy < src_z.bounds.min_y || cy > src_z.bounds.max_y {
                     continue
                 }
-                if is_rect || point_in_polygon(src_z.pts, cx, cy) {
-                    for l in 0..layers {
-                        if (zmeta.layer_mask & (1u32 << l.to_u32())) != 0u32 {
-                            static_grid[pour_cell_idx(pour_cols, pour_rows, l, px, py)] = zi_i32
-                        }
+                let row_base = l_base + py * pour_cols
+                for px in px0..=px1 {
+                    let cx = origin_x + (px.to_f64() + 0.5) * pour_pitch
+                    if cx < src_z.bounds.min_x || cx > src_z.bounds.max_x {
+                        continue
+                    }
+                    if is_rect || point_in_polygon(src_z.pts, cx, cy) {
+                        static_grid[row_base + px] = zi_i32
                     }
                 }
             }
@@ -713,10 +716,7 @@ pub fn compute_dynamic_pour(
     let pour_plane = pcols * prows
     let total = pour_plane * layers
 
-    let work = Vec.with_capacity<i32>(total)
-    for i in 0..total {
-        work.push(ctx.static_grid[i])
-    }
+    let work = ctx.static_grid.clone()
 
     // 1. Carve foreign routed tracks with exact continuous Euclidean clearance
     let track_margin = TRACE_RADIUS_MM + ctx.max_clearance + pp + 0.01
@@ -1321,6 +1321,36 @@ pub fn analyze_plane_stitching(
             main_pad_cells.push(GridCell { x: gx, y: gy, layer: gl })
         }
 
+        // Single-pass scan for direct vertical stitching vias between any disconnected component C_k
+        // and main_root at the same (gx, gy), avoiding O(num_components * rows * cols).
+        let direct_vias: Map<u64, (u64, u64, u64, u64)> = Map.new()
+        let need_direct = comp_roots.len() - 1
+        for gy in 0..st.rows {
+            if direct_vias.len() >= need_direct { break }
+            for gx in 0..st.cols {
+                let dst_l: u64 = st.layers
+                for l in 0..st.layers {
+                    let ridx = cell_idx(st.cols, st.rows, l, gx, gy)
+                    if router_plane_net[ridx] == net_id && router_plane_root[ridx] == main_tag {
+                        dst_l = l
+                        break
+                    }
+                }
+                if dst_l >= st.layers { continue }
+                for l in 0..st.layers {
+                    if l == dst_l { continue }
+                    let ridx = cell_idx(st.cols, st.rows, l, gx, gy)
+                    if router_plane_net[ridx] != net_id { continue }
+                    let tag = router_plane_root[ridx]
+                    if tag == 0 || tag == main_tag || direct_vias.contains(tag) { continue }
+                    if can_place_via_for_net(st, gx, gy, net_id) {
+                        direct_vias.insert(tag, (gx, gy, l, dst_l))
+                        if direct_vias.len() >= need_direct { break }
+                    }
+                }
+            }
+        }
+
         for ci in 0..comp_roots.len() {
             if ci == main_ci { continue }
             let ck_tag = comp_roots[ci] + 1
@@ -1330,33 +1360,16 @@ pub fn analyze_plane_stitching(
             let best_dst = main_pad_cells[0]
             let best_dst_mask: u32 = 1u32 << main_pad_cells[0].layer.to_u32()
 
-            // Fast check 1: can we drop a single vertical stitching via directly between an unobstructed
-            // poured cell of component C_k and an unobstructed poured cell of main_root at the same (gx, gy)?
-            let found_direct_via = false
-            for gy in 0..st.rows {
-                for gx in 0..st.cols {
-                    let src_l: u64 = st.layers
-                    let dst_l: u64 = st.layers
-                    for l in 0..st.layers {
-                        let ridx = cell_idx(st.cols, st.rows, l, gx, gy)
-                        if router_plane_net[ridx] != net_id { continue }
-                        if router_plane_root[ridx] == ck_tag {
-                            src_l = l
-                        } else if router_plane_root[ridx] == main_tag {
-                            dst_l = l
-                        }
-                    }
-                    if src_l < st.layers && dst_l < st.layers && can_place_via_for_net(st, gx, gy, net_id) {
-                        best_dist = 0.0
-                        best_src = GridCell { x: gx, y: gy, layer: src_l }
-                        best_src_mask = 1u32 << src_l.to_u32()
-                        best_dst = GridCell { x: gx, y: gy, layer: dst_l }
-                        best_dst_mask = 1u32 << dst_l.to_u32()
-                        found_direct_via = true
-                        break
-                    }
+            let found_direct_via = match direct_vias.lookup(ck_tag) {
+                .Some((vx, vy, sl, dl)) => {
+                    best_dist = 0.0
+                    best_src = GridCell { x: vx, y: vy, layer: sl }
+                    best_src_mask = 1u32 << sl.to_u32()
+                    best_dst = GridCell { x: vx, y: vy, layer: dl }
+                    best_dst_mask = 1u32 << dl.to_u32()
+                    true
                 }
-                if found_direct_via { break }
+                .None => false
             }
 
             if !found_direct_via {
