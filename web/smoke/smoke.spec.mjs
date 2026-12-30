@@ -640,11 +640,6 @@ test('mouse drag pans the PCB 1:1 and scroll wheel zooms anchored on the canvas'
   expect(Math.abs((afterShiftPan.minY - beforeShiftPan.minY) - (-40))).toBeLessThanOrEqual(12)
   expect(Math.abs(afterShiftPan.w - beforeShiftPan.w)).toBeLessThanOrEqual(12)
 
-  // Front and Back presets exist without a separate Flip button.
-  await expect(accessButton(page, 'Front')).toBeAttached()
-  await expect(accessButton(page, 'Back')).toBeAttached()
-  await expect(accessButton(page, 'Flip')).toHaveCount(0)
-
   // Fit resets pan and zoom cleanly.
   await clickAccessButton(page, 'Fit')
   await expect
@@ -653,6 +648,13 @@ test('mouse drag pans the PCB 1:1 and scroll wheel zooms anchored on the canvas'
       return b ? b.w : 0
     })
     .toBeGreaterThan(initial.w * 1.3)
+
+  // Scroll the sidebar down to reveal the Layers card and verify Front/Back exist without Flip.
+  await page.mouse.move(140, 400)
+  await page.mouse.wheel(0, 600)
+  await expect(accessButton(page, 'Front')).toBeAttached()
+  await expect(accessButton(page, 'Back')).toBeAttached()
+  await expect(accessButton(page, 'Flip')).toHaveCount(0)
 
   diag.assertClean()
 })
