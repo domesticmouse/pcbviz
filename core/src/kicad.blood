@@ -153,6 +153,36 @@ pub fn Pad.drill_center(p: Pad) -> (f64, f64) {
     rotated_drill_center(p.x, p.y, p.drill_offset_x, p.drill_offset_y, p.rot_deg)
 }
 
+pub fn Pad.with_layer_mask(p: Pad, layer_mask: u32) -> Pad {
+    Pad {
+        fp_ref: ""
+        number: ""
+        x: p.x
+        y: p.y
+        w: p.w
+        h: p.h
+        rot_deg: p.rot_deg
+        shape: p.shape
+        roundrect_rratio: p.roundrect_rratio
+        rect_delta_x: p.rect_delta_x
+        rect_delta_y: p.rect_delta_y
+        drill_w: p.drill_w
+        drill_h: p.drill_h
+        drill_offset_x: p.drill_offset_x
+        drill_offset_y: p.drill_offset_y
+        net_id: p.net_id
+        is_thru: p.is_thru
+        layer_mask
+        edge_exempt: p.edge_exempt
+        zone_connect: p.zone_connect
+        thermal_gap: p.thermal_gap
+        thermal_bridge_width: p.thermal_bridge_width
+        thermal_bridge_angle: p.thermal_bridge_angle
+        clearance_override: p.clearance_override
+        custom: p.custom.clone()
+    }
+}
+
 pub fn NpthHole.drill_center(h: NpthHole) -> (f64, f64) {
     rotated_drill_center(h.x, h.y, h.drill_offset_x, h.drill_offset_y, h.rot_deg)
 }
@@ -1316,13 +1346,11 @@ priv fn parse_custom_pad(
     for child in ps {
         if child.is_tag("options") {
             if child is .List(os) {
-                match find_child_str(os, "clearance") {
-                    .Some("convexhull") => clearance = .ConvexHull
-                    _ => {}
+                if find_child_str(os, "clearance") == .Some("convexhull") {
+                    clearance = .ConvexHull
                 }
-                match find_child_str(os, "anchor") {
-                    .Some("circle") => anchor = .Circle
-                    _ => {}
+                if find_child_str(os, "anchor") == .Some("circle") {
+                    anchor = .Circle
                 }
             }
         } else if child.is_tag("primitives") {
@@ -1438,22 +1466,28 @@ priv fn parse_custom_pad(
     // Build pad-local bounding box & 2D convex hull sample points from anchor + primitives
     let ahw = anchor_w * 0.5
     let ahh = anchor_h * 0.5
-    let min_x = -ahw
-    let max_x = ahw
-    let min_y = -ahh
-    let max_y = ahh
+    let has_bounds = false
+    let min_x = 0.0
+    let max_x = 0.0
+    let min_y = 0.0
+    let max_y = 0.0
     let hull_samples: Vec<Point> = []
     if anchor_w > 0.0 && anchor_h > 0.0 {
+        has_bounds = true
         match anchor {
             .Circle => {
                 let ar = if ahw > ahh { ahw } else { ahh }
-                if -ar < min_x { min_x = -ar }
-                if ar > max_x { max_x = ar }
-                if -ar < min_y { min_y = -ar }
-                if ar > max_y { max_y = ar }
+                min_x = -ar
+                max_x = ar
+                min_y = -ar
+                max_y = ar
                 push_circle_hull_samples(mut hull_samples, 0.0, 0.0, ar)
             }
             .Rect => {
+                min_x = -ahw
+                max_x = ahw
+                min_y = -ahh
+                max_y = ahh
                 hull_samples.push(Point { x: -ahw, y: -ahh })
                 hull_samples.push(Point { x: ahw, y: -ahh })
                 hull_samples.push(Point { x: ahw, y: ahh })
@@ -1470,27 +1504,51 @@ priv fn parse_custom_pad(
                 let px1 = (if x1 > x2 { x1 } else { x2 }) + r
                 let py0 = (if y1 < y2 { y1 } else { y2 }) - r
                 let py1 = (if y1 > y2 { y1 } else { y2 }) + r
-                if px0 < min_x { min_x = px0 }
-                if px1 > max_x { max_x = px1 }
-                if py0 < min_y { min_y = py0 }
-                if py1 > max_y { max_y = py1 }
+                if !has_bounds {
+                    min_x = px0
+                    max_x = px1
+                    min_y = py0
+                    max_y = py1
+                    has_bounds = true
+                } else {
+                    if px0 < min_x { min_x = px0 }
+                    if px1 > max_x { max_x = px1 }
+                    if py0 < min_y { min_y = py0 }
+                    if py1 > max_y { max_y = py1 }
+                }
                 push_circle_hull_samples(mut hull_samples, x1, y1, r)
                 push_circle_hull_samples(mut hull_samples, x2, y2, r)
             }
             .Circle { cx, cy, r, width, .. } => {
                 let er = r + width * 0.5
-                if cx - er < min_x { min_x = cx - er }
-                if cx + er > max_x { max_x = cx + er }
-                if cy - er < min_y { min_y = cy - er }
-                if cy + er > max_y { max_y = cy + er }
+                if !has_bounds {
+                    min_x = cx - er
+                    max_x = cx + er
+                    min_y = cy - er
+                    max_y = cy + er
+                    has_bounds = true
+                } else {
+                    if cx - er < min_x { min_x = cx - er }
+                    if cx + er > max_x { max_x = cx + er }
+                    if cy - er < min_y { min_y = cy - er }
+                    if cy + er > max_y { max_y = cy + er }
+                }
                 push_circle_hull_samples(mut hull_samples, cx, cy, er)
             }
             .Rect { min_x: rx0, min_y: ry0, max_x: rx1, max_y: ry1, width, .. } => {
                 let r = width * 0.5
-                if rx0 - r < min_x { min_x = rx0 - r }
-                if rx1 + r > max_x { max_x = rx1 + r }
-                if ry0 - r < min_y { min_y = ry0 - r }
-                if ry1 + r > max_y { max_y = ry1 + r }
+                if !has_bounds {
+                    min_x = rx0 - r
+                    max_x = rx1 + r
+                    min_y = ry0 - r
+                    max_y = ry1 + r
+                    has_bounds = true
+                } else {
+                    if rx0 - r < min_x { min_x = rx0 - r }
+                    if rx1 + r > max_x { max_x = rx1 + r }
+                    if ry0 - r < min_y { min_y = ry0 - r }
+                    if ry1 + r > max_y { max_y = ry1 + r }
+                }
                 push_circle_hull_samples(mut hull_samples, rx0, ry0, r)
                 push_circle_hull_samples(mut hull_samples, rx1, ry0, r)
                 push_circle_hull_samples(mut hull_samples, rx1, ry1, r)
@@ -1498,10 +1556,18 @@ priv fn parse_custom_pad(
             }
             .Poly { pts, bounds, width, .. } => {
                 let r = width * 0.5
-                if bounds.min_x - r < min_x { min_x = bounds.min_x - r }
-                if bounds.max_x + r > max_x { max_x = bounds.max_x + r }
-                if bounds.min_y - r < min_y { min_y = bounds.min_y - r }
-                if bounds.max_y + r > max_y { max_y = bounds.max_y + r }
+                if !has_bounds {
+                    min_x = bounds.min_x - r
+                    max_x = bounds.max_x + r
+                    min_y = bounds.min_y - r
+                    max_y = bounds.max_y + r
+                    has_bounds = true
+                } else {
+                    if bounds.min_x - r < min_x { min_x = bounds.min_x - r }
+                    if bounds.max_x + r > max_x { max_x = bounds.max_x + r }
+                    if bounds.min_y - r < min_y { min_y = bounds.min_y - r }
+                    if bounds.max_y + r > max_y { max_y = bounds.max_y + r }
+                }
                 for pt in pts {
                     push_circle_hull_samples(mut hull_samples, pt.x, pt.y, r)
                 }
@@ -2612,14 +2678,7 @@ pub fn parse_kicad_pcb_with_pro(name: str, src: str, pro_src: Option<str>) -> Bo
                                             let eff_thermal_bridge = if pad_thermal_bridge.is_some() { pad_thermal_bridge } else { fp_thermal_bridge_width }
                                             let pad_thermal_angle = find_optional_f64(ps, "thermal_bridge_angle")?
                                             let eff_thermal_angle = if pad_thermal_angle.is_some() { pad_thermal_angle } else { fp_thermal_bridge_angle }
-                                            let raw_rratio = find_child_f64(ps, "roundrect_rratio", 0.25)?
-                                            let roundrect_rratio = if raw_rratio < 0.0 {
-                                                0.0
-                                            } else if raw_rratio > 0.5 {
-                                                0.5
-                                            } else {
-                                                raw_rratio
-                                            }
+                                            let roundrect_rratio = geom_clamp(find_child_f64(ps, "roundrect_rratio", 0.25)?, 0.0, 0.5)
                                             let (rect_delta_x, rect_delta_y, _) = find_child_xy(ps, "rect_delta")? ?? (0.0, 0.0, 0.0)
                                             let custom: Option<CustomPad> = if shape == .Custom {
                                                 .Some(parse_custom_pad(ps, fp_ref, pnum, pw, ph, mut warnings)?)
@@ -3913,18 +3972,27 @@ test "exact roundrect_rratio parsing, clamping, distance, router halo, pour, DRC
 (kicad_pcb
   (version 20260101)
   (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
-  (gr_rect (start 0 0) (end 30 20) (layer "Edge.Cuts"))
+  (gr_rect (start 0 0) (end 34 24) (layer "Edge.Cuts"))
+  (zone
+    (net "GND")
+    (layer "F.Cu")
+    (connect_pads (clearance 0.25))
+    (min_thickness 0.2)
+    (fill yes (thermal_gap 0.4) (thermal_bridge_width 0.3))
+    (polygon (pts (xy 1 1) (xy 33 1) (xy 33 23) (xy 1 23)))
+  )
   (footprint "RR" (at 10 10)
     (pad "1" smd roundrect (at 0 0) (size 4.0 4.0) (roundrect_rratio 0.5) (layers "F.Cu") (net "SIG_A"))
     (pad "2" smd roundrect (at 8 0) (size 4.0 4.0) (roundrect_rratio 0.0) (layers "F.Cu") (net "SIG_B"))
     (pad "3" smd roundrect (at 16 0) (size 4.0 4.0) (roundrect_rratio 0.9) (layers "F.Cu") (net "SIG_C"))
-    (pad "4" smd roundrect (at 0 6) (size 4.0 4.0) (roundrect_rratio -0.3) (layers "F.Cu") (net "SIG_A"))
-    (pad "5" smd roundrect (at 8 6) (size 4.0 4.0) (layers "F.Cu") (net "SIG_B"))
+    (pad "4" smd roundrect (at 0 8) (size 4.0 4.0) (roundrect_rratio -0.3) (layers "F.Cu") (net "SIG_A"))
+    (pad "5" smd roundrect (at 8 8) (size 4.0 4.0) (layers "F.Cu") (net "SIG_B"))
+    (pad "6" smd rect (at 16 8) (size 1.6 1.6) (layers "F.Cu") (net "GND"))
   )
 )
 """
     let b = parse_kicad_pcb("rratio_test", src)?
-    assert b.pads.len() == 5
+    assert b.pads.len() == 6
     // Exact values and [0.0, 0.5] clamping + default 0.25
     assert (b.pads[0].roundrect_rratio - 0.5).abs() < 1e-9
     assert (b.pads[1].roundrect_rratio - 0.0).abs() < 1e-9
@@ -3950,11 +4018,28 @@ test "exact roundrect_rratio parsing, clamping, distance, router halo, pour, DRC
     assert dist_aabb_to_pad(11.9, 11.9, 12.0, 12.0, b.pads[0]) > 0.65
     assert dist_aabb_to_pad(19.9, 11.9, 20.0, 12.0, b.pads[1]) < 1e-9
 
-    // Router + full DRC/LVS audit + rendering
+    // Router + pour + full DRC/LVS audit + rendering
     let st = init_router(b, .PathFinder)
     run_to_end(mut st)
     assert st.phase == .Done
     assert audit_routed_board_full(b, st).is_none()
+
+    // GND pour enters the rounded-off corner of rratio=0.5 pad 0 at (11.95, 11.95) (dist ~0.75 > 0.25 clearance),
+    // but is carved out at the corresponding corner (19.95, 11.95) of rratio=0.0 sharp pad 1!
+    let pour_near_rounded_corner = false
+    let pour_near_sharp_corner = false
+    for pr in st.pour_rects {
+        if pr.layer == 0u32 {
+            if 11.95 >= pr.min_x && 11.95 <= pr.max_x && 11.95 >= pr.min_y && 11.95 <= pr.max_y {
+                pour_near_rounded_corner = true
+            }
+            if 19.95 >= pr.min_x && 19.95 <= pr.max_x && 11.95 >= pr.min_y && 11.95 <= pr.max_y {
+                pour_near_sharp_corner = true
+            }
+        }
+    }
+    assert pour_near_rounded_corner
+    assert !pour_near_sharp_corner
 
     let app = init_app()
     let cmds = ui.Cmds.new<Msg>()
@@ -3965,7 +4050,7 @@ test "exact roundrect_rratio parsing, clamping, distance, router halo, pour, DRC
 
 test "arbitrary-angle 45 deg pad rot_deg and pad-local thermal_bridge_angle across routing, pour, DRC, LVS, rendering" {
     // Footprint rotated 30 deg, pad has board-absolute rot_deg = 45 (never frot+prot = 75),
-    // plus pad/footprint/zone thermal_bridge_angle cascade.
+    // plus pad > footprint > zone thermal_bridge_angle cascade.
     let src = """
 (kicad_pcb
   (version 20260101)
@@ -3976,82 +4061,66 @@ test "arbitrary-angle 45 deg pad rot_deg and pad-local thermal_bridge_angle acro
     (layer "F.Cu")
     (connect_pads (clearance 0.25))
     (min_thickness 0.2)
-    (fill yes (thermal_gap 0.8) (thermal_bridge_width 0.4) (thermal_bridge_angle 0))
-    (polygon (pts (xy 1 1) (xy 39 1) (xy 39 29) (xy 1 29)))
-  )
-  (footprint "U1" (at 10 15 30)
-    (thermal_bridge_angle 0)
-    (pad "1" smd rect (at 0 0 45) (size 4.0 1.2) (layers "F.Cu") (net "GND"))
-    (pad "2" smd roundrect (at 0 0 45) (size 4.0 1.2) (roundrect_rratio 0.2) (layers "F.Cu") (net "SIG_A"))
-  )
-  (footprint "U2" (at 26 15)
-    (pad "1" smd rect (at 0 0 0) (size 2.0 2.0) (thermal_bridge_angle 45) (layers "F.Cu") (net "GND"))
-    (pad "2" thru_hole oval (at 4 0 45) (size 3.0 1.4) (drill oval 1.8 0.6) (layers "*.Cu") (net "SIG_A"))
-  )
-)
-"""
-    // Wait: pad 2 of U1 is at (0,0) same as pad 1 in local coords — place it separately at (0, 8)
-    let src_clean = """
-(kicad_pcb
-  (version 20260101)
-  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
-  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts"))
-  (zone
-    (net "GND")
-    (layer "F.Cu")
-    (connect_pads (clearance 0.25))
-    (min_thickness 0.2)
-    (fill yes (thermal_gap 0.8) (thermal_bridge_width 0.4) (thermal_bridge_angle 0))
+    (fill yes (thermal_gap 0.8) (thermal_bridge_width 0.4) (thermal_bridge_angle 30))
     (polygon (pts (xy 1 1) (xy 39 1) (xy 39 29) (xy 1 29)))
   )
   (footprint "U1" (at 10 12 30)
+    (thermal_bridge_angle 0)
     (pad "1" smd rect (at 0 0 45) (size 4.0 1.2) (layers "F.Cu") (net "GND"))
     (pad "2" smd roundrect (at 0 8 45) (size 4.0 1.2) (roundrect_rratio 0.2) (layers "F.Cu") (net "SIG_A"))
   )
   (footprint "U2" (at 26 12)
+    (thermal_bridge_angle 15)
     (pad "1" smd rect (at 0 0 0) (size 2.0 2.0) (thermal_bridge_angle 45) (layers "F.Cu") (net "GND"))
     (pad "2" thru_hole oval (at 4 8 45) (size 3.0 1.4) (drill oval 1.8 0.6) (layers "*.Cu") (net "SIG_A"))
   )
 )
 """
-    let _ = src
-    let b = parse_kicad_pcb("rot45_thermal", src_clean)?
+    let b = parse_kicad_pcb("rot45_thermal", src)?
     assert b.pads.len() == 4
-    // Pad 0: board-absolute rot_deg = 45 (never 30+45), unswapped local size 4.0 x 1.2
+    // Zone thermal_bridge_angle = 30.0
+    assert (b.zones[0].thermal_bridge_angle - 30.0).abs() < 1e-9
+    // Pad 0: board-absolute rot_deg = 45 (never 30+45), unswapped local size 4.0 x 1.2, inherits footprint thermal_bridge_angle = 0
     let p0 = b.pads[0]
     assert (p0.rot_deg - 45.0).abs() < 1e-9
     assert (p0.w - 4.0).abs() < 1e-9 && (p0.h - 1.2).abs() < 1e-9
+    assert p0.thermal_bridge_angle == .Some(0.0)
     // Pad 0 at (10, 12) rotated 45 deg CCW: long axis (+X local) points along (+1/sqrt2, -1/sqrt2)
-    // Point at local (1.8, 0) -> world (10 + 1.8*0.7071, 12 - 1.8*0.7071) MUST be inside pad (dist == 0)
     let inv_s2 = 0.7071067811865476
     assert dist_pt_to_pad(10.0 + 1.8 * inv_s2, 12.0 - 1.8 * inv_s2, p0) < 1e-9
-    // Point at world (10 + 1.8, 12) (axis-aligned +X) is outside the 45-deg pad!
-    // In local coords: (1.8*inv_s2, 1.8*inv_s2) = (1.2728, 1.2728) -> outside [-2, 2] x [-0.6, 0.6] by 0.6728
     assert (dist_pt_to_pad(11.8, 12.0, p0) - (1.8 * inv_s2 - 0.6)).abs() < 1e-6
 
-    // Pad 2 has thermal_bridge_angle override = 45.0
-    assert b.pads[2].thermal_bridge_angle == .Some(45.0)
-    // Pad 3 PTH oval drill is rotated 45 deg
+    // Pad 2 overrides footprint thermal_bridge_angle (15) with pad thermal_bridge_angle = 45.0
+    let p2 = b.pads[2]
+    assert p2.thermal_bridge_angle == .Some(45.0)
+    // Pad 3 inherits footprint thermal_bridge_angle = 15.0 and has 45-deg oval drill
+    assert b.pads[3].thermal_bridge_angle == .Some(15.0)
     let dc3 = pad_drill_capsule(b.pads[3])
     assert (dc3.ay - dc3.by).abs() > 0.5
 
-    // Route and pour: check pad-local thermal spokes on pad 0 (45 deg) and pad 2 (0 deg + 45 deg bridge angle)
+    // Route and pour: check pad-local thermal spokes on pad 0 (rot=45, bridge=0) AND pad 2 (rot=0, bridge=45)
     let st = init_router(b, .PathFinder)
     run_to_end(mut st)
     assert st.phase == .Done
     assert audit_routed_board_full(b, st).is_none()
 
-    // Verify thermal spoke on pad 0 (45 deg): a pour cell along pad-local +Y (world +45 deg down-right)
-    // at distance ~0.4 mm from the flat face (mid-gap of thermal_gap 0.8) MUST have pour copper,
-    // while a point at the diagonal corner of the thermal gap should be carved out!
     let has_spoke_p0 = false
     let has_carved_diag_p0 = true
-    // Local (0, 0.6 + 0.35) = (0, 0.95) -> world (10 + 0.95*inv_s2, 12 + 0.95*inv_s2) = (10.67, 12.67)
     let sp_x = 10.0 + 0.95 * inv_s2
     let sp_y = 12.0 + 0.95 * inv_s2
-    // World axis-aligned (10.0, 12.0 + 1.55) is at local (1.55*inv_s2, 1.55*inv_s2) = (1.096, 1.096) -> off-spoke in gap!
     let off_x = 10.0
     let off_y = 13.55
+
+    // Pad 2 at (26, 12), 2x2 square, rot_deg = 0, thermal_bridge_angle = 45:
+    // Spokes run along 45 deg diagonals (e.g. (26 + 1.2, 12 + 1.2) is at dist ~0.28 from corner (27,13) -> on 45-deg spoke),
+    // while world +X axis (26 + 1.4, 12) is at dist 0.4 in gap and off-spoke (rotated 45 deg away from spoke)!
+    let has_spoke_p2 = false
+    let has_carved_axis_p2 = true
+    let sp2_x = 27.2
+    let sp2_y = 13.2
+    let off2_x = 27.4
+    let off2_y = 12.0
+
     for pr in st.pour_rects {
         if pr.layer == 0u32 && pr.net_id == p0.net_id {
             if sp_x >= pr.min_x && sp_x <= pr.max_x && sp_y >= pr.min_y && sp_y <= pr.max_y {
@@ -4060,15 +4129,23 @@ test "arbitrary-angle 45 deg pad rot_deg and pad-local thermal_bridge_angle acro
             if off_x >= pr.min_x && off_x <= pr.max_x && off_y >= pr.min_y && off_y <= pr.max_y {
                 has_carved_diag_p0 = false
             }
+            if sp2_x >= pr.min_x && sp2_x <= pr.max_x && sp2_y >= pr.min_y && sp2_y <= pr.max_y {
+                has_spoke_p2 = true
+            }
+            if off2_x >= pr.min_x && off2_x <= pr.max_x && off2_y >= pr.min_y && off2_y <= pr.max_y {
+                has_carved_axis_p2 = false
+            }
         }
     }
     assert has_spoke_p0
     assert has_carved_diag_p0
+    assert has_spoke_p2
+    assert has_carved_axis_p2
 
     // Verify rendering (both normal and flip_x) produces valid triangles
     let app = init_app()
     let cmds = ui.Cmds.new<Msg>()
-    assert apply_board_source(mut app, 0, src_clean, mut cmds)
+    assert apply_board_source(mut app, 0, src, mut cmds)
     let tris = build_board_tris(app, 800.0, 600.0)
     assert tris.len() > 0
     app.layers.flip_x = true

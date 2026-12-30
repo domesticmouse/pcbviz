@@ -697,16 +697,20 @@ fn push_round_rect(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, w: f32, h:
     }
     let iw = w - r * 2.0
     let ih = h - r * 2.0
-    push_rect(mut out, cx - w * 0.5, cy - ih * 0.5, w, ih, col)
-    push_rect(mut out, cx - iw * 0.5, cy - h * 0.5, iw, r, col)
-    push_rect(mut out, cx - iw * 0.5, cy + ih * 0.5, iw, r, col)
+    if ih > 0.01 {
+        push_rect(mut out, cx - w * 0.5, cy - ih * 0.5, w, ih, col)
+    }
+    if iw > 0.01 {
+        push_rect(mut out, cx - iw * 0.5, cy - h * 0.5, iw, r, col)
+        push_rect(mut out, cx - iw * 0.5, cy + ih * 0.5, iw, r, col)
+    }
     push_arc_fan(mut out, cx + iw * 0.5, cy + ih * 0.5, r, 0, 4, col)
     push_arc_fan(mut out, cx - iw * 0.5, cy + ih * 0.5, r, 4, 4, col)
     push_arc_fan(mut out, cx - iw * 0.5, cy - ih * 0.5, r, 8, 4, col)
     push_arc_fan(mut out, cx + iw * 0.5, cy - ih * 0.5, r, 12, 4, col)
 }
 
-fn push_world_quad(
+priv fn push_world_quad(
     mut out: Vec<ui.engine.TriInst>,
     x0: f64,
     y0: f64,
@@ -723,11 +727,15 @@ fn push_world_quad(
     flip_x: bool,
     col: ui.Color,
 ) {
-    push_world_tri(mut out, x0, y0, x1, y1, x2, y2, ox, oy, cx_world, scale, flip_x, col)
-    push_world_tri(mut out, x0, y0, x2, y2, x3, y3, ox, oy, cx_world, scale, flip_x, col)
+    if cross2d(x0, y0, x1, y1, x2, y2).abs() > 1e-12 {
+        push_world_tri(mut out, x0, y0, x1, y1, x2, y2, ox, oy, cx_world, scale, flip_x, col)
+    }
+    if cross2d(x0, y0, x2, y2, x3, y3).abs() > 1e-12 {
+        push_world_tri(mut out, x0, y0, x2, y2, x3, y3, ox, oy, cx_world, scale, flip_x, col)
+    }
 }
 
-fn push_world_arc_fan(
+priv fn push_world_arc_fan(
     mut out: Vec<ui.engine.TriInst>,
     cx: f64,
     cy: f64,
@@ -767,7 +775,7 @@ fn push_world_arc_fan(
     }
 }
 
-fn push_world_local_rect(
+priv fn push_world_local_rect(
     mut out: Vec<ui.engine.TriInst>,
     px: f64,
     py: f64,
@@ -790,7 +798,7 @@ fn push_world_local_rect(
     push_world_quad(mut out, x0, y0, x1, y1, x2, y2, x3, y3, ox, oy, cx_world, scale, flip_x, col)
 }
 
-fn push_world_capsule(
+priv fn push_world_capsule(
     mut out: Vec<ui.engine.TriInst>,
     ax: f64,
     ay: f64,
@@ -831,7 +839,7 @@ fn push_world_capsule(
     push_world_arc_fan(mut out, ax, ay, r, ang + half_pi, std.f64.PI, 8, ox, oy, cx_world, scale, flip_x, col)
 }
 
-fn push_world_round_rect(
+priv fn push_world_round_rect(
     mut out: Vec<ui.engine.TriInst>,
     px: f64,
     py: f64,
@@ -855,9 +863,13 @@ fn push_world_round_rect(
     }
     let ihw = geom_max(0.0, hw - r)
     let ihh = geom_max(0.0, hh - r)
-    push_world_local_rect(mut out, px, py, rot_deg, -hw, -ihh, hw, ihh, ox, oy, cx_world, scale, flip_x, col)
-    push_world_local_rect(mut out, px, py, rot_deg, -ihw, -hh, ihw, -ihh, ox, oy, cx_world, scale, flip_x, col)
-    push_world_local_rect(mut out, px, py, rot_deg, -ihw, ihh, ihw, hh, ox, oy, cx_world, scale, flip_x, col)
+    if ihh > 1e-6 {
+        push_world_local_rect(mut out, px, py, rot_deg, -hw, -ihh, hw, ihh, ox, oy, cx_world, scale, flip_x, col)
+    }
+    if ihw > 1e-6 {
+        push_world_local_rect(mut out, px, py, rot_deg, -ihw, -hh, ihw, -ihh, ox, oy, cx_world, scale, flip_x, col)
+        push_world_local_rect(mut out, px, py, rot_deg, -ihw, ihh, ihw, hh, ox, oy, cx_world, scale, flip_x, col)
+    }
     let base_rad = (-rot_deg) * (std.f64.PI / 180.0)
     let half_pi = std.f64.PI * 0.5
     let (c0x, c0y) = pad_local_to_world(ihw, ihh, px, py, rot_deg)

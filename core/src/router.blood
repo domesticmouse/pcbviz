@@ -1041,33 +1041,7 @@ fn init_router_with_max_cells(b: Board, algo: Algo, max_cells: u64) -> RouterSta
             let pmask = if p.is_thru { all_mask } else { p.layer_mask & all_mask }
             if pmask == 0u32 { continue }
             let pid = router_pads.len()
-            router_pads.push(Pad {
-                fp_ref: ""
-                number: ""
-                x: p.x
-                y: p.y
-                w: p.w
-                h: p.h
-                rot_deg: p.rot_deg
-                shape: p.shape
-                roundrect_rratio: p.roundrect_rratio
-                rect_delta_x: p.rect_delta_x
-                rect_delta_y: p.rect_delta_y
-                drill_w: p.drill_w
-                drill_h: p.drill_h
-                drill_offset_x: p.drill_offset_x
-                drill_offset_y: p.drill_offset_y
-                net_id: p.net_id
-                is_thru: p.is_thru
-                layer_mask: pmask
-                edge_exempt: p.edge_exempt
-                zone_connect: p.zone_connect
-                thermal_gap: p.thermal_gap
-                thermal_bridge_width: p.thermal_bridge_width
-                thermal_bridge_angle: p.thermal_bridge_angle
-                clearance_override: p.clearance_override
-                custom: p.custom.clone()
-            })
+            router_pads.push(p.with_layer_mask(pmask))
             let pb = pad_bounds(p)
             let bmin_x = pb.min_x
             let bmax_x = pb.max_x

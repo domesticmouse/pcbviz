@@ -1353,8 +1353,11 @@ test "rotated, roundrect_rratio, trapezoid, and custom pads emit positive-windin
   (gr_rect (start 0 0) (end 40 25) (layer "Edge.Cuts"))
   (footprint "P" (at 6 12)
     (pad "1" smd roundrect (at 0 0 35) (size 3.0 1.8) (roundrect_rratio 0.4) (layers "F.Cu") (net "N1"))
+    (pad "1b" smd roundrect (at 0 6 45) (size 2.0 2.0) (roundrect_rratio 0.5) (layers "F.Cu") (net "N1"))
+    (pad "1c" smd roundrect (at 0 -6 0) (size 2.0 2.0) (roundrect_rratio 0.5) (layers "F.Cu") (net "N1"))
     (pad "2" thru_hole oval (at 7 0 45) (size 3.0 1.6) (drill oval 1.8 0.7) (layers "*.Cu") (net "N1"))
     (pad "3" smd trapezoid (at 14 0 30) (size 3.0 1.6) (rect_delta 0.6 0.2) (layers "F.Cu") (net "N2"))
+    (pad "3b" smd trapezoid (at 14 6 0) (size 3.0 1.6) (rect_delta 1.6 0.0) (layers "F.Cu") (net "N2"))
     (pad "4" smd custom (at 22 0 45) (size 1.0 1.0) (layers "F.Cu") (net "N2")
       (options (clearance outline) (anchor circle))
       (primitives

@@ -778,6 +778,25 @@ pub fn point_inside_board(b: Board, px: f64, py: f64) -> bool {
     classify_point_vs_board(b, px, py) == 0u8
 }
 
+priv fn aabb_to_pad_local_quad(
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    p: Pad,
+) -> (Point, Point, Point, Point) {
+    let (x0, y0) = world_to_pad_local(min_x, min_y, p.x, p.y, p.rot_deg)
+    let (x1, y1) = world_to_pad_local(max_x, min_y, p.x, p.y, p.rot_deg)
+    let (x2, y2) = world_to_pad_local(max_x, max_y, p.x, p.y, p.rot_deg)
+    let (x3, y3) = world_to_pad_local(min_x, max_y, p.x, p.y, p.rot_deg)
+    (
+        Point { x: x0, y: y0 },
+        Point { x: x1, y: y1 },
+        Point { x: x2, y: y2 },
+        Point { x: x3, y: y3 },
+    )
+}
+
 pub fn dist_pt_to_pad_copper(px: f64, py: f64, p: Pad) -> f64 {
     if p.shape == .Custom {
         let (lx, ly) = world_to_pad_local(px, py, p.x, p.y, p.rot_deg)
@@ -824,10 +843,11 @@ pub fn dist_pt_to_pad(px: f64, py: f64, p: Pad) -> f64 {
             let (lx, ly) = world_to_pad_local(px, py, p.x, p.y, p.rot_deg)
             match p.custom {
                 .Some(cp) => {
+                    let d_cu = dist_pt_to_custom_copper_local(lx, ly, hw, hh, cp)
                     if cp.clearance == .ConvexHull && cp.hull_pts.len() >= 3 {
-                        dist_pt_to_polygon(lx, ly, cp.hull_pts)
+                        geom_min(dist_pt_to_polygon(lx, ly, cp.hull_pts), d_cu)
                     } else {
-                        dist_pt_to_custom_copper_local(lx, ly, hw, hh, cp)
+                        d_cu
                     }
                 }
                 .None => dist_pt_to_aabb(lx, ly, -hw, -hh, hw, hh)
@@ -842,14 +862,7 @@ pub fn dist_pt_to_pad(px: f64, py: f64, p: Pad) -> f64 {
 
 pub fn dist_aabb_to_pad_copper(min_x: f64, min_y: f64, max_x: f64, max_y: f64, p: Pad) -> f64 {
     if p.shape == .Custom {
-        let (x0, y0) = world_to_pad_local(min_x, min_y, p.x, p.y, p.rot_deg)
-        let (x1, y1) = world_to_pad_local(max_x, min_y, p.x, p.y, p.rot_deg)
-        let (x2, y2) = world_to_pad_local(max_x, max_y, p.x, p.y, p.rot_deg)
-        let (x3, y3) = world_to_pad_local(min_x, max_y, p.x, p.y, p.rot_deg)
-        let q0 = Point { x: x0, y: y0 }
-        let q1 = Point { x: x1, y: y1 }
-        let q2 = Point { x: x2, y: y2 }
-        let q3 = Point { x: x3, y: y3 }
+        let (q0, q1, q2, q3) = aabb_to_pad_local_quad(min_x, min_y, max_x, max_y, p)
         match p.custom {
             .Some(cp) => dist_quad_to_custom_copper_local(q0, q1, q2, q3, p.w * 0.5, p.h * 0.5, cp)
             .None => dist_quad_to_local_aabb(q0, q1, q2, q3, -p.w * 0.5, -p.h * 0.5, p.w * 0.5, p.h * 0.5)
@@ -892,53 +905,26 @@ pub fn dist_aabb_to_pad(min_x: f64, min_y: f64, max_x: f64, max_y: f64, p: Pad) 
                 let ihh = geom_max(0.0, ehh - r)
                 geom_max(0.0, dist_aabb_to_aabb(min_x, min_y, max_x, max_y, p.x - ihw, p.y - ihh, p.x + ihw, p.y + ihh) - r)
             } else {
-                let (x0, y0) = world_to_pad_local(min_x, min_y, p.x, p.y, p.rot_deg)
-                let (x1, y1) = world_to_pad_local(max_x, min_y, p.x, p.y, p.rot_deg)
-                let (x2, y2) = world_to_pad_local(max_x, max_y, p.x, p.y, p.rot_deg)
-                let (x3, y3) = world_to_pad_local(min_x, max_y, p.x, p.y, p.rot_deg)
+                let (q0, q1, q2, q3) = aabb_to_pad_local_quad(min_x, min_y, max_x, max_y, p)
                 let ihw = geom_max(0.0, hw - r)
                 let ihh = geom_max(0.0, hh - r)
-                geom_max(
-                    0.0,
-                    dist_quad_to_local_aabb(
-                        Point { x: x0, y: y0 },
-                        Point { x: x1, y: y1 },
-                        Point { x: x2, y: y2 },
-                        Point { x: x3, y: y3 },
-                        -ihw, -ihh, ihw, ihh,
-                    ) - r,
-                )
+                geom_max(0.0, dist_quad_to_local_aabb(q0, q1, q2, q3, -ihw, -ihh, ihw, ihh) - r)
             }
         }
         .Trapezoid => {
-            let (x0, y0) = world_to_pad_local(min_x, min_y, p.x, p.y, p.rot_deg)
-            let (x1, y1) = world_to_pad_local(max_x, min_y, p.x, p.y, p.rot_deg)
-            let (x2, y2) = world_to_pad_local(max_x, max_y, p.x, p.y, p.rot_deg)
-            let (x3, y3) = world_to_pad_local(min_x, max_y, p.x, p.y, p.rot_deg)
+            let (q0, q1, q2, q3) = aabb_to_pad_local_quad(min_x, min_y, max_x, max_y, p)
             let (c0, c1, c2, c3) = trapezoid_local_corners(p.w, p.h, p.rect_delta_x, p.rect_delta_y)
-            dist_convex_quad_to_convex_quad(
-                Point { x: x0, y: y0 },
-                Point { x: x1, y: y1 },
-                Point { x: x2, y: y2 },
-                Point { x: x3, y: y3 },
-                c0, c1, c2, c3,
-            )
+            dist_convex_quad_to_convex_quad(q0, q1, q2, q3, c0, c1, c2, c3)
         }
         .Custom => {
-            let (x0, y0) = world_to_pad_local(min_x, min_y, p.x, p.y, p.rot_deg)
-            let (x1, y1) = world_to_pad_local(max_x, min_y, p.x, p.y, p.rot_deg)
-            let (x2, y2) = world_to_pad_local(max_x, max_y, p.x, p.y, p.rot_deg)
-            let (x3, y3) = world_to_pad_local(min_x, max_y, p.x, p.y, p.rot_deg)
-            let q0 = Point { x: x0, y: y0 }
-            let q1 = Point { x: x1, y: y1 }
-            let q2 = Point { x: x2, y: y2 }
-            let q3 = Point { x: x3, y: y3 }
+            let (q0, q1, q2, q3) = aabb_to_pad_local_quad(min_x, min_y, max_x, max_y, p)
             match p.custom {
                 .Some(cp) => {
+                    let d_cu = dist_quad_to_custom_copper_local(q0, q1, q2, q3, hw, hh, cp)
                     if cp.clearance == .ConvexHull && cp.hull_pts.len() >= 3 {
-                        dist_quad_to_polygon(q0, q1, q2, q3, cp.hull_pts, true)
+                        geom_min(dist_quad_to_polygon(q0, q1, q2, q3, cp.hull_pts, true), d_cu)
                     } else {
-                        dist_quad_to_custom_copper_local(q0, q1, q2, q3, hw, hh, cp)
+                        d_cu
                     }
                 }
                 .None => dist_quad_to_local_aabb(q0, q1, q2, q3, -hw, -hh, hw, hh)
@@ -950,17 +936,8 @@ pub fn dist_aabb_to_pad(min_x: f64, min_y: f64, max_x: f64, max_y: f64, p: Pad) 
                 let ehh = if q == 1 || q == 3 { hw } else { hh }
                 dist_aabb_to_aabb(min_x, min_y, max_x, max_y, p.x - ehw, p.y - ehh, p.x + ehw, p.y + ehh)
             } else {
-                let (x0, y0) = world_to_pad_local(min_x, min_y, p.x, p.y, p.rot_deg)
-                let (x1, y1) = world_to_pad_local(max_x, min_y, p.x, p.y, p.rot_deg)
-                let (x2, y2) = world_to_pad_local(max_x, max_y, p.x, p.y, p.rot_deg)
-                let (x3, y3) = world_to_pad_local(min_x, max_y, p.x, p.y, p.rot_deg)
-                dist_quad_to_local_aabb(
-                    Point { x: x0, y: y0 },
-                    Point { x: x1, y: y1 },
-                    Point { x: x2, y: y2 },
-                    Point { x: x3, y: y3 },
-                    -hw, -hh, hw, hh,
-                )
+                let (q0, q1, q2, q3) = aabb_to_pad_local_quad(min_x, min_y, max_x, max_y, p)
+                dist_quad_to_local_aabb(q0, q1, q2, q3, -hw, -hh, hw, hh)
             }
         }
     }
@@ -1017,10 +994,11 @@ pub fn dist_seg_to_pad(ax: f64, ay: f64, bx: f64, by: f64, p: Pad) -> f64 {
             let (lbx, lby) = world_to_pad_local(bx, by, p.x, p.y, p.rot_deg)
             match p.custom {
                 .Some(cp) => {
+                    let d_cu = dist_seg_to_custom_copper_local(lax, lay, lbx, lby, hw, hh, cp)
                     if cp.clearance == .ConvexHull && cp.hull_pts.len() >= 3 {
-                        dist_seg_to_polygon(lax, lay, lbx, lby, cp.hull_pts)
+                        geom_min(dist_seg_to_polygon(lax, lay, lbx, lby, cp.hull_pts), d_cu)
                     } else {
-                        dist_seg_to_custom_copper_local(lax, lay, lbx, lby, hw, hh, cp)
+                        d_cu
                     }
                 }
                 .None => dist_seg_to_aabb(lax, lay, lbx, lby, -hw, -hh, hw, hh)
