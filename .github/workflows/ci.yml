@@ -45,7 +45,7 @@ jobs:
 
       - name: Run Blood tests (dev, release, seeded)
         run: |
-          blood test --frozen --timeout='pcbviz.route board combined_unit=60'
+          blood test --frozen --timeout 60
           blood test --release --skip-tag fuzz --frozen
           blood test --tag seeded --seeds 0:64 --frozen
 
@@ -105,7 +105,7 @@ jobs:
 
       - name: Test and build macOS desktop binary
         run: |
-          blood test --frozen --timeout='pcbviz.route board combined_unit=60'
+          blood test --frozen --timeout 60
           blood build pcbviz.main --frozen -o /tmp/pcbviz
 
   deploy:
