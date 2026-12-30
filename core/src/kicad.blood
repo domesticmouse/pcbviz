@@ -1460,7 +1460,7 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
                                     if idx >= MAX_COPPER_LAYERS {
                                         fail ParseError { message: "too many copper layers (maximum 32)", pos: 0 }
                                     }
-                                    if lkind == "power" && idx < MAX_COPPER_LAYERS {
+                                    if lkind == "power" {
                                         power_layer_mask = power_layer_mask | (1u32 << idx.to_u32())
                                     }
                                     copper_layers.push(move lname)
@@ -2606,7 +2606,7 @@ test "copper (arc ...) and graphic gr_arc/fp_arc use shared sagitta-bounded tess
     }
 }
 
-fn synth_n_layer_header(n: u64, last_is_power: bool) -> str {
+priv fn synth_n_layer_header(n: u64, last_is_power: bool) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("(kicad_pcb (version 20260101) (layers (0 \"F.Cu\" signal) ")
     if n > 2 {

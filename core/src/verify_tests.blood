@@ -1203,7 +1203,7 @@ test "fail-first mutation gates: physical DRC and LVS catch copper shorts, clear
     verify.assert_all_break(checks)
 }
 
-fn make_clean_routed_6l() -> (Board, RouterState) {
+priv fn make_clean_routed_6l() -> (Board, RouterState) {
     let pitch = 0.40
     let bw = 12.0 * pitch
     let bh = 10.0 * pitch
@@ -1247,6 +1247,19 @@ fn make_clean_routed_6l() -> (Board, RouterState) {
     (move b, move st)
 }
 
+priv fn inject_6l_bcu_short(mut st: RouterState) {
+    let r1: Vec<u64> = [
+        cidx(st, 5, 2, 3), cidx(st, 5, 3, 3), cidx(st, 5, 4, 3),
+        cidx(st, 5, 5, 4), cidx(st, 5, 6, 3), cidx(st, 5, 7, 3), cidx(st, 5, 8, 3)
+    ]
+    let r2: Vec<u64> = [
+        cidx(st, 5, 2, 5), cidx(st, 5, 3, 5), cidx(st, 5, 4, 5),
+        cidx(st, 5, 5, 4), cidx(st, 5, 6, 5), cidx(st, 5, 7, 5), cidx(st, 5, 8, 5)
+    ]
+    set_net_route(mut st, 1, move r1)
+    set_net_route(mut st, 2, move r2)
+}
+
 test "fail-first mutation gates: physical DRC and LVS catch 6-layer B.Cu (bit 5) shorts and opens" {
     let (base_b, base_st) = make_clean_routed_6l()
     assert base_st.layers == 6
@@ -1262,16 +1275,7 @@ test "fail-first mutation gates: physical DRC and LVS catch 6-layer B.Cu (bit 5)
     ) { mut t, mut _reach =>
         let _ = t.pick(2)
         let (b, st) = make_clean_routed_6l()
-        let r1: Vec<u64> = [
-            cidx(st, 5, 2, 3), cidx(st, 5, 3, 3), cidx(st, 5, 4, 3),
-            cidx(st, 5, 5, 4), cidx(st, 5, 6, 3), cidx(st, 5, 7, 3), cidx(st, 5, 8, 3)
-        ]
-        let r2: Vec<u64> = [
-            cidx(st, 5, 2, 5), cidx(st, 5, 3, 5), cidx(st, 5, 4, 5),
-            cidx(st, 5, 5, 4), cidx(st, 5, 6, 5), cidx(st, 5, 7, 5), cidx(st, 5, 8, 5)
-        ]
-        set_net_route(mut st, 1, move r1)
-        set_net_route(mut st, 2, move r2)
+        inject_6l_bcu_short(mut st)
         st.overuse_cells = 0
         check_physical_drc(b, st)
     }
@@ -1288,16 +1292,7 @@ test "fail-first mutation gates: physical DRC and LVS catch 6-layer B.Cu (bit 5)
     ) { mut t, mut _reach =>
         let _ = t.pick(2)
         let (b, st) = make_clean_routed_6l()
-        let r1: Vec<u64> = [
-            cidx(st, 5, 2, 3), cidx(st, 5, 3, 3), cidx(st, 5, 4, 3),
-            cidx(st, 5, 5, 4), cidx(st, 5, 6, 3), cidx(st, 5, 7, 3), cidx(st, 5, 8, 3)
-        ]
-        let r2: Vec<u64> = [
-            cidx(st, 5, 2, 5), cidx(st, 5, 3, 5), cidx(st, 5, 4, 5),
-            cidx(st, 5, 5, 4), cidx(st, 5, 6, 5), cidx(st, 5, 7, 5), cidx(st, 5, 8, 5)
-        ]
-        set_net_route(mut st, 1, move r1)
-        set_net_route(mut st, 2, move r2)
+        inject_6l_bcu_short(mut st)
         check_lvs_connectivity(b, st, true)
     }
     checks.push(verify.breaks(

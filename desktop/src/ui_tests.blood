@@ -331,7 +331,7 @@ test "real KiCad fixtures render silkscreen, user layers, and Front/Back face pr
     }
 }
 
-fn synth_multilayer_pcb_src(n: u64) -> str {
+priv fn synth_multilayer_pcb_src(n: u64) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("(kicad_pcb (version 20260101) (layers (0 \"F.Cu\" signal) ")
     if n > 2 {

@@ -1140,14 +1140,14 @@ test "copper plane fills render zone outlines before pour, poured copper after s
     assert_viewport_lints_clean(move app, 1280.0, 820.0)
 }
 
-fn color_eq(a: ui.Color, b: ui.Color) -> bool {
+priv fn color_eq(a: ui.Color, b: ui.Color) -> bool {
     abs_f32(a.r - b.r) < 0.002
         && abs_f32(a.g - b.g) < 0.002
         && abs_f32(a.b - b.b) < 0.002
         && abs_f32(a.a - b.a) < 0.002
 }
 
-fn has_tri_with_color(tris: Vec<ui.engine.TriInst>, col: ui.Color) -> bool {
+priv fn has_tri_with_color(tris: Vec<ui.engine.TriInst>, col: ui.Color) -> bool {
     let ref_ink = ui.engine.tri_inst(0.0, 0.0, 1.0, 0.0, 0.0, 1.0, col, col, col, 1.0, ui.engine.NO_CLIP, 0u32).ink_a
     for t in tris {
         if std.simd.boolx4.all(t.ink_a == ref_ink) {

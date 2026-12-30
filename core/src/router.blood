@@ -2277,7 +2277,7 @@ test "RouterPhase.Idle lifecycle, step_micro budget=0/N, and step_net transition
     assert pf_c.total_expansions > exp_before_net
 }
 
-fn build_n_layer_route_pour_pcb(n: u64) -> str {
+priv fn build_n_layer_route_pour_pcb(n: u64) -> str {
     let hdr = synth_n_layer_header(n, false)
     """
 $hdr

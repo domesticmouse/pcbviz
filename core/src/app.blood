@@ -486,7 +486,7 @@ fn draw_graphic_layer(
     }
 }
 
-fn inner_layer_palette_color(inner_idx: u64, alpha: f32) -> ui.Color {
+priv fn inner_layer_palette_color(inner_idx: u64, alpha: f32) -> ui.Color {
     match inner_idx % 8 {
         0 => ui.Color.srgb(46, 204, 113, alpha)   // Green
         1 => ui.Color.srgb(241, 196, 15, alpha)   // Amber/Gold
@@ -1444,7 +1444,7 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         Msg.TogglePlanes => s.show_planes = !s.show_planes
         Msg.SetLayerPreset(preset) => apply_layer_preset(mut s, preset)
         Msg.ToggleCopperLayer(layer_idx) => {
-            if layer_idx < 32u32 {
+            if layer_idx < MAX_COPPER_LAYERS.to_u32() {
                 let bit = 1u32 << layer_idx
                 s.layers.copper_mask = s.layers.copper_mask ^ bit
                 s.layer_preset = .None
