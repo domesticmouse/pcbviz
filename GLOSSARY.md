@@ -5,8 +5,16 @@ Interactive PCB autorouting visualization and experimentation across multiple ro
 ## Language
 
 **Board**:
-A loaded printed circuit board design containing copper layers, pads, board outlines, **Keepout Zones**, **Board Cutouts**, **Design Rules**, reference copper, and electrical **Nets**.
+A loaded printed circuit board design containing copper layers, pads, **Non-Plated Through-Holes**, **Board Outlines**, **Keepout Zones**, **Board Cutouts**, **Design Rules**, reference copper, and electrical **Nets**.
 _Avoid_: Fixture, PCB file (use those only for the serialized source file on disk)
+
+**Through-Hole Pad (PTH)**:
+A plated copper pad on a **Board** with a conductive drilled barrel spanning all copper layers, participating in electrical **Nets** and subject to both copper clearance and hole-to-copper clearance rules.
+_Avoid_: Mounting hole, NPTH, via
+
+**Non-Plated Through-Hole (NPTH)**:
+An unplated mechanical drill hole on a **Board** (such as a mounting or alignment hole) with no copper plating and no electrical **Net**, enforcing hole-to-copper clearance across all copper layers.
+_Avoid_: Pad, plated hole, cutout
 
 **Design Rules**:
 The board-wide manufacturing constraints (minimum clearances, track width, via dimensions, hole clearances, and copper-to-edge clearance) and **Net Class** assignments that govern valid copper geometry on a **Board**, loaded from a sibling `.kicad_pro` project file or defaulted when absent.
