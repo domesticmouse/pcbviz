@@ -1,0 +1,27 @@
+--- a/host.js
++++ b/host.js
+@@ -1203,12 +1203,12 @@
+ 
+   // Reuses the same timestamp for the preceding `EV.move` and `EV.scroll` so `route_event_tick`
+   // never injects a `Tick` between them; an unconsumed scroll leaves `FrameBuffers` untouched.
+-  function dispatchScroll(movePt, sx, sy) {
++  function dispatchScroll(movePt, sx, sy, mods = 0) {
+     const now = movePt ? performance.now() : lastStepNow
+     if (movePt && !send(ev.move, 0, movePt[0], movePt[1], now)) return false
+     if (tornDown || ui.dead) return false
+     const before = !captureScroll && lastFrame ? frameDigest(lastFrame) : null
+-    const after = send(ev.scroll, 0, sx, sy, now)
++    const after = send(ev.scroll, mods, sx, sy, now)
+     if (!after) return false
+     return captureScroll || (before !== null && frameDigest(after) !== before)
+   }
+@@ -1353,7 +1353,8 @@
+       const sx = clampI32(dx * 16)
+       const sy = clampI32(dy * 16)
+       if ((dx === 0 && dy === 0) || (sx === 0 && sy === 0)) return
+-      if (dispatchScroll(readPoint(e), sx, sy)) e.preventDefault()
++      const mods = (e.shiftKey ? 2 : 0) | (e.altKey ? 4 : 0)
++      if (dispatchScroll(readPoint(e), sx, sy, mods)) e.preventDefault()
+     }, { passive: false })
+     const isRootTarget = node => !node || node === window || node === document
+       || (document.body != null && node === document.body)

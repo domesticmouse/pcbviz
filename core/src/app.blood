@@ -126,7 +126,6 @@ pub enum Msg {
     ToggleCopperLayer(u32)
     ToggleGraphicLayer(GraphicLayer)
     ToggleEdgeCuts
-    ToggleFlipX
     ZoomIn
     ZoomOut
     ZoomFit
@@ -319,7 +318,6 @@ fn format_f64_1(v: f64) -> str {
 }
 
 fn apply_layer_preset(mut s: AppState, preset: LayerPreset) {
-    let flip = s.layers.flip_x
     s.layers = match preset {
         .All => LayerVisibility {
             copper_mask: s.board.all_copper_mask()
@@ -332,7 +330,7 @@ fn apply_layer_preset(mut s: AppState, preset: LayerPreset) {
             user_dwgs: true
             user_cmts: true
             edge_cuts: true
-            flip_x: flip
+            flip_x: false
         }
         .Front => LayerVisibility {
             copper_mask: s.board.front_copper_mask()
@@ -345,7 +343,7 @@ fn apply_layer_preset(mut s: AppState, preset: LayerPreset) {
             user_dwgs: false
             user_cmts: false
             edge_cuts: true
-            flip_x: flip
+            flip_x: false
         }
         .Back => LayerVisibility {
             copper_mask: s.board.back_copper_mask()
@@ -358,7 +356,7 @@ fn apply_layer_preset(mut s: AppState, preset: LayerPreset) {
             user_dwgs: false
             user_cmts: false
             edge_cuts: true
-            flip_x: flip
+            flip_x: true
         }
     }
     s.layer_preset = .Some(preset)
@@ -1176,7 +1174,6 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
                     v.button_styled("lp_all", "All", if s.layer_preset == .Some(.All) { active_btn_st } else { btn_st }, Msg.SetLayerPreset(.All))
                     v.button_styled("lp_front", "Front", if s.layer_preset == .Some(.Front) { active_btn_st } else { btn_st }, Msg.SetLayerPreset(.Front))
                     v.button_styled("lp_back", "Back", if s.layer_preset == .Some(.Back) { active_btn_st } else { btn_st }, Msg.SetLayerPreset(.Back))
-                    v.button_styled("lp_flip", "Flip", if s.layers.flip_x { active_btn_st } else { btn_st }, Msg.ToggleFlipX)
                 }
                 v.row("layer_cu_row", ui.Box { gap: 4.0 }) { mut v =>
                     let n_cu = s.board.copper_layers.len()
@@ -1224,8 +1221,14 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
         }
         v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
             match ev.kind {
-                .Wheel { dy, .. } => {
-                    if dy != 0.0 && dy.is_finite() {
+                .Wheel { dx, dy, .. } => {
+                    if ev.mods.shift {
+                        if dx.is_finite() && dy.is_finite() && (dx != 0.0 || dy != 0.0) {
+                            .Send(Msg.Pan(-dx, -dy))
+                        } else {
+                            .Pass
+                        }
+                    } else if dy != 0.0 && dy.is_finite() {
                         .Send(Msg.ZoomAt { mx: ev.x, my: ev.y, cw: ev.rect.w, ch: ev.rect.h, dy })
                     } else {
                         .Pass
@@ -1340,7 +1343,6 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.layers.edge_cuts = !s.layers.edge_cuts
             s.layer_preset = .None
         }
-        Msg.ToggleFlipX => s.layers.flip_x = !s.layers.flip_x
         Msg.ZoomIn => {
             let old_zoom = s.zoom
             let next_zoom = old_zoom * 1.25

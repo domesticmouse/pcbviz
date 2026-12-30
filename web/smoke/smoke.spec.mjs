@@ -621,6 +621,30 @@ test('mouse drag pans the PCB 1:1 and scroll wheel zooms anchored on the canvas'
     })
     .toBeLessThanOrEqual(16)
 
+  const beforeShiftPan = await measureBoardPixelBounds(page)
+
+  // Shift + two-finger scroll over the PCB canvas pans X and Y without zooming.
+  await page.keyboard.down('Shift')
+  await page.mouse.wheel(-60, 40)
+  await page.keyboard.up('Shift')
+
+  await expect
+    .poll(async () => {
+      const b = await measureBoardPixelBounds(page)
+      return b ? Math.round(b.minX - beforeShiftPan.minX) : 0
+    })
+    .toBeGreaterThanOrEqual(45)
+
+  const afterShiftPan = await measureBoardPixelBounds(page)
+  expect(Math.abs((afterShiftPan.minX - beforeShiftPan.minX) - 60)).toBeLessThanOrEqual(12)
+  expect(Math.abs((afterShiftPan.minY - beforeShiftPan.minY) - (-40))).toBeLessThanOrEqual(12)
+  expect(Math.abs(afterShiftPan.w - beforeShiftPan.w)).toBeLessThanOrEqual(12)
+
+  // Front and Back presets exist without a separate Flip button.
+  await expect(accessButton(page, 'Front')).toBeAttached()
+  await expect(accessButton(page, 'Back')).toBeAttached()
+  await expect(accessButton(page, 'Flip')).toHaveCount(0)
+
   // Fit resets pan and zoom cleanly.
   await clickAccessButton(page, 'Fit')
   await expect
