@@ -90,20 +90,22 @@
  const posFinite = v => Number.isFinite(v) && v > 0 ? v : 0
  const clampI32 = v => v > 0x7fffffff ? 0x7fffffff : v < -0x80000000 ? -0x80000000 : (Math.round(v) || 0)
  const isInputElement = node => !!node && (typeof HTMLInputElement !== 'undefined' ? node instanceof HTMLInputElement : node.tagName === 'INPUT')
-@@ -871,6 +954,9 @@
-   let scale = 1, serial = 0, sendSeq = 0, raf = 0, timer = 0, pointer = null, pointerCaptured = false
-   let detachWindowPointer = null, observer = null, sync = null, tornDown = false
-   let lastInputWasPointer = false, lastFrame = null, lastStepNow = 0
+@@ -966,6 +1049,9 @@
+   let lastInputWasPointer = false, bloodPointerMode = false
+   let blurredSinceInput = false, syncKeyModeOnFocus = false
+   let lastFrame = null, lastStepNow = 0
 +  const boardCache = new Map()
 +  let boardReqSeq = 0, activeBoardIdx = -1, activeBoardController = null
 +  let initialBoardLoaded = false, lastInitialBoardIdx = -1
    let showShapes = el('back-toggle')?.checked !== false, showLabels = el('labels-toggle')?.checked !== false, lastInterleaved = false
    function applyShapesVis() {
      const vis = showShapes ? 'visible' : 'hidden'
-@@ -938,9 +1024,116 @@
+@@ -1031,11 +1117,118 @@
+         surface.releasePointerCapture(id)
+       }
      } catch {}
-   }
- 
++  }
++
 +  function abortBoardFetch() {
 +    boardReqSeq++
 +    if (activeBoardController) {
@@ -200,8 +202,8 @@
 +      }
 +      send()
 +    })
-+  }
-+
+   }
+ 
 +  function pollPendingBoard() {
 +    if (tornDown || ui.dead) return
 +    const idx = ui.takePendingBoard?.() ?? -1
@@ -217,7 +219,7 @@
      lastFrame = null
      lastInterleaved = false
      releasePointer()
-@@ -955,12 +1148,11 @@
+@@ -1050,12 +1243,11 @@
      try { ui?.close() } catch {}
    }
  
@@ -233,7 +235,7 @@
    }
  
    function send(type = 0, mods = 0, a = 0, b = 0, now = performance.now()) {
-@@ -999,7 +1191,8 @@
+@@ -1111,7 +1303,8 @@
        const waitMs = clampTimeoutMs(frame.wakeup.deadline - performance.now())
        timer = setTimeout(() => { timer = 0; send() }, waitMs)
      }
@@ -243,7 +245,7 @@
    }
  
    function repaintIfInterleaved() {
-@@ -1258,13 +1451,24 @@
+@@ -1398,13 +1591,24 @@
    }
  }
  
