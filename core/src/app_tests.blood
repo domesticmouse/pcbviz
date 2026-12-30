@@ -901,7 +901,17 @@ test "headless ui.Scene dispatches canvas mouse drag pan and wheel zoom without 
     assert abs_f32(app.state.pan_x - 80.0) < 0.1
     assert abs_f32(app.state.pan_y - 10.0) < 0.1
 
-    // Scrolling over the left sidebar (x = 120 < 290) must NOT zoom the PCB
+    // Shift + two-finger scroll over PCB canvas pans X and Y without zooming
+    let shift_mods = ui.engine.mac_mod_bits(ui.Mods { shift: true })
+    let _ = ui.engine.dispatch_host_event(
+        ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: shift_mods, a: 45 * 16, b: -30 * 16, t_ns: 7_500_000u64 },
+        mut scene, mut app,
+    )
+    assert abs_f32(app.state.zoom - 1.0) < 0.005
+    assert abs_f32(app.state.pan_x - 125.0) < 0.1
+    assert abs_f32(app.state.pan_y - (-20.0)) < 0.1
+
+    // Scrolling (plain or with Shift) over the left sidebar (x = 120 < 290) must NOT zoom or pan the PCB
     let _ = ui.engine.dispatch_host_event(
         ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: 120 * 16, b: 300 * 16, t_ns: 8_000_000u64 },
         mut scene, mut app,
@@ -910,7 +920,13 @@ test "headless ui.Scene dispatches canvas mouse drag pan and wheel zoom without 
         ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0u32, a: 0, b: 100 * 16, t_ns: 8_000_000u64 },
         mut scene, mut app,
     )
+    let _ = ui.engine.dispatch_host_event(
+        ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: shift_mods, a: 50 * 16, b: 50 * 16, t_ns: 8_500_000u64 },
+        mut scene, mut app,
+    )
     assert abs_f32(app.state.zoom - 1.0) < 0.005
+    assert abs_f32(app.state.pan_x - 125.0) < 0.1
+    assert abs_f32(app.state.pan_y - (-20.0)) < 0.1
 }
 
 fn multilayer_with_graphics_pcb() -> str {
@@ -948,7 +964,7 @@ fn multilayer_with_graphics_pcb() -> str {
 """
 }
 
-test "layer presets (All, Front, Back), individual toggles, and Flip preserve winding" {
+test "layer presets (All, Front, Back) flip on Back, preserve winding, and support individual toggles" {
     let app = loaded_paused_app(multilayer_with_graphics_pcb(), .PathFinder)
     let cmds = ui.Cmds.new<Msg>()
     app.show_ref_tracks = true
@@ -958,6 +974,7 @@ test "layer presets (All, Front, Back), individual toggles, and Flip preserve wi
     assert app.board.front_copper_mask() == 1u32
     assert app.board.back_copper_mask() == 8u32
     assert app.layer_preset == .Some(.All)
+    assert !app.layers.flip_x
 
     let tris_all = build_board_tris(app, 800.0, 600.0)
     assert tris_all.len() > 40
@@ -965,7 +982,7 @@ test "layer presets (All, Front, Back), individual toggles, and Flip preserve wi
         assert tri_signed_area2(t) > 0.0
     }
 
-    // Front preset: only F.Cu + F.SilkS + Edge.Cuts
+    // Front preset: only F.Cu + F.SilkS + Edge.Cuts, unflipped
     handle_msg(mut app, Msg.SetLayerPreset(.Front), mut cmds)
     assert app.layer_preset == .Some(.Front)
     assert app.layers.copper_mask == 1u32
@@ -974,34 +991,44 @@ test "layer presets (All, Front, Back), individual toggles, and Flip preserve wi
     assert !app.layers.user_dwgs
     assert !app.layers.user_cmts
     assert app.layers.edge_cuts
+    assert !app.layers.flip_x
     let tris_front = build_board_tris(app, 800.0, 600.0)
     assert tris_front.len() < tris_all.len()
     assert tris_front.len() > 10
 
-    // Back preset: only B.Cu (bit 3) + B.SilkS + Edge.Cuts
+    // Back preset: only B.Cu (bit 3) + B.SilkS + Edge.Cuts, flipped X, preserving positive winding
     handle_msg(mut app, Msg.SetLayerPreset(.Back), mut cmds)
     assert app.layer_preset == .Some(.Back)
     assert app.layers.copper_mask == 8u32
     assert !app.layers.f_silk
     assert app.layers.b_silk
-    assert !app.layers.flip_x
+    assert app.layers.flip_x
     let tris_back = build_board_tris(app, 800.0, 600.0)
     assert tris_back.len() < tris_all.len()
     assert tris_back.len() > 10
-
-    // Flip toggle preserves positive winding on all triangles and survives preset changes
-    handle_msg(mut app, Msg.ToggleFlipX, mut cmds)
-    assert app.layers.flip_x
-    let tris_back_flipped = build_board_tris(app, 800.0, 600.0)
-    assert tris_back_flipped.len() == tris_back.len()
-    for t in tris_back_flipped {
+    for t in tris_back {
         assert tri_signed_area2(t) > 0.0
     }
 
-    handle_msg(mut app, Msg.SetLayerPreset(.All), mut cmds)
+    // Individual layer toggle while on Back clears preset but preserves flipped view
+    handle_msg(mut app, Msg.ToggleGraphicLayer(.BFab), mut cmds)
+    assert app.layer_preset == .None
+    assert app.layers.b_fab
     assert app.layers.flip_x
-    let tris_all_flipped = build_board_tris(app, 800.0, 600.0)
-    for t in tris_all_flipped {
+
+    // Clicking Front flips back to unflipped front view
+    handle_msg(mut app, Msg.SetLayerPreset(.Front), mut cmds)
+    assert app.layer_preset == .Some(.Front)
+    assert !app.layers.flip_x
+
+    // Back -> All also returns to unflipped All view
+    handle_msg(mut app, Msg.SetLayerPreset(.Back), mut cmds)
+    assert app.layers.flip_x
+    handle_msg(mut app, Msg.SetLayerPreset(.All), mut cmds)
+    assert app.layer_preset == .Some(.All)
+    assert !app.layers.flip_x
+    let tris_all_reset = build_board_tris(app, 800.0, 600.0)
+    for t in tris_all_reset {
         assert tri_signed_area2(t) > 0.0
     }
 
@@ -1010,7 +1037,7 @@ test "layer presets (All, Front, Back), individual toggles, and Flip preserve wi
     assert app.layer_preset == .None
     assert app.layers.f_fab
     let tris_with_ffab = build_board_tris(app, 800.0, 600.0)
-    assert tris_with_ffab.len() > tris_all_flipped.len()
+    assert tris_with_ffab.len() > tris_all_reset.len()
 
     handle_msg(mut app, Msg.ToggleEdgeCuts, mut cmds)
     assert !app.layers.edge_cuts
@@ -1024,10 +1051,10 @@ test "layer presets (All, Front, Back), individual toggles, and Flip preserve wi
     let sgen = solve_app.tick_gen
     let _ = scmds.pop()
     handle_msg(mut solve_app, Msg.SetLayerPreset(.Front), mut scmds)
+    handle_msg(mut solve_app, Msg.SetLayerPreset(.Back), mut scmds)
     handle_msg(mut solve_app, Msg.ToggleCopperLayer(1u32), mut scmds)
     handle_msg(mut solve_app, Msg.ToggleGraphicLayer(.BSilkS), mut scmds)
     handle_msg(mut solve_app, Msg.ToggleEdgeCuts, mut scmds)
-    handle_msg(mut solve_app, Msg.ToggleFlipX, mut scmds)
     assert solve_app.run_mode == .SolvingAll { spent: 0 }
     assert solve_app.tick_gen == sgen
     assert scmds.len() == 0
