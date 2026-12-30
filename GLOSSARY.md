@@ -5,7 +5,7 @@ Interactive PCB autorouting visualization and experimentation across multiple ro
 ## Language
 
 **Board**:
-A loaded printed circuit board design containing copper layers, pads, **Non-Plated Through-Holes**, **Board Outlines**, **Keepout Zones**, **Board Cutouts**, **Design Rules**, reference copper, and electrical **Nets**.
+A loaded printed circuit board design containing copper layers, pads, **Non-Plated Through-Holes**, **Board Outlines**, **Keepout Zones**, **Board Cutouts**, **Copper Zones**, **Design Rules**, reference copper, and electrical **Nets**.
 _Avoid_: Fixture, PCB file (use those only for the serialized source file on disk)
 
 **Through-Hole Pad (PTH)**:
@@ -27,6 +27,14 @@ _Avoid_: Net group, wire class
 **Keepout Zone**:
 A polygonal rule area on one or more copper layers of a **Board** that independently forbids autorouted tracks, through-hole vias, and/or copper pours, tested against copper bodies at zero extra clearance.
 _Avoid_: Keepout rect, bounding box, cutout
+
+**Copper Zone**:
+A polygonal filled-copper area on one or more copper layers of a **Board** (defined at board or footprint scope) assigned to a **Net**, dynamically poured around foreign copper, **Board Outlines**, **Board Cutouts**, and **Keepout Zones** subject to priority, minimum copper thickness, pad thermal-relief rules, and **Copper Island** removal.
+_Avoid_: Ground plane only, polygon pour, zone rect
+
+**Copper Island**:
+A contiguous poured region of a **Copper Zone** that has no electrical connection to any same-**Net** pad, track, or via, retained or pruned according to the zone's island removal mode and minimum area threshold.
+_Avoid_: Dead copper only, orphan pour, floating net
 
 **Board Outline**:
 One or more closed exterior loops on a **Board**'s `Edge.Cuts` layer defining the physical substrate boundary within which all copper must lie.
