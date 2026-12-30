@@ -193,6 +193,9 @@ fn empty_board(name: str) -> Board {
         pads: []
         edge_lines: []
         edge_circles: []
+        outlines: []
+        cutouts: []
+        warnings: []
         keepouts: []
         zones: []
         ref_tracks: []
@@ -317,7 +320,11 @@ pub fn apply_board_source_with_pro(
     s.pan_x = 0.0
     s.pan_y = 0.0
     s.drag_last = .None
-    s.status_msg = "Loaded $bname (${s.board.pads.len()} pads)"
+    if s.board.warnings.len() > 0 {
+        s.status_msg = "Loaded $bname (${s.board.pads.len()} pads) — warning: ${s.board.warnings[0]}"
+    } else {
+        s.status_msg = "Loaded $bname (${s.board.pads.len()} pads)"
+    }
     if s.auto_play_on_load {
         s.auto_play_on_load = false
         if s.router.phase != .Done && s.router.phase != .Failed {
@@ -705,7 +712,17 @@ fn push_via(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, outer_r: f32, dri
 }
 
 fn estimate_board_tris(s: AppState) -> u64 {
-    let est: u64 = 4
+    let est: u64 = 2
+    if s.board.outlines.len() > 0 {
+        for ol in s.board.outlines {
+            est += ol.tris.len()
+        }
+        for cut in s.board.cutouts {
+            est += cut.tris.len()
+        }
+    } else {
+        est += 2
+    }
     if s.show_planes {
         if s.router.pour_rects.len() > 0 {
             est += s.router.pour_rects.len() * 2
@@ -802,16 +819,31 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
     let ox = cw * 0.5 + s.pan_x - cx_world * scale
     let oy = ch * 0.5 + s.pan_y - cy_world * scale
 
-    // Board substrate backdrop
-    let bx0 = ox + s.board.bounds.min_x.to_f32() * scale
-    let by0 = oy + s.board.bounds.min_y.to_f32() * scale
-    push_rect(mut out, bx0, by0, bw * scale, bh * scale, ui.Color.srgb(24, 34, 30, 1.0))
+    let flip_x = s.layers.flip_x
+    let active_cu_mask = s.layers.copper_mask & s.board.all_copper_mask()
+
+    // Board substrate backdrop (triangulated Board Outlines with Board Cutouts painted in canvas bg on top;
+    // falls back to Board.bounds AABB only when no closed outer outline loop exists)
+    let substrate_col = ui.Color.srgb(24, 34, 30, 1.0)
+    if s.board.outlines.len() > 0 {
+        for ol in s.board.outlines {
+            for tri in ol.tris {
+                push_world_tri(mut out, tri.ax, tri.ay, tri.bx, tri.by, tri.cx, tri.cy, ox, oy, cx_world, scale, flip_x, substrate_col)
+            }
+        }
+        for cut in s.board.cutouts {
+            for tri in cut.tris {
+                push_world_tri(mut out, tri.ax, tri.ay, tri.bx, tri.by, tri.cx, tri.cy, ox, oy, cx_world, scale, flip_x, bg)
+            }
+        }
+    } else {
+        let bx0 = ox + s.board.bounds.min_x.to_f32() * scale
+        let by0 = oy + s.board.bounds.min_y.to_f32() * scale
+        push_rect(mut out, bx0, by0, bw * scale, bh * scale, substrate_col)
+    }
 
     let cell_px = s.router.pitch.to_f32() * scale
     let cell_draw = if cell_px > 1.5 { cell_px - 0.5 } else { cell_px }
-
-    let flip_x = s.layers.flip_x
-    let active_cu_mask = s.layers.copper_mask & s.board.all_copper_mask()
 
     // 0b. Ground & power plane fills (poured copper rects after routing, or configured zone outlines while routing)
     if s.show_planes && active_cu_mask != 0u32 && s.board.zones.len() > 0 {
@@ -863,12 +895,14 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
 
     // 1. Keepout zones (pre-triangulated in world space on board load)
     let ko_col = ui.Color.srgb(190, 50, 90, 0.25)
+    let via_only_ko_col = ui.Color.srgb(217, 119, 6, 0.22)
     for ko in s.board.keepouts {
         if (ko.layer_mask & active_cu_mask) == 0u32 {
             continue
         }
+        let col = if !ko.blocks_tracks && !ko.blocks_pour && ko.blocks_vias { via_only_ko_col } else { ko_col }
         for tri in ko.tris {
-            push_world_tri(mut out, tri.ax, tri.ay, tri.bx, tri.by, tri.cx, tri.cy, ox, oy, cx_world, scale, flip_x, ko_col)
+            push_world_tri(mut out, tri.ax, tri.ay, tri.bx, tri.by, tri.cx, tri.cy, ox, oy, cx_world, scale, flip_x, col)
         }
     }
 

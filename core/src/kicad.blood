@@ -55,6 +55,7 @@ pub struct Pad {
     pub net_id: u64
     pub is_thru: bool
     pub layer_mask: u32
+    pub edge_exempt: bool
 }
 
 @derive(Copy, Show)
@@ -73,12 +74,21 @@ pub struct EdgeCircle {
 }
 
 @derive(Show)
+pub struct BoardLoop {
+    pub pts: Vec<Point>
+    pub bounds: Bounds
+    pub tris: Vec<Tri2D>
+    pub circle: Option<EdgeCircle>
+}
+
+@derive(Show)
 pub struct Keepout {
     pub pts: Vec<Point>
     pub bounds: Bounds
     pub tris: Vec<Tri2D>
     pub layer_mask: u32
     pub blocks_tracks: bool
+    pub blocks_vias: bool
     pub blocks_pour: bool
 }
 
@@ -201,6 +211,9 @@ pub struct Board {
     pub pads: Vec<Pad>
     pub edge_lines: Vec<EdgeLine>
     pub edge_circles: Vec<EdgeCircle>
+    pub outlines: Vec<BoardLoop>
+    pub cutouts: Vec<BoardLoop>
+    pub warnings: Vec<str>
     pub keepouts: Vec<Keepout>
     pub zones: Vec<CopperZone>
     pub ref_tracks: Vec<TrackSeg>
@@ -460,11 +473,17 @@ fn triangulate_polygon(pts: Vec<Point>, bounds: Bounds) -> Vec<Tri2D> {
     tris
 }
 
-priv fn keepout_from_polygon_rules(
+@derive(Copy, Eq, Show)
+pub struct KeepoutRules {
+    pub blocks_tracks: bool
+    pub blocks_vias: bool
+    pub blocks_pour: bool
+}
+
+pub fn Keepout.from_polygon_rules(
     move pts: Vec<Point>,
     layer_mask: u32,
-    blocks_tracks: bool,
-    blocks_pour: bool,
+    rules: KeepoutRules,
 ) -> Option<Keepout> {
     if pts.len() < 3 {
         return .None
@@ -497,13 +516,18 @@ priv fn keepout_from_polygon_rules(
         bounds
         tris: move tris
         layer_mask
-        blocks_tracks
-        blocks_pour
+        blocks_tracks: rules.blocks_tracks
+        blocks_vias: rules.blocks_vias
+        blocks_pour: rules.blocks_pour
     })
 }
 
 pub fn Keepout.from_polygon(move pts: Vec<Point>, layer_mask: u32) -> Option<Keepout> {
-    keepout_from_polygon_rules(move pts, layer_mask, true, true)
+    Keepout.from_polygon_rules(
+        move pts,
+        layer_mask,
+        KeepoutRules { blocks_tracks: true, blocks_vias: true, blocks_pour: true },
+    )
 }
 
 pub fn Keepout.from_rect(min_x: f64, min_y: f64, max_x: f64, max_y: f64, layer_mask: u32) -> Keepout {
@@ -521,6 +545,7 @@ pub fn Keepout.from_rect(min_x: f64, min_y: f64, max_x: f64, max_y: f64, layer_m
         tris: move tris
         layer_mask
         blocks_tracks: true
+        blocks_vias: true
         blocks_pour: true
     }
 }
@@ -1151,6 +1176,7 @@ fn polygon_bounds(pts: Vec<Point>) -> Option<Bounds> {
 fn parse_keepout_zone(xs: Vec<SExpr>, copper_layers: Vec<str>, mut keepouts: Vec<Keepout>) -> bool fails { ParseError } {
     let has_keepout = false
     let blocks_tracks = false
+    let blocks_vias = false
     let blocks_pour = false
     for child in xs {
         if child.is_tag("keepout") {
@@ -1158,6 +1184,7 @@ fn parse_keepout_zone(xs: Vec<SExpr>, copper_layers: Vec<str>, mut keepouts: Vec
             match child {
                 .List(ks) => {
                     let saw_tracks = false
+                    let saw_vias = false
                     let saw_pour = false
                     for kc in ks {
                         if kc.is_tag("tracks") {
@@ -1167,6 +1194,17 @@ fn parse_keepout_zone(xs: Vec<SExpr>, copper_layers: Vec<str>, mut keepouts: Vec
                                     let val = atom_at(ts, 1) ?? ""
                                     if val == "not_allowed" {
                                         blocks_tracks = true
+                                    }
+                                }
+                                .Atom(_) => {}
+                            }
+                        } else if kc.is_tag("vias") {
+                            saw_vias = true
+                            match kc {
+                                .List(ts) => {
+                                    let val = atom_at(ts, 1) ?? ""
+                                    if val == "not_allowed" {
+                                        blocks_vias = true
                                     }
                                 }
                                 .Atom(_) => {}
@@ -1187,6 +1225,9 @@ fn parse_keepout_zone(xs: Vec<SExpr>, copper_layers: Vec<str>, mut keepouts: Vec
                     if !saw_tracks {
                         blocks_tracks = true
                     }
+                    if !saw_vias {
+                        blocks_vias = blocks_tracks
+                    }
                     if !saw_pour {
                         blocks_pour = blocks_tracks
                     }
@@ -1198,7 +1239,7 @@ fn parse_keepout_zone(xs: Vec<SExpr>, copper_layers: Vec<str>, mut keepouts: Vec
     if !has_keepout {
         return false
     }
-    if !blocks_tracks && !blocks_pour {
+    if !blocks_tracks && !blocks_vias && !blocks_pour {
         return true
     }
     let lmask = parse_zone_layer_mask(xs, copper_layers)
@@ -1209,7 +1250,11 @@ fn parse_keepout_zone(xs: Vec<SExpr>, copper_layers: Vec<str>, mut keepouts: Vec
                 .List(pitems) => {
                     let poly_pts = parse_pts_from_container(pitems, "keepout")?
                     if poly_pts.len() >= 3 {
-                        match keepout_from_polygon_rules(move poly_pts, mask, blocks_tracks, blocks_pour) {
+                        match Keepout.from_polygon_rules(
+                            move poly_pts,
+                            mask,
+                            KeepoutRules { blocks_tracks, blocks_vias, blocks_pour },
+                        ) {
                             .Some(ko) => keepouts.push(move ko)
                             .None => fail ParseError { message: "non-finite keepout polygon bounds", pos: 0 }
                         }
@@ -1415,6 +1460,310 @@ fn resolve_net_id(mut tbl: NetTable, items: Vec<SExpr>) -> u64 {
     0
 }
 
+priv const EDGE_CHAIN_TOL_MM: f64 = 0.05
+
+priv fn pt_dist(a: Point, b: Point) -> f64 {
+    std.f64.hypot(a.x - b.x, a.y - b.y)
+}
+
+priv fn tessellate_circle_pts(cx: f64, cy: f64, r: f64) -> Vec<Point> {
+    if !cx.is_finite() || !cy.is_finite() || !r.is_finite() || !(r > 1e-6) {
+        return []
+    }
+    let cos_half = 1.0 - ARC_SAGITTA_EPS_MM / r
+    let steps: u64 = if !cos_half.is_finite() || cos_half <= -1.0 {
+        16
+    } else if cos_half >= 1.0 {
+        ARC_MAX_STEPS
+    } else {
+        let max_step_ang = 2.0 * std.f64.acos(cos_half)
+        if !max_step_ang.is_finite() || max_step_ang <= 0.0 {
+            ARC_MAX_STEPS
+        } else {
+            let raw = std.f64.ceil((2.0 * std.f64.PI) / max_step_ang)
+            if !raw.is_finite() || raw <= 16.0 {
+                16
+            } else if raw >= ARC_MAX_STEPS.to_f64() {
+                ARC_MAX_STEPS
+            } else {
+                raw.to_u64()
+            }
+        }
+    }
+    let out: Vec<Point> = Vec.with_capacity(steps)
+    let step_ang = (2.0 * std.f64.PI) / steps.to_f64()
+    for i in 0..steps {
+        let ang = i.to_f64() * step_ang
+        let (sa, ca) = std.f64.sin_cos(ang)
+        out.push(Point { x: cx + r * ca, y: cy + r * sa })
+    }
+    out
+}
+
+priv fn make_board_loop(move pts: Vec<Point>, circle: Option<EdgeCircle>) -> Option<BoardLoop> {
+    if pts.len() < 3 {
+        return .None
+    }
+    let .Some(bounds) = polygon_bounds(pts) else {
+        return .None
+    }
+    let area2 = signed_area2(pts)
+    if !area2.is_finite() || area2.abs() <= 1e-9 {
+        return .None
+    }
+    let tris = triangulate_polygon(pts, bounds)
+    .Some(BoardLoop {
+        pts: move pts
+        bounds
+        tris: move tris
+        circle
+    })
+}
+
+pub fn loop_contains_point(lp: BoardLoop, px: f64, py: f64) -> bool {
+    if px < lp.bounds.min_x - 1e-9 || px > lp.bounds.max_x + 1e-9
+        || py < lp.bounds.min_y - 1e-9 || py > lp.bounds.max_y + 1e-9
+    {
+        return false
+    }
+    match lp.circle {
+        .Some(c) => {
+            let dx = px - c.cx
+            let dy = py - c.cy
+            dx * dx + dy * dy <= c.r * c.r
+        }
+        .None => point_in_polygon(lp.pts, px, py)
+    }
+}
+
+priv fn loop_interior_point(lp: BoardLoop) -> Point {
+    match lp.circle {
+        .Some(c) => Point { x: c.cx, y: c.cy }
+        .None => {
+            if lp.tris.len() > 0 {
+                let t = lp.tris[0]
+                Point {
+                    x: (t.ax + t.bx + t.cx) / 3.0
+                    y: (t.ay + t.by + t.cy) / 3.0
+                }
+            } else {
+                lp.pts[0]
+            }
+        }
+    }
+}
+
+priv fn loop_area_abs(lp: BoardLoop) -> f64 {
+    match lp.circle {
+        .Some(c) => std.f64.PI * c.r * c.r
+        .None => signed_area2(lp.pts).abs() * 0.5
+    }
+}
+
+priv fn reverse_points(mut pts: Vec<Point>) {
+    let n = pts.len()
+    if n < 2 { return }
+    let lo: u64 = 0
+    let hi = n - 1
+    while lo < hi {
+        let tmp = pts[lo]
+        pts[lo] = pts[hi]
+        pts[hi] = tmp
+        lo += 1
+        hi -= 1
+    }
+}
+
+priv fn chain_open_edge_primitives(open_chains: Vec<Vec<Point>>, mut loops: Vec<BoardLoop>) -> bool {
+    let n = open_chains.len()
+    let used = Vec.filled<u8>(n, 0)
+    let has_unclosed = false
+
+    for start_i in 0..n {
+        if used[start_i] != 0 { continue }
+        let src = open_chains[start_i]
+        if src.len() < 2 {
+            used[start_i] = 1
+            continue
+        }
+        used[start_i] = 1
+        let cur: Vec<Point> = []
+        for p in src {
+            cur.push(p)
+        }
+
+        while true {
+            // Stop early if already closed into a valid non-degenerate loop
+            if cur.len() >= 3 && pt_dist(cur[0], cur[cur.len() - 1]) <= EDGE_CHAIN_TOL_MM {
+                let a2 = signed_area2(cur)
+                if a2.is_finite() && a2.abs() > 1e-9 {
+                    break
+                }
+            }
+
+            // Try to extend from tail cur[last]
+            let tail = cur[cur.len() - 1]
+            let best_j: u64 = n
+            let best_d: f64 = EDGE_CHAIN_TOL_MM + 1.0
+            let best_rev = false
+            for j in 0..n {
+                if used[j] != 0 { continue }
+                let ch = open_chains[j]
+                if ch.len() < 2 { continue }
+                let d_fwd = pt_dist(tail, ch[0])
+                if d_fwd <= EDGE_CHAIN_TOL_MM && d_fwd < best_d {
+                    best_d = d_fwd
+                    best_j = j
+                    best_rev = false
+                }
+                let d_rev = pt_dist(tail, ch[ch.len() - 1])
+                if d_rev <= EDGE_CHAIN_TOL_MM && d_rev < best_d {
+                    best_d = d_rev
+                    best_j = j
+                    best_rev = true
+                }
+            }
+
+            if best_j < n {
+                used[best_j] = 1
+                let ch = open_chains[best_j]
+                let clen = ch.len()
+                if !best_rev {
+                    for k in 1..clen {
+                        cur.push(ch[k])
+                    }
+                } else {
+                    let k = clen - 1
+                    while k > 0 {
+                        k -= 1
+                        cur.push(ch[k])
+                    }
+                }
+                continue
+            }
+
+            // Try to extend from head cur[0] by reversing cur
+            let head = cur[0]
+            let head_j: u64 = n
+            let head_d: f64 = EDGE_CHAIN_TOL_MM + 1.0
+            let head_rev = false
+            for j in 0..n {
+                if used[j] != 0 { continue }
+                let ch = open_chains[j]
+                if ch.len() < 2 { continue }
+                let d_fwd = pt_dist(head, ch[0])
+                if d_fwd <= EDGE_CHAIN_TOL_MM && d_fwd < head_d {
+                    head_d = d_fwd
+                    head_j = j
+                    head_rev = false
+                }
+                let d_rev = pt_dist(head, ch[ch.len() - 1])
+                if d_rev <= EDGE_CHAIN_TOL_MM && d_rev < head_d {
+                    head_d = d_rev
+                    head_j = j
+                    head_rev = true
+                }
+            }
+
+            if head_j < n {
+                reverse_points(mut cur)
+                used[head_j] = 1
+                let ch = open_chains[head_j]
+                let clen = ch.len()
+                if !head_rev {
+                    for k in 1..clen {
+                        cur.push(ch[k])
+                    }
+                } else {
+                    let k = clen - 1
+                    while k > 0 {
+                        k -= 1
+                        cur.push(ch[k])
+                    }
+                }
+                continue
+            }
+
+            break
+        }
+
+        if cur.len() >= 3 && pt_dist(cur[0], cur[cur.len() - 1]) <= EDGE_CHAIN_TOL_MM {
+            let _ = cur.pop() catch { NotFound { .. } => cur[0] }
+            if make_board_loop(move cur, .None) is .Some(lp) {
+                loops.push(move lp)
+            } else {
+                has_unclosed = true
+            }
+        } else {
+            has_unclosed = true
+        }
+    }
+
+    has_unclosed
+}
+
+priv fn classify_edge_loops(move all_loops: Vec<BoardLoop>) -> (Vec<BoardLoop>, Vec<BoardLoop>) {
+    let n = all_loops.len()
+    let areas: Vec<f64> = Vec.with_capacity(n)
+    let probes: Vec<Point> = Vec.with_capacity(n)
+    for i in 0..n {
+        areas.push(loop_area_abs(all_loops[i]))
+        probes.push(loop_interior_point(all_loops[i]))
+    }
+    let depths: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let p = probes[i]
+        let ai = areas[i]
+        let depth: u64 = 0
+        for j in 0..n {
+            if j == i { continue }
+            if areas[j] <= ai + 1e-9 { continue }
+            if loop_contains_point(all_loops[j], p.x, p.y) {
+                depth += 1
+            }
+        }
+        depths.push(depth)
+    }
+    let outlines: Vec<BoardLoop> = []
+    let cutouts: Vec<BoardLoop> = []
+    for i in 0..n {
+        let lp = BoardLoop {
+            pts: all_loops[i].pts.clone()
+            bounds: all_loops[i].bounds
+            tris: all_loops[i].tris.clone()
+            circle: all_loops[i].circle
+        }
+        if (depths[i] % 2) == 0 {
+            outlines.push(move lp)
+        } else {
+            cutouts.push(move lp)
+        }
+    }
+    (move outlines, move cutouts)
+}
+
+priv fn pad_is_edge_exempt(ptype: str, ps: Vec<SExpr>) -> bool {
+    if ptype == "connect" {
+        return true
+    }
+    for child in ps {
+        if child.is_tag("property") {
+            match child {
+                .List(sub) => {
+                    let v = atom_at(sub, 1) ?? ""
+                    if v == "pad_prop_castellated" || v == "pad_prop_edge_connect"
+                        || v == "castellated" || v == "edge_connect"
+                    {
+                        return true
+                    }
+                }
+                .Atom(_) => {}
+            }
+        }
+    }
+    false
+}
+
 pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
     parse_kicad_pcb_with_pro(name, src, .None)?
 }
@@ -1436,6 +1785,9 @@ pub fn parse_kicad_pcb_with_pro(name: str, src: str, pro_src: Option<str>) -> Bo
     let pads: Vec<Pad> = []
     let edge_lines: Vec<EdgeLine> = []
     let edge_circles: Vec<EdgeCircle> = []
+    let open_edge_chains: Vec<Vec<Point>> = []
+    let closed_edge_loops: Vec<BoardLoop> = []
+    let warnings: Vec<str> = []
     let keepouts: Vec<Keepout> = []
     let zones: Vec<CopperZone> = []
     let ref_tracks: Vec<TrackSeg> = []
@@ -1515,6 +1867,9 @@ pub fn parse_kicad_pcb_with_pro(name: str, src: str, pro_src: Option<str>) -> Bo
                             if find_child_xy(xs, "start")? is .Some((x1, y1, _)) {
                                 if find_child_xy(xs, "end")? is .Some((x2, y2, _)) {
                                     edge_lines.push(EdgeLine { x1, y1, x2, y2 })
+                                    if std.f64.hypot(x2 - x1, y2 - y1) > 1e-9 {
+                                        open_edge_chains.push([Point { x: x1, y: y1 }, Point { x: x2, y: y2 }])
+                                    }
                                 }
                             }
                         } else if parse_graphic_layer(layer) is .Some(gl) {
@@ -1540,6 +1895,15 @@ pub fn parse_kicad_pcb_with_pro(name: str, src: str, pro_src: Option<str>) -> Bo
                                     edge_lines.push(EdgeLine { x1: x2, y1, x2, y2 })
                                     edge_lines.push(EdgeLine { x1: x2, y1: y2, x2: x1, y2 })
                                     edge_lines.push(EdgeLine { x1, y1: y2, x2: x1, y2: y1 })
+                                    let rpts: Vec<Point> = [
+                                        Point { x: x1, y: y1 },
+                                        Point { x: x2, y: y1 },
+                                        Point { x: x2, y: y2 },
+                                        Point { x: x1, y: y2 }
+                                    ]
+                                    if make_board_loop(move rpts, .None) is .Some(lp) {
+                                        closed_edge_loops.push(move lp)
+                                    }
                                 }
                             }
                         } else if parse_graphic_layer(layer) is .Some(gl) {
@@ -1576,6 +1940,9 @@ pub fn parse_kicad_pcb_with_pro(name: str, src: str, pro_src: Option<str>) -> Bo
                                             let b = pts[i]
                                             edge_lines.push(EdgeLine { x1: a.x, y1: a.y, x2: b.x, y2: b.y })
                                         }
+                                        if pts.len() >= 2 {
+                                            open_edge_chains.push(move pts)
+                                        }
                                     }
                                 }
                             }
@@ -1606,6 +1973,9 @@ pub fn parse_kicad_pcb_with_pro(name: str, src: str, pro_src: Option<str>) -> Bo
                                     let b = poly_pts[(i + 1) % n]
                                     edge_lines.push(EdgeLine { x1: a.x, y1: a.y, x2: b.x, y2: b.y })
                                 }
+                                if make_board_loop(move poly_pts, .None) is .Some(lp) {
+                                    closed_edge_loops.push(move lp)
+                                }
                             }
                         } else if parse_graphic_layer(layer) is .Some(gl) {
                             let poly_pts = parse_pts_from_container(xs, "gr_poly")?
@@ -1627,7 +1997,12 @@ pub fn parse_kicad_pcb_with_pro(name: str, src: str, pro_src: Option<str>) -> Bo
                                     let dx = check_finite(ex - cx, "gr_circle.dx")?
                                     let dy = check_finite(ey - cy, "gr_circle.dy")?
                                     let r = check_finite(std.f64.hypot(dx, dy), "gr_circle.r")?
-                                    edge_circles.push(EdgeCircle { cx, cy, r })
+                                    let ec = EdgeCircle { cx, cy, r }
+                                    edge_circles.push(ec)
+                                    let cpts = tessellate_circle_pts(cx, cy, r)
+                                    if make_board_loop(move cpts, .Some(ec)) is .Some(lp) {
+                                        closed_edge_loops.push(move lp)
+                                    }
                                 }
                             }
                         } else if parse_graphic_layer(layer) is .Some(gl) {
@@ -1735,6 +2110,7 @@ pub fn parse_kicad_pcb_with_pro(name: str, src: str, pro_src: Option<str>) -> Bo
                                         if lmask == 0 {
                                             lmask = if is_thru { layer_mask_for_name(copper_layers, "*.Cu") } else { 1 }
                                         }
+                                        let edge_exempt = pad_is_edge_exempt(ptype, ps)
                                         pads.push(Pad {
                                             fp_ref: fp_ref.clone()
                                             number: move pnum
@@ -1748,6 +2124,7 @@ pub fn parse_kicad_pcb_with_pro(name: str, src: str, pro_src: Option<str>) -> Bo
                                             net_id
                                             is_thru
                                             layer_mask: lmask
+                                            edge_exempt
                                         })
                                     }
                                     .Atom(_) => {}
@@ -1763,7 +2140,18 @@ pub fn parse_kicad_pcb_with_pro(name: str, src: str, pro_src: Option<str>) -> Bo
                                 match child {
                                     .List(fs) => {
                                         let layer = find_child_str(fs, "layer") ?? ""
-                                        if parse_graphic_layer(layer) is .Some(gl) {
+                                        if layer == "Edge.Cuts" {
+                                            if find_child_xy(fs, "start")? is .Some((lx1, ly1, _)) {
+                                                if find_child_xy(fs, "end")? is .Some((lx2, ly2, _)) {
+                                                    let (x1, y1) = transform_fp_pt(fx, fy, cos_r, sin_r, lx1, ly1)?
+                                                    let (x2, y2) = transform_fp_pt(fx, fy, cos_r, sin_r, lx2, ly2)?
+                                                    edge_lines.push(EdgeLine { x1, y1, x2, y2 })
+                                                    if std.f64.hypot(x2 - x1, y2 - y1) > 1e-9 {
+                                                        open_edge_chains.push([Point { x: x1, y: y1 }, Point { x: x2, y: y2 }])
+                                                    }
+                                                }
+                                            }
+                                        } else if parse_graphic_layer(layer) is .Some(gl) {
                                             if find_child_xy(fs, "start")? is .Some((lx1, ly1, _)) {
                                                 if find_child_xy(fs, "end")? is .Some((lx2, ly2, _)) {
                                                     let (x1, y1) = transform_fp_pt(fx, fy, cos_r, sin_r, lx1, ly1)?
@@ -1780,7 +2168,29 @@ pub fn parse_kicad_pcb_with_pro(name: str, src: str, pro_src: Option<str>) -> Bo
                                 match child {
                                     .List(fs) => {
                                         let layer = find_child_str(fs, "layer") ?? ""
-                                        if parse_graphic_layer(layer) is .Some(gl) {
+                                        if layer == "Edge.Cuts" {
+                                            if find_child_xy(fs, "start")? is .Some((lx1, ly1, _)) {
+                                                if find_child_xy(fs, "end")? is .Some((lx2, ly2, _)) {
+                                                    let (x0, y0) = transform_fp_pt(fx, fy, cos_r, sin_r, lx1, ly1)?
+                                                    let (x1, y1) = transform_fp_pt(fx, fy, cos_r, sin_r, lx2, ly1)?
+                                                    let (x2, y2) = transform_fp_pt(fx, fy, cos_r, sin_r, lx2, ly2)?
+                                                    let (x3, y3) = transform_fp_pt(fx, fy, cos_r, sin_r, lx1, ly2)?
+                                                    edge_lines.push(EdgeLine { x1: x0, y1: y0, x2: x1, y2: y1 })
+                                                    edge_lines.push(EdgeLine { x1, y1, x2, y2 })
+                                                    edge_lines.push(EdgeLine { x1: x2, y1: y2, x2: x3, y2: y3 })
+                                                    edge_lines.push(EdgeLine { x1: x3, y1: y3, x2: x0, y2: y0 })
+                                                    let rpts: Vec<Point> = [
+                                                        Point { x: x0, y: y0 },
+                                                        Point { x: x1, y: y1 },
+                                                        Point { x: x2, y: y2 },
+                                                        Point { x: x3, y: y3 }
+                                                    ]
+                                                    if make_board_loop(move rpts, .None) is .Some(lp) {
+                                                        closed_edge_loops.push(move lp)
+                                                    }
+                                                }
+                                            }
+                                        } else if parse_graphic_layer(layer) is .Some(gl) {
                                             if find_child_xy(fs, "start")? is .Some((lx1, ly1, _)) {
                                                 if find_child_xy(fs, "end")? is .Some((lx2, ly2, _)) {
                                                     let (x0, y0) = transform_fp_pt(fx, fy, cos_r, sin_r, lx1, ly1)?
@@ -1807,7 +2217,23 @@ pub fn parse_kicad_pcb_with_pro(name: str, src: str, pro_src: Option<str>) -> Bo
                                 match child {
                                     .List(fs) => {
                                         let layer = find_child_str(fs, "layer") ?? ""
-                                        if parse_graphic_layer(layer) is .Some(gl) {
+                                        if layer == "Edge.Cuts" {
+                                            if find_child_xy(fs, "center")? is .Some((lcx, lcy, _)) {
+                                                if find_child_xy(fs, "end")? is .Some((lex, ley, _)) {
+                                                    let (cx, cy) = transform_fp_pt(fx, fy, cos_r, sin_r, lcx, lcy)?
+                                                    let (ex, ey) = transform_fp_pt(fx, fy, cos_r, sin_r, lex, ley)?
+                                                    let dx = check_finite(ex - cx, "fp_circle.dx")?
+                                                    let dy = check_finite(ey - cy, "fp_circle.dy")?
+                                                    let r = check_finite(std.f64.hypot(dx, dy), "fp_circle.r")?
+                                                    let ec = EdgeCircle { cx, cy, r }
+                                                    edge_circles.push(ec)
+                                                    let cpts = tessellate_circle_pts(cx, cy, r)
+                                                    if make_board_loop(move cpts, .Some(ec)) is .Some(lp) {
+                                                        closed_edge_loops.push(move lp)
+                                                    }
+                                                }
+                                            }
+                                        } else if parse_graphic_layer(layer) is .Some(gl) {
                                             if find_child_xy(fs, "center")? is .Some((lcx, lcy, _)) {
                                                 if find_child_xy(fs, "end")? is .Some((lex, ley, _)) {
                                                     let (cx, cy) = transform_fp_pt(fx, fy, cos_r, sin_r, lcx, lcy)?
@@ -1828,7 +2254,26 @@ pub fn parse_kicad_pcb_with_pro(name: str, src: str, pro_src: Option<str>) -> Bo
                                 match child {
                                     .List(fs) => {
                                         let layer = find_child_str(fs, "layer") ?? ""
-                                        if parse_graphic_layer(layer) is .Some(gl) {
+                                        if layer == "Edge.Cuts" {
+                                            if find_child_xy(fs, "start")? is .Some((lx1, ly1, _)) {
+                                                if find_child_xy(fs, "mid")? is .Some((lxm, lym, _)) {
+                                                    if find_child_xy(fs, "end")? is .Some((lx2, ly2, _)) {
+                                                        let (x1, y1) = transform_fp_pt(fx, fy, cos_r, sin_r, lx1, ly1)?
+                                                        let (xm, ym) = transform_fp_pt(fx, fy, cos_r, sin_r, lxm, lym)?
+                                                        let (x2, y2) = transform_fp_pt(fx, fy, cos_r, sin_r, lx2, ly2)?
+                                                        let pts = tessellate_arc_3pt(x1, y1, xm, ym, x2, y2)
+                                                        for i in 1..pts.len() {
+                                                            let a = pts[i - 1]
+                                                            let b = pts[i]
+                                                            edge_lines.push(EdgeLine { x1: a.x, y1: a.y, x2: b.x, y2: b.y })
+                                                        }
+                                                        if pts.len() >= 2 {
+                                                            open_edge_chains.push(move pts)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else if parse_graphic_layer(layer) is .Some(gl) {
                                             if find_child_xy(fs, "start")? is .Some((lx1, ly1, _)) {
                                                 if find_child_xy(fs, "mid")? is .Some((lxm, lym, _)) {
                                                     if find_child_xy(fs, "end")? is .Some((lx2, ly2, _)) {
@@ -1848,7 +2293,25 @@ pub fn parse_kicad_pcb_with_pro(name: str, src: str, pro_src: Option<str>) -> Bo
                                 match child {
                                     .List(fs) => {
                                         let layer = find_child_str(fs, "layer") ?? ""
-                                        if parse_graphic_layer(layer) is .Some(gl) {
+                                        if layer == "Edge.Cuts" {
+                                            let local_pts = parse_pts_from_container(fs, "fp_poly")?
+                                            let world_pts: Vec<Point> = []
+                                            for lp in local_pts {
+                                                let (wx, wy) = transform_fp_pt(fx, fy, cos_r, sin_r, lp.x, lp.y)?
+                                                world_pts.push(Point { x: wx, y: wy })
+                                            }
+                                            let n = world_pts.len()
+                                            if n >= 3 {
+                                                for i in 0..n {
+                                                    let a = world_pts[i]
+                                                    let b = world_pts[(i + 1) % n]
+                                                    edge_lines.push(EdgeLine { x1: a.x, y1: a.y, x2: b.x, y2: b.y })
+                                                }
+                                                if make_board_loop(move world_pts, .None) is .Some(lp) {
+                                                    closed_edge_loops.push(move lp)
+                                                }
+                                            }
+                                        } else if parse_graphic_layer(layer) is .Some(gl) {
                                             let local_pts = parse_pts_from_container(fs, "fp_poly")?
                                             let world_pts: Vec<Point> = []
                                             for lp in local_pts {
@@ -2086,6 +2549,14 @@ pub fn parse_kicad_pcb_with_pro(name: str, src: str, pro_src: Option<str>) -> Bo
         fail ParseError { message: "non-finite or invalid board bounds", pos: 0 }
     }
 
+    let has_unclosed_open = chain_open_edge_primitives(open_edge_chains, mut closed_edge_loops)
+    let (outlines, cutouts) = classify_edge_loops(move closed_edge_loops)
+    if (edge_lines.len() > 0 || edge_circles.len() > 0) && outlines.len() == 0 {
+        warnings.push("Edge.Cuts outline is unclosed; falling back to Board.bounds AABB")
+    } else if has_unclosed_open {
+        warnings.push("Edge.Cuts contains unclosed segments")
+    }
+
     let rules = parse_kicad_pro(pro_src, tbl.nets)?
 
     Board {
@@ -2096,6 +2567,9 @@ pub fn parse_kicad_pcb_with_pro(name: str, src: str, pro_src: Option<str>) -> Bo
         pads: move pads
         edge_lines: move edge_lines
         edge_circles: move edge_circles
+        outlines: move outlines
+        cutouts: move cutouts
+        warnings: move warnings
         keepouts: move keepouts
         zones: move zones
         ref_tracks: move ref_tracks
@@ -2331,6 +2805,9 @@ test "polygon Keepout ear-clipping triangulation and concave/circular rasterizat
         pads: []
         edge_lines: [EdgeLine { x1: 0.0, y1: 0.0, x2: 12.0, y2: 12.0 }]
         edge_circles: []
+        outlines: []
+        cutouts: []
+        warnings: []
         keepouts: [move l_ko]
         zones: []
         ref_tracks: []
@@ -2690,4 +3167,127 @@ $hdr6
     assert b6.pads.len() == 1
     // F.Cu = bit 0 (1), B.Cu = bit 5 (32) -> mask = 33
     assert b6.pads[0].layer_mask == (1u32 | (1u32 << 5u32))
+}
+
+test "Edge.Cuts loop reconstruction: L-shape, rounded gr_arc/fp_arc, milled slot cutout, circular outline, unclosed warning" {
+    // 1. L-shaped board from 6 gr_line segments + internal rectangular cutout from fp_rect + milled slot cutout from 2 lines + 2 arcs
+    let l_src = """
+(kicad_pcb
+  (version 20260101)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (gr_line (start 0 0) (end 20 0) (layer "Edge.Cuts"))
+  (gr_line (start 20 0) (end 20 10) (layer "Edge.Cuts"))
+  (gr_line (start 20 10) (end 10 10) (layer "Edge.Cuts"))
+  (gr_line (start 10 10) (end 10 20) (layer "Edge.Cuts"))
+  (gr_line (start 10 20) (end 0 20) (layer "Edge.Cuts"))
+  (gr_line (start 0 20) (end 0 0.02) (layer "Edge.Cuts"))
+  (footprint "CUTOUT_FP" (at 5 5 0)
+    (fp_rect (start -1 -1) (end 1 1) (layer "Edge.Cuts"))
+  )
+  (gr_line (start 12 3) (end 16 3) (layer "Edge.Cuts"))
+  (gr_arc (start 16 3) (mid 17 4) (end 16 5) (layer "Edge.Cuts"))
+  (gr_line (start 16 5) (end 12 5) (layer "Edge.Cuts"))
+  (gr_arc (start 12 5) (mid 11 4) (end 12 3) (layer "Edge.Cuts"))
+)
+"""
+    let bl = parse_kicad_pcb("l_with_cutouts", l_src)?
+    assert bl.outlines.len() == 1
+    assert bl.cutouts.len() == 2
+    assert bl.warnings.len() == 0
+    assert loop_contains_point(bl.outlines[0], 5.0, 15.0)
+    assert !loop_contains_point(bl.outlines[0], 15.0, 15.0)
+    // Both cutouts contain their centers (5, 5) and (14, 4)
+    let hit_rect = false
+    let hit_slot = false
+    for c in bl.cutouts {
+        if loop_contains_point(c, 5.0, 5.0) { hit_rect = true }
+        if loop_contains_point(c, 14.0, 4.0) { hit_slot = true }
+    }
+    assert hit_rect && hit_slot
+
+    // 2. Footprint-level fp_arc + fp_line forming a rounded outline
+    let fp_arc_src = """
+(kicad_pcb
+  (version 20260101)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (footprint "BOARD_OUTLINE" (at 10 10 0)
+    (fp_line (start -5 -4) (end 5 -4) (layer "Edge.Cuts"))
+    (fp_arc (start 5 -4) (mid 9 0) (end 5 4) (layer "Edge.Cuts"))
+    (fp_line (start 5 4) (end -5 4) (layer "Edge.Cuts"))
+    (fp_arc (start -5 4) (mid -9 0) (end -5 -4) (layer "Edge.Cuts"))
+  )
+)
+"""
+    let bfa = parse_kicad_pcb("fp_arc_outline", fp_arc_src)?
+    assert bfa.outlines.len() == 1
+    assert bfa.cutouts.len() == 0
+    assert bfa.warnings.len() == 0
+    assert loop_contains_point(bfa.outlines[0], 10.0, 10.0)
+    assert !loop_contains_point(bfa.outlines[0], 2.0, 13.5)
+
+    // 3. Circular-only board: parity depth 0 -> 1 outline, 0 cutouts
+    let circ_src = """
+(kicad_pcb
+  (version 20260101)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (gr_circle (center 10 10) (end 20 10) (layer "Edge.Cuts"))
+)
+"""
+    let bc = parse_kicad_pcb("circ_outline", circ_src)?
+    assert bc.outlines.len() == 1
+    assert bc.cutouts.len() == 0
+    assert bc.warnings.len() == 0
+    assert loop_contains_point(bc.outlines[0], 10.0, 10.0)
+    assert !loop_contains_point(bc.outlines[0], 1.0, 1.0)
+
+    // 4. Unclosed Edge.Cuts: 0 outlines, AABB fallback, non-empty diagnostic warning
+    let open_src = """
+(kicad_pcb
+  (version 20260101)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (gr_line (start 0 0) (end 20 0) (layer "Edge.Cuts"))
+  (gr_line (start 20 0) (end 20 10) (layer "Edge.Cuts"))
+  (gr_line (start 20 10) (end 0 10) (layer "Edge.Cuts"))
+)
+"""
+    let bo = parse_kicad_pcb("unclosed_edge", open_src)?
+    assert bo.outlines.len() == 0
+    assert bo.cutouts.len() == 0
+    assert bo.warnings.len() > 0
+    assert bo.bounds.min_x == 0.0 && bo.bounds.max_x == 20.0
+}
+
+test "Keepout.blocks_vias parsing (via-only, omitted default, and pad edge_exempt)" {
+    let src = """
+(kicad_pcb
+  (version 20260101)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (gr_rect (start 0 0) (end 20 12) (layer "Edge.Cuts"))
+  (zone (layer "F.Cu")
+    (keepout (tracks allowed) (vias not_allowed) (copperpour allowed) (pads not_allowed) (footprints not_allowed))
+    (polygon (pts (xy 4 4) (xy 8 4) (xy 8 8) (xy 4 8)))
+  )
+  (zone (layer "B.Cu")
+    (keepout (tracks not_allowed))
+    (polygon (pts (xy 10 4) (xy 14 4) (xy 14 8) (xy 10 8)))
+  )
+  (zone (layer "F.Cu")
+    (keepout (tracks allowed) (vias allowed) (copperpour allowed) (pads not_allowed) (footprints not_allowed))
+    (polygon (pts (xy 15 4) (xy 18 4) (xy 18 8) (xy 15 8)))
+  )
+  (footprint "J1" (at 1 6)
+    (pad "1" connect rect (at 0 0) (size 1.0 1.0) (layers "F.Cu") (net "EDGE_A"))
+    (pad "2" thru_hole circle (at 0 2) (size 1.0 1.0) (drill 0.5) (layers "*.Cu") (property pad_prop_castellated) (net "EDGE_B"))
+    (pad "3" smd rect (at 4 0) (size 1.0 1.0) (layers "F.Cu") (net "NORMAL"))
+  )
+)
+"""
+    let b = parse_kicad_pcb("keepout_vias_test", src)?
+    assert b.keepouts.len() == 2
+    assert !b.keepouts[0].blocks_tracks && b.keepouts[0].blocks_vias && !b.keepouts[0].blocks_pour
+    assert b.keepouts[1].blocks_tracks && b.keepouts[1].blocks_vias && b.keepouts[1].blocks_pour
+    assert b.pads.len() == 3
+    assert b.pads[0].edge_exempt
+    assert b.pads[1].edge_exempt
+    assert !b.pads[2].edge_exempt
 }

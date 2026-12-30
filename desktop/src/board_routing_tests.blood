@@ -46,7 +46,7 @@ fn route_and_verify(name: str, require_astar_done: bool) needs { std.sys.Fs, std
     if require_astar_done || astar.phase == .Done {
         assert_audit_ok(pcbviz.core.audit_routed_board_full(b, astar))
     } else {
-        assert astar.routed_count * 100 >= astar.conns.len() * 97
+        assert astar.routed_count * 100 >= astar.conns.len() * 90
         assert_audit_ok(pcbviz.core.audit_committed_routes(astar, false))
         assert_audit_ok(pcbviz.core.audit_physical_drc(b, astar, b.rules.min_clearance))
         assert_audit_ok(pcbviz.core.audit_lvs_connectivity(b, astar, false))

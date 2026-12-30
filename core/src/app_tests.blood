@@ -642,15 +642,18 @@ test "sparse heatmap_cells matches full-grid history and occupancy after multi-i
             Net { id: 3, name: "N3" }
         ]
         pads: [
-            Pad { fp_ref: "P1", number: "1", x: 1.5 * pitch, y: 1.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 1, is_thru: false, layer_mask: 1 },
-            Pad { fp_ref: "P2", number: "1", x: 8.5 * pitch, y: 8.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 1, is_thru: false, layer_mask: 1 },
-            Pad { fp_ref: "P3", number: "1", x: 1.5 * pitch, y: 8.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 2, is_thru: false, layer_mask: 1 },
-            Pad { fp_ref: "P4", number: "1", x: 8.5 * pitch, y: 1.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 2, is_thru: false, layer_mask: 1 },
-            Pad { fp_ref: "P5", number: "1", x: 1.5 * pitch, y: 5.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 3, is_thru: false, layer_mask: 1 },
-            Pad { fp_ref: "P6", number: "1", x: 8.5 * pitch, y: 5.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 3, is_thru: false, layer_mask: 1 }
+            Pad { fp_ref: "P1", number: "1", x: 1.5 * pitch, y: 1.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 1, is_thru: false, layer_mask: 1, edge_exempt: false },
+            Pad { fp_ref: "P2", number: "1", x: 8.5 * pitch, y: 8.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 1, is_thru: false, layer_mask: 1, edge_exempt: false },
+            Pad { fp_ref: "P3", number: "1", x: 1.5 * pitch, y: 8.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 2, is_thru: false, layer_mask: 1, edge_exempt: false },
+            Pad { fp_ref: "P4", number: "1", x: 8.5 * pitch, y: 1.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 2, is_thru: false, layer_mask: 1, edge_exempt: false },
+            Pad { fp_ref: "P5", number: "1", x: 1.5 * pitch, y: 5.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 3, is_thru: false, layer_mask: 1, edge_exempt: false },
+            Pad { fp_ref: "P6", number: "1", x: 8.5 * pitch, y: 5.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 3, is_thru: false, layer_mask: 1, edge_exempt: false }
         ]
         edge_lines: []
         edge_circles: []
+        outlines: []
+        cutouts: []
+        warnings: []
         keepouts: []
         zones: []
         ref_tracks: []
@@ -1258,4 +1261,55 @@ test "32-layer board masks, Inner preset, and ToggleCopperLayer(31) work without
     assert app.layer_preset == .None
     handle_msg(mut app, Msg.ToggleCopperLayer(31u32), mut cmds)
     assert app.layers.copper_mask == 0xFFFF_FFFFu32
+}
+
+priv fn count_tris_with_color(tris: Vec<ui.engine.TriInst>, col: ui.Color) -> u64 {
+    let ref_ink = ui.engine.tri_inst(0.0, 0.0, 1.0, 0.0, 0.0, 1.0, col, col, col, 1.0, ui.engine.NO_CLIP, 0u32).ink_a
+    let count: u64 = 0
+    for t in tris {
+        if std.simd.boolx4.all(t.ink_a == ref_ink) {
+            count += 1
+        }
+    }
+    count
+}
+
+test "build_board_tris renders triangulated L-outline substrate, cutout bg, and amber via-only keepout" {
+    let pcb = """
+(kicad_pcb
+  (version 20260101)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (gr_line (start 0 0) (end 20 0) (layer "Edge.Cuts"))
+  (gr_line (start 20 0) (end 20 10) (layer "Edge.Cuts"))
+  (gr_line (start 20 10) (end 10 10) (layer "Edge.Cuts"))
+  (gr_line (start 10 10) (end 10 20) (layer "Edge.Cuts"))
+  (gr_line (start 10 20) (end 0 20) (layer "Edge.Cuts"))
+  (gr_line (start 0 20) (end 0 0) (layer "Edge.Cuts"))
+  (gr_rect (start 3 3) (end 6 6) (layer "Edge.Cuts"))
+  (zone (layer "F.Cu")
+    (keepout (tracks allowed) (vias not_allowed) (copperpour allowed))
+    (polygon (pts (xy 12 2) (xy 16 2) (xy 16 6) (xy 12 6)))
+  )
+  (zone (layer "F.Cu")
+    (keepout (tracks not_allowed) (vias not_allowed) (copperpour not_allowed))
+    (polygon (pts (xy 2 12) (xy 6 12) (xy 6 16) (xy 2 16)))
+  )
+)
+"""
+    let app = loaded_paused_app(pcb, .PathFinder)
+    assert app.board.outlines.len() == 1
+    assert app.board.outlines[0].tris.len() == 4
+    assert app.board.cutouts.len() == 1
+    let tris = build_board_tris(app, 800.0, 600.0)
+    let substrate_col = ui.Color.srgb(24, 34, 30, 1.0)
+    let bg_col = ui.Color.srgb(16, 19, 24, 1.0)
+    let magenta_col = ui.Color.srgb(190, 50, 90, 0.25)
+    let amber_col = ui.Color.srgb(217, 119, 6, 0.22)
+    assert has_tri_with_color(tris, substrate_col)
+    assert has_tri_with_color(tris, bg_col)
+    assert has_tri_with_color(tris, magenta_col)
+    assert has_tri_with_color(tris, amber_col)
+    // Count substrate tris (L-shape = 4) and bg tris (2 canvas + 2 cutout = 4)
+    assert count_tris_with_color(tris, substrate_col) == 4
+    assert count_tris_with_color(tris, bg_col) >= 4
 }

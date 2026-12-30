@@ -149,18 +149,14 @@ fn polygon_is_axis_rect(pts: Vec<Point>, b: Bounds) -> bool {
     (area - rect_area).abs() <= rect_area * 1e-5 + 1e-6
 }
 
-fn point_in_keepout_cell(pts: Vec<Point>, rx0: f64, ry0: f64, rx1: f64, ry1: f64) -> bool {
+priv fn cell_inside_board(b: Board, rx0: f64, ry0: f64, rx1: f64, ry1: f64) -> bool {
     let cx = (rx0 + rx1) * 0.5
     let cy = (ry0 + ry1) * 0.5
-    if point_in_polygon(pts, cx, cy) {
-        return true
-    }
-    if point_in_polygon(pts, rx0, ry0) || point_in_polygon(pts, rx1, ry0)
-        || point_in_polygon(pts, rx1, ry1) || point_in_polygon(pts, rx0, ry1)
-    {
-        return true
-    }
-    false
+    point_inside_board(b, cx, cy)
+        && point_inside_board(b, rx0, ry0)
+        && point_inside_board(b, rx1, ry0)
+        && point_inside_board(b, rx1, ry1)
+        && point_inside_board(b, rx0, ry1)
 }
 
 pub fn build_pour_context(
@@ -429,7 +425,7 @@ pub fn build_pour_context(
         }
     }
 
-    // Carve keepouts that forbid copper pours
+    // Carve keepouts that forbid copper pours (exact cell-AABB intersection, dist == 0)
     for ko in b.keepouts {
         if !ko.blocks_pour || !keepout_is_finite(ko) {
             continue
@@ -446,7 +442,7 @@ pub fn build_pour_context(
                 let rx0 = origin_x + px.to_f64() * pour_pitch
                 let rx1 = rx0 + pour_pitch
                 if rx1 < ko.bounds.min_x || rx0 > ko.bounds.max_x { continue }
-                if point_in_keepout_cell(ko.pts, rx0, ry0, rx1, ry1) {
+                if aabb_intersects_polygon(rx0, ry0, rx1, ry1, ko.pts) {
                     for l in 0..layers {
                         if (ko.layer_mask & (1u32 << l.to_u32())) != 0u32 {
                             static_grid[pour_cell_idx(pour_cols, pour_rows, l, px, py)] = -1
@@ -457,33 +453,79 @@ pub fn build_pour_context(
         }
     }
 
-    // Carve circular board cutouts (Edge.Cuts circles when an outer Edge.Cuts outline exists)
-    if b.edge_lines.len() > 0 {
-        for c in b.edge_circles {
-            if !c.cx.is_finite() || !c.cy.is_finite() || !c.r.is_finite() || c.r < 0.0 {
-                continue
+    // Clip pour cells to Board Outline minus Board Cutouts (falling back to Board.bounds AABB if unclosed)
+    for py in 0..pour_rows {
+        let ry0 = origin_y + py.to_f64() * pour_pitch
+        let ry1 = ry0 + pour_pitch
+        for px in 0..pour_cols {
+            let rx0 = origin_x + px.to_f64() * pour_pitch
+            let rx1 = rx0 + pour_pitch
+            if !cell_inside_board(b, rx0, ry0, rx1, ry1) {
+                for l in 0..layers {
+                    static_grid[pour_cell_idx(pour_cols, pour_rows, l, px, py)] = -1
+                }
             }
-            let margin = c.r + max_clearance + pour_pitch
-            let px0 = world_to_grid(c.cx - margin, origin_x, pour_pitch, pour_cols)
-            let px1 = world_to_grid(c.cx + margin, origin_x, pour_pitch, pour_cols)
-            let py0 = world_to_grid(c.cy - margin, origin_y, pour_pitch, pour_rows)
-            let py1 = world_to_grid(c.cy + margin, origin_y, pour_pitch, pour_rows)
-            for py in py0..=py1 {
-                let ry0 = origin_y + py.to_f64() * pour_pitch
-                let ry1 = ry0 + pour_pitch
-                for px in px0..=px1 {
-                    let rx0 = origin_x + px.to_f64() * pour_pitch
-                    let rx1 = rx0 + pour_pitch
-                    let d = dist_pt_to_aabb(c.cx, c.cy, rx0, ry0, rx1, ry1)
+        }
+    }
+
+    // Carve copper-to-edge clearance against all Edge.Cuts primitives (centerlines, stroke width = 0)
+    let edge_clr = if b.rules.min_copper_edge_clearance > 0.0 { b.rules.min_copper_edge_clearance } else { 0.0 }
+    let edge_req = edge_clr + 0.002
+    for e in b.edge_lines {
+        if !e.x1.is_finite() || !e.y1.is_finite() || !e.x2.is_finite() || !e.y2.is_finite() {
+            continue
+        }
+        let emin_x = if e.x1 < e.x2 { e.x1 } else { e.x2 }
+        let emax_x = if e.x1 > e.x2 { e.x1 } else { e.x2 }
+        let emin_y = if e.y1 < e.y2 { e.y1 } else { e.y2 }
+        let emax_y = if e.y1 > e.y2 { e.y1 } else { e.y2 }
+        let margin = edge_req + pour_pitch
+        let px0 = world_to_grid(emin_x - margin, origin_x, pour_pitch, pour_cols)
+        let px1 = world_to_grid(emax_x + margin, origin_x, pour_pitch, pour_cols)
+        let py0 = world_to_grid(emin_y - margin, origin_y, pour_pitch, pour_rows)
+        let py1 = world_to_grid(emax_y + margin, origin_y, pour_pitch, pour_rows)
+        for py in py0..=py1 {
+            let ry0 = origin_y + py.to_f64() * pour_pitch
+            let ry1 = ry0 + pour_pitch
+            for px in px0..=px1 {
+                let rx0 = origin_x + px.to_f64() * pour_pitch
+                let rx1 = rx0 + pour_pitch
+                let hit = if edge_clr > 0.0 {
+                    dist_seg_to_aabb(e.x1, e.y1, e.x2, e.y2, rx0, ry0, rx1, ry1) < edge_req
+                } else {
+                    dist_seg_to_aabb(e.x1, e.y1, e.x2, e.y2, rx0 + 1e-6, ry0 + 1e-6, rx1 - 1e-6, ry1 - 1e-6) <= 0.0
+                }
+                if hit {
                     for l in 0..layers {
-                        let pidx = pour_cell_idx(pour_cols, pour_rows, l, px, py)
-                        let zi = static_grid[pidx]
-                        if zi >= 0 {
-                            let req = c.r + zones[zi.to_u64()].clearance + 0.002
-                            if d < req {
-                                static_grid[pidx] = -1
-                            }
-                        }
+                        static_grid[pour_cell_idx(pour_cols, pour_rows, l, px, py)] = -1
+                    }
+                }
+            }
+        }
+    }
+    for c in b.edge_circles {
+        if !c.cx.is_finite() || !c.cy.is_finite() || !c.r.is_finite() || c.r < 0.0 {
+            continue
+        }
+        let margin = c.r + edge_req + pour_pitch
+        let px0 = world_to_grid(c.cx - margin, origin_x, pour_pitch, pour_cols)
+        let px1 = world_to_grid(c.cx + margin, origin_x, pour_pitch, pour_cols)
+        let py0 = world_to_grid(c.cy - margin, origin_y, pour_pitch, pour_rows)
+        let py1 = world_to_grid(c.cy + margin, origin_y, pour_pitch, pour_rows)
+        for py in py0..=py1 {
+            let ry0 = origin_y + py.to_f64() * pour_pitch
+            let ry1 = ry0 + pour_pitch
+            for px in px0..=px1 {
+                let rx0 = origin_x + px.to_f64() * pour_pitch
+                let rx1 = rx0 + pour_pitch
+                let hit = if edge_clr > 0.0 {
+                    dist_aabb_to_edge_circle(rx0, ry0, rx1, ry1, c) < edge_req
+                } else {
+                    dist_aabb_to_edge_circle(rx0 + 1e-6, ry0 + 1e-6, rx1 - 1e-6, ry1 - 1e-6, c) <= 0.0
+                }
+                if hit {
+                    for l in 0..layers {
+                        static_grid[pour_cell_idx(pour_cols, pour_rows, l, px, py)] = -1
                     }
                 }
             }
@@ -1136,6 +1178,7 @@ pub fn analyze_plane_stitching(
                 net_id: p.net_id
                 is_thru: p.is_thru
                 layer_mask: p.layer_mask
+                edge_exempt: false
             }
             if dist_seg_to_pad(s.x1, s.y1, s.x2, s.y2, pad_tmp) <= tr_m {
                 uf_union(mut uf, seg_base + si, pi)
@@ -1198,6 +1241,7 @@ pub fn analyze_plane_stitching(
                 net_id: p.net_id
                 is_thru: p.is_thru
                 layer_mask: p.layer_mask
+                edge_exempt: false
             }
             if dist_pt_to_pad(v.x, v.y, pad_tmp) <= v_m {
                 uf_union(mut uf, via_base + vi, pi)
@@ -1795,5 +1839,50 @@ test "physical DRC and LVS catch injected copper pour clearance and short faults
     match audit_physical_drc(b, st_pour_short, MIN_CLEARANCE_MM) {
         .Some(f) => assert f.kind == "phys_pour_short"
         .None => assert false
+    }
+}
+
+test "copper pour clips to non-rectangular outline, carves rectangular cutout, edge_clr, and slicing keepout" {
+    let pcb = """
+(kicad_pcb
+  (version 20260101)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (gr_line (start 0 0) (end 20 0) (layer "Edge.Cuts"))
+  (gr_line (start 20 0) (end 20 10) (layer "Edge.Cuts"))
+  (gr_line (start 20 10) (end 10 10) (layer "Edge.Cuts"))
+  (gr_line (start 10 10) (end 10 20) (layer "Edge.Cuts"))
+  (gr_line (start 10 20) (end 0 20) (layer "Edge.Cuts"))
+  (gr_line (start 0 20) (end 0 0) (layer "Edge.Cuts"))
+  (gr_rect (start 3 3) (end 7 7) (layer "Edge.Cuts"))
+  (zone (layer "F.Cu")
+    (keepout (tracks allowed) (vias allowed) (copperpour not_allowed))
+    (polygon (pts (xy 13 2) (xy 13.05 2) (xy 13.05 8) (xy 13 8)))
+  )
+  (zone
+    (net "GND")
+    (layer "F.Cu")
+    (connect_pads yes (clearance 0.2))
+    (polygon (pts (xy 0 0) (xy 20 0) (xy 20 20) (xy 0 20)))
+  )
+  (footprint "J1" (at 5 15)
+    (pad "1" thru_hole circle (at 0 0) (size 1.2 1.2) (drill 0.6) (layers "*.Cu") (net "GND"))
+  )
+)
+"""
+    let pro = """
+{"board":{"design_settings":{"rules":{"min_copper_edge_clearance":0.4}}}}
+"""
+    let b = parse_kicad_pcb_with_pro("pour_l_cutout", pcb, .Some(pro))?
+    let st = init_router(b, .PathFinder)
+    run_to_end(mut st)
+    assert st.phase == .Done
+    assert st.pour_rects.len() > 0
+    assert audit_routed_board_full(b, st) is .None
+    // Verify no pour rect sits in the concave notch [10..20]x[10..20] or inside cutout [3..7]x[3..7]
+    for pr in st.pour_rects {
+        let cx = (pr.min_x + pr.max_x) * 0.5
+        let cy = (pr.min_y + pr.max_y) * 0.5
+        assert !(cx > 10.0 && cy > 10.0)
+        assert !(cx > 3.0 && cx < 7.0 && cy > 3.0 && cy < 7.0)
     }
 }
