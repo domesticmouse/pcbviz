@@ -376,3 +376,86 @@ test "headless ui.Scene and ui.lint_layout pass for 6, 8, and 32-layer sidebar c
         }
     }
 }
+
+test "desktop sibling .kicad_pro loading via MemFs: valid, absent fallback, and malformed fail-closed" {
+    provide { std.sys.MemFs } {
+        let pcb = synth_multilayer_pcb_src(2)
+        let pro_valid = """
+{
+  "board": {
+    "design_settings": {
+      "rules": {
+        "min_clearance": 0.0,
+        "min_track_width": 0.127,
+        "min_via_diameter": 0.45,
+        "min_via_annular_width": 0.10,
+        "min_through_hole_diameter": 0.30,
+        "min_hole_clearance": 0.25,
+        "min_hole_to_hole": 0.25,
+        "min_copper_edge_clearance": 0.40
+      }
+    }
+  },
+  "net_settings": {
+    "classes": [
+      {
+        "name": "Default",
+        "priority": 2147483647,
+        "clearance": 0.20,
+        "track_width": 0.25,
+        "via_diameter": 0.60,
+        "via_drill": 0.30
+      },
+      {
+        "name": "Power",
+        "priority": 0,
+        "clearance": null,
+        "track_width": 0.50,
+        "via_diameter": null,
+        "via_drill": null
+      }
+    ],
+    "netclass_assignments": {
+      "SIG": ["Power"]
+    },
+    "netclass_patterns": []
+  }
+}
+"""
+        std.sys.Fs.make_dir_all("/mem_fx")?
+        // 1. Valid sibling .kicad_pro loaded alongside kick_drum.kicad_pcb
+        std.sys.write_text("/mem_fx/kick_drum.kicad_pcb", pcb)?
+        std.sys.write_text("/mem_fx/kick_drum.kicad_pro", pro_valid)?
+
+        let s = pcbviz.core.init_app()
+        let cmds = ui.Cmds.new<pcbviz.core.Msg>()
+        fulfill_pending_board_with(mut s, mut cmds, .Some("/mem_fx"), .None)
+        assert s.board.name == "kick_drum"
+        assert s.board.rules.from_project
+        assert s.board.rules.class_count == 2
+        assert (s.router.pitch - 0.455).abs() < 1e-9
+        assert s.rules_summary == "Rules: .kicad_pro (0.25/0.20 mm, 2 classes)"
+
+        // 2. Absent sibling .kicad_pro on drum_sequencer_riser falls back cleanly to defaults
+        std.sys.write_text("/mem_fx/drum_sequencer_riser.kicad_pcb", pcb)?
+        let cmds2 = ui.Cmds.new<pcbviz.core.Msg>()
+        pcbviz.core.handle_msg(mut s, pcbviz.core.Msg.SelectBoard(0), mut cmds2)
+        fulfill_pending_board_with(mut s, mut cmds2, .Some("/mem_fx"), .None)
+        assert s.board.name == "drum_sequencer_riser"
+        assert !s.board.rules.from_project
+        assert s.router.pitch == 0.40
+        assert s.rules_summary == "Rules: defaults (0.22/0.127 mm)"
+
+        // 3. Malformed sibling .kicad_pro on envelope_follower fails closed and preserves active board
+        std.sys.write_text("/mem_fx/envelope_follower.kicad_pcb", pcb)?
+        std.sys.write_text("/mem_fx/envelope_follower.kicad_pro", "{ malformed json")?
+        let cmds3 = ui.Cmds.new<pcbviz.core.Msg>()
+        pcbviz.core.handle_msg(mut s, pcbviz.core.Msg.SelectBoard(1), mut cmds3)
+        fulfill_pending_board_with(mut s, mut cmds3, .Some("/mem_fx"), .None)
+        assert s.board.name == "drum_sequencer_riser"
+        assert s.board_idx == 0
+        assert s.pending_board == .None
+        assert s.status_msg.contains("Failed to load envelope_follower:")
+        assert s.status_msg.contains("invalid .kicad_pro JSON")
+    }
+}

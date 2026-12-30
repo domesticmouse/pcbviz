@@ -43,12 +43,22 @@ pub struct PourContext {
     pub pour_rows: u64
     pub pour_pitch: f64
     pub max_clearance: f64
+    pub min_clearance: f64
+    pub default_nc: NetClass
+    pub net_classes: Map<u64, NetClass>
     pub zones: Vec<PourZoneMeta>
     pub pads: Vec<PourPad>
     pub static_grid: Vec<i32>
     pub zone_net_ids: Vec<u64>
     pub zone_layer_masks: Map<u64, u32>
     pub power_plane_mask: u32
+}
+
+pub fn PourContext.pairwise_clearance(ctx: PourContext, net_a: u64, net_b: u64) -> f64 {
+    let ca = (ctx.net_classes.lookup(net_a) ?? ctx.default_nc).clearance
+    let cb = (ctx.net_classes.lookup(net_b) ?? ctx.default_nc).clearance
+    let c = if ca > cb { ca } else { cb }
+    if ctx.min_clearance > c { ctx.min_clearance } else { c }
 }
 
 @derive(Eq, Show)
@@ -69,6 +79,9 @@ pub fn empty_pour_context() -> PourContext {
         pour_rows: 0
         pour_pitch: 0.40
         max_clearance: MIN_CLEARANCE_MM
+        min_clearance: MIN_CLEARANCE_MM
+        default_nc: legacy_default_net_class()
+        net_classes: Map.new()
         zones: []
         pads: []
         static_grid: []
@@ -169,7 +182,15 @@ pub fn build_pour_context(
     let zone_net_ids: Vec<u64> = []
     let zone_net_seen: Set<u64> = Set.new()
     let zone_layer_masks: Map<u64, u32> = Map.new()
-    let max_clearance = MIN_CLEARANCE_MM
+    let max_clearance = b.rules.min_clearance
+    let def_nc = b.rules.clamp_net_class(b.rules.default_net_class)
+    if def_nc.clearance > max_clearance { max_clearance = def_nc.clearance }
+    let pour_net_classes: Map<u64, NetClass> = Map.new()
+    for k in b.rules.net_classes.keys_view() {
+        let nc = b.rules.net_class(k)
+        if nc.clearance > max_clearance { max_clearance = nc.clearance }
+        pour_net_classes.insert(k, nc)
+    }
 
     for zi in 0..b.zones.len() {
         let z = b.zones[zi]
@@ -177,7 +198,10 @@ pub fn build_pour_context(
             continue
         }
         let lmask = z.layer_mask & all_mask
-        let eff_clr = if z.clearance > MIN_CLEARANCE_MM { z.clearance } else { MIN_CLEARANCE_MM }
+        let z_nc_clr = b.rules.net_class(z.net_id).clearance
+        let eff_clr = z.clearance
+        if b.rules.min_clearance > eff_clr { eff_clr = b.rules.min_clearance }
+        if z_nc_clr > eff_clr { eff_clr = z_nc_clr }
         if eff_clr > max_clearance {
             max_clearance = eff_clr
         }
@@ -381,7 +405,9 @@ pub fn build_pour_context(
                         if z2.net_id == z1.net_id { continue }
                         let lower_prio = z1.priority < z2.priority || (z1.priority == z2.priority && zi1 > zi2)
                         if !lower_prio { continue }
-                        let req = (if z1.clearance > z2.clearance { z1.clearance } else { z2.clearance }) + 0.002
+                        let pair_clr = b.rules.pairwise_clearance(z1.net_id, z2.net_id)
+                        let z_clr = if z1.clearance > z2.clearance { z1.clearance } else { z2.clearance }
+                        let req = (if z_clr > pair_clr { z_clr } else { pair_clr }) + 0.002
                         let nrx0 = origin_x + nx.to_f64() * pour_pitch
                         let nrx1 = nrx0 + pour_pitch
                         if dist_aabb_to_aabb(rx0, ry0, rx1, ry1, nrx0, nry0, nrx1, nry1) < req {
@@ -545,7 +571,9 @@ pub fn build_pour_context(
                     if zi < 0 { continue }
                     let z = zones[zi.to_u64()]
                     if p.net_id != z.net_id {
-                        if d < z.clearance + 0.002 {
+                        let pair_clr = b.rules.pairwise_clearance(z.net_id, p.net_id)
+                        let req = (if z.clearance > pair_clr { z.clearance } else { pair_clr }) + 0.002
+                        if d < req {
                             static_grid[pidx] = -1
                         }
                     }
@@ -561,6 +589,9 @@ pub fn build_pour_context(
         pour_rows
         pour_pitch
         max_clearance
+        min_clearance: b.rules.min_clearance
+        default_nc: def_nc
+        net_classes: move pour_net_classes
         zones: move zones
         pads: move pads
         static_grid: move static_grid
@@ -719,9 +750,10 @@ pub fn compute_dynamic_pour(
     let work = ctx.static_grid.clone()
 
     // 1. Carve foreign routed tracks with exact continuous Euclidean clearance
-    let track_margin = TRACE_RADIUS_MM + ctx.max_clearance + pp + 0.01
     for s in segs {
         if s.layer >= layers { continue }
+        let s_r = s.width * 0.5
+        let track_margin = s_r + ctx.max_clearance + pp + 0.01
         let min_y = if s.y1 < s.y2 { s.y1 } else { s.y2 }
         let max_y = if s.y1 > s.y2 { s.y1 } else { s.y2 }
         let px0 = world_to_grid(s.x1 - track_margin, origin_x, pp, pcols)
@@ -739,7 +771,9 @@ pub fn compute_dynamic_pour(
                 if z.net_id == s.net_id { continue }
                 let rx0 = origin_x + px.to_f64() * pp
                 let rx1 = rx0 + pp
-                let req = TRACE_RADIUS_MM + z.clearance + 0.002
+                let pair_clr = ctx.pairwise_clearance(z.net_id, s.net_id)
+                let eff_clr = if z.clearance > pair_clr { z.clearance } else { pair_clr }
+                let req = s_r + eff_clr + 0.002
                 if dist_seg_to_aabb(s.x1, s.y1, s.x2, s.y2, rx0, ry0, rx1, ry1) < req {
                     work[pidx] = -1
                 }
@@ -748,8 +782,9 @@ pub fn compute_dynamic_pour(
     }
 
     // 2. Carve foreign routed through-vias across all copper layers
-    let via_margin = VIA_RADIUS_MM + ctx.max_clearance + pp + 0.01
     for v in vias {
+        let v_r = v.size * 0.5
+        let via_margin = v_r + ctx.max_clearance + pp + 0.01
         let px0 = world_to_grid(v.x - via_margin, origin_x, pp, pcols)
         let px1 = world_to_grid(v.x + via_margin, origin_x, pp, pcols)
         let py0 = world_to_grid(v.y - via_margin, origin_y, pp, prows)
@@ -767,7 +802,9 @@ pub fn compute_dynamic_pour(
                     if zi < 0 { continue }
                     let z = ctx.zones[zi.to_u64()]
                     if z.net_id == v.net_id { continue }
-                    let req = VIA_RADIUS_MM + z.clearance + 0.002
+                    let pair_clr = ctx.pairwise_clearance(z.net_id, v.net_id)
+                    let eff_clr = if z.clearance > pair_clr { z.clearance } else { pair_clr }
+                    let req = v_r + eff_clr + 0.002
                     if d < req {
                         work[pidx] = -1
                     }
@@ -820,9 +857,9 @@ pub fn compute_dynamic_pour(
         }
 
         // Seed from same-net tracks
-        let tr_m = TRACE_RADIUS_MM + touch_eps
         for s in segs {
             if !ctx.is_zone_net(s.net_id) || s.layer >= layers { continue }
+            let tr_m = s.width * 0.5 + touch_eps
             let min_y = if s.y1 < s.y2 { s.y1 } else { s.y2 }
             let max_y = if s.y1 > s.y2 { s.y1 } else { s.y2 }
             let px0 = world_to_grid(s.x1 - tr_m - pp, origin_x, pp, pcols)
@@ -847,9 +884,9 @@ pub fn compute_dynamic_pour(
         }
 
         // Seed from same-net vias
-        let v_m = VIA_RADIUS_MM + touch_eps
         for v in vias {
             if !ctx.is_zone_net(v.net_id) { continue }
+            let v_m = v.size * 0.5 + touch_eps
             let px0 = world_to_grid(v.x - v_m - pp, origin_x, pp, pcols)
             let px1 = world_to_grid(v.x + v_m + pp, origin_x, pp, pcols)
             let py0 = world_to_grid(v.y - v_m - pp, origin_y, pp, prows)
@@ -1057,10 +1094,10 @@ pub fn analyze_plane_stitching(
     }
 
     // Track <-> PourComp, Track <-> Pad, Track <-> Track
-    let tr_m = TRACE_RADIUS_MM + touch_eps
     for si in 0..nzsegs {
         let s = zsegs[si]
         if s.layer >= st.layers { continue }
+        let tr_m = s.width * 0.5 + touch_eps
         let min_y = if s.y1 < s.y2 { s.y1 } else { s.y2 }
         let max_y = if s.y1 > s.y2 { s.y1 } else { s.y2 }
         let px0 = world_to_grid(s.x1 - tr_m - pp, st.origin_x, pp, pcols)
@@ -1104,10 +1141,10 @@ pub fn analyze_plane_stitching(
                 uf_union(mut uf, seg_base + si, pi)
             }
         }
-        let tt_m = 2.0 * TRACE_RADIUS_MM + touch_eps
         for sj in (si + 1)..nzsegs {
             let b_s = zsegs[sj]
             if b_s.net_id != s.net_id || b_s.layer != s.layer { continue }
+            let tt_m = (s.width + b_s.width) * 0.5 + touch_eps
             if b_s.x1 > s.x2 + tt_m { break }
             let bmin_y = if b_s.y1 < b_s.y2 { b_s.y1 } else { b_s.y2 }
             let bmax_y = if b_s.y1 > b_s.y2 { b_s.y1 } else { b_s.y2 }
@@ -1119,11 +1156,9 @@ pub fn analyze_plane_stitching(
     }
 
     // Via <-> PourComp, Via <-> Pad, Via <-> Track, Via <-> Via
-    let v_m = VIA_RADIUS_MM + touch_eps
-    let vt_m = VIA_RADIUS_MM + TRACE_RADIUS_MM + touch_eps
-    let vv_m = 2.0 * VIA_RADIUS_MM + touch_eps
     for vi in 0..nzvias {
         let v = zvias[vi]
+        let v_m = v.size * 0.5 + touch_eps
         let px0 = world_to_grid(v.x - v_m - pp, st.origin_x, pp, pcols)
         let px1 = world_to_grid(v.x + v_m + pp, st.origin_x, pp, pcols)
         let py0 = world_to_grid(v.y - v_m - pp, st.origin_y, pp, prows)
@@ -1171,6 +1206,7 @@ pub fn analyze_plane_stitching(
         for si in 0..nzsegs {
             let s = zsegs[si]
             if s.net_id != v.net_id { continue }
+            let vt_m = (v.size + s.width) * 0.5 + touch_eps
             if v.x < s.x1 - vt_m || v.x > s.x2 + vt_m { continue }
             let min_y = if s.y1 < s.y2 { s.y1 } else { s.y2 }
             let max_y = if s.y1 > s.y2 { s.y1 } else { s.y2 }
@@ -1182,6 +1218,7 @@ pub fn analyze_plane_stitching(
         for vj in (vi + 1)..nzvias {
             let b_v = zvias[vj]
             if b_v.net_id != v.net_id { continue }
+            let vv_m = (v.size + b_v.size) * 0.5 + touch_eps
             if b_v.x > v.x + vv_m { break }
             if (b_v.y - v.y).abs() > vv_m { continue }
             if std.f64.hypot(v.x - b_v.x, v.y - b_v.y) <= vv_m {

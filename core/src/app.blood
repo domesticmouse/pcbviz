@@ -163,6 +163,7 @@ pub struct AppState {
     pub pan_y: f32
     pub drag_last: Option<(f32, f32)>
     pub status_msg: str
+    pub rules_summary: str
 }
 
 pub fn fixture_names() -> Vec<str> {
@@ -201,6 +202,7 @@ fn empty_board(name: str) -> Board {
         graphic_tris: []
         texts: []
         bounds: Bounds { min_x: 0.0, min_y: 0.0, max_x: 24.0, max_y: 16.0 }
+        rules: default_design_rules()
     }
 }
 
@@ -223,6 +225,7 @@ pub fn init_app() -> AppState {
     let initial_name = names[default_idx].clone()
     let board = empty_board(initial_name)
     let router = init_router(board, .PathFinder)
+    let rules_summary = format_rules_summary(board.rules)
     AppState {
         board_idx: default_idx
         pending_board: .Some(default_idx)
@@ -245,6 +248,7 @@ pub fn init_app() -> AppState {
         pan_y: 0.0
         drag_last: .None
         status_msg: "Loading $initial_name..."
+        rules_summary: move rules_summary
     }
 }
 
@@ -271,6 +275,16 @@ pub fn apply_board_error(mut s: AppState, reason: str) {
 }
 
 pub fn apply_board_source(mut s: AppState, idx: u64, src: str, mut cmds: ui.Cmds<Msg>) -> bool {
+    apply_board_source_with_pro(mut s, idx, src, .None, mut cmds)
+}
+
+pub fn apply_board_source_with_pro(
+    mut s: AppState,
+    idx: u64,
+    src: str,
+    pro_src: Option<str>,
+    mut cmds: ui.Cmds<Msg>,
+) -> bool {
     if idx >= s.board_names.len() {
         s.pending_board = .None
         stop_run_mode(mut s)
@@ -279,7 +293,7 @@ pub fn apply_board_source(mut s: AppState, idx: u64, src: str, mut cmds: ui.Cmds
     }
     let bname = s.board_names[idx].clone()
     let algo = s.router.algo
-    let loaded = parse_kicad_pcb(bname, src) catch {
+    let loaded = parse_kicad_pcb_with_pro(bname, src, pro_src) catch {
         ParseError { message, .. } => {
             s.pending_board = .Some(idx)
             apply_board_error(mut s, "parse error: $message")
@@ -288,6 +302,7 @@ pub fn apply_board_source(mut s: AppState, idx: u64, src: str, mut cmds: ui.Cmds
     }
     s.board_idx = idx
     s.pending_board = .None
+    s.rules_summary = format_rules_summary(loaded.rules)
     s.board = move loaded
     if s.layer_preset is .Some(preset) {
         let eff_preset = if preset == .Inner && s.board.copper_layers.len() <= 2 {
@@ -325,6 +340,37 @@ fn format_f64_1(v: f64) -> str {
     let whole = tenths / 10
     let frac = tenths % 10
     "$whole.$frac"
+}
+
+fn format_mm_compact(v: f64) -> str {
+    if !v.is_finite() || v <= 0.0 {
+        return "0.00"
+    }
+    let m = (v * 1000.0 + 0.5).to_u64()
+    let whole = m / 1000
+    let frac = m % 1000
+    if (frac % 10) == 0 {
+        let f2 = frac / 10
+        if f2 < 10 { "$whole.0$f2" } else { "$whole.$f2" }
+    } else if frac < 10 {
+        "$whole.00$frac"
+    } else if frac < 100 {
+        "$whole.0$frac"
+    } else {
+        "$whole.$frac"
+    }
+}
+
+pub fn format_rules_summary(r: DesignRules) -> str {
+    let def = r.clamp_net_class(r.default_net_class)
+    let tw = format_mm_compact(def.track_width)
+    let clr = format_mm_compact(def.clearance)
+    if r.from_project {
+        let unit = if r.class_count == 1 { "class" } else { "classes" }
+        "Rules: .kicad_pro ($tw/$clr mm, ${r.class_count} $unit)"
+    } else {
+        "Rules: defaults ($tw/$clr mm)"
+    }
 }
 
 fn apply_layer_preset(mut s: AppState, preset: LayerPreset) {
@@ -946,18 +992,16 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
         }
     }
 
-    // 6. Routed tracks (true-to-scale copper width matching physical DRC constants, with collinear merging & round elbows)
-    let phys_trace = TRACE_WIDTH_MM.to_f32() * scale
-    let trace_w = if phys_trace > 0.9 { phys_trace } else { 0.9 }
-    let joint_r = trace_w * 0.5
-    let phys_via_r = VIA_RADIUS_MM.to_f32() * scale
-    let via_r = if phys_via_r > 1.7 { phys_via_r } else { 1.7 }
-    let via_drill_r = via_r * 0.48
+    // 6. Routed tracks (true-to-scale per-net-class copper width matching physical DRC rules, with collinear merging & round elbows)
     let via_col = ui.Color.srgb(245, 208, 108, 0.98)
 
     for r in s.router.routes {
         let n = r.cells.len()
         if n < 2 { continue }
+        let nc = s.router.net_class(r.net_id)
+        let phys_trace = nc.track_width.to_f32() * scale
+        let trace_w = if phys_trace > 0.9 { phys_trace } else { 0.9 }
+        let joint_r = trace_w * 0.5
         let seg_start = idx_to_cell(s.router.cols, s.router.rows, r.cells[0])
         let prev = seg_start
         let cur_dx: i64 = 0
@@ -1018,6 +1062,12 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
     if active_cu_mask != 0u32 {
         for r in s.router.routes {
             if r.cells.len() < 2 { continue }
+            let nc = s.router.net_class(r.net_id)
+            let phys_via_r = (nc.via_diameter * 0.5).to_f32() * scale
+            let via_r = if phys_via_r > 1.7 { phys_via_r } else { 1.7 }
+            let phys_drill_r = (nc.via_drill * 0.5).to_f32() * scale
+            let raw_drill = if phys_drill_r > 0.6 { phys_drill_r } else { via_r * 0.48 }
+            let via_drill_r = if raw_drill < via_r * 0.85 { raw_drill } else { via_r * 0.85 }
             for i in 1..r.cells.len() {
                 let a = idx_to_cell(s.router.cols, s.router.rows, r.cells[i - 1])
                 let b = idx_to_cell(s.router.cols, s.router.rows, r.cells[i])
@@ -1289,6 +1339,7 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
                 v.label("Wire: $wl mm | Vias: ${s.router.total_vias}")
                 let pitch_s = format_f64_1(s.router.pitch)
                 v.label("Grid: ${s.router.cols}x${s.router.rows}x${s.router.layers} ($pitch_s mm)")
+                v.label_styled(s.rules_summary.clone(), heading_st)
                 v.label_styled(s.status_msg.clone(), heading_st)
             }
 

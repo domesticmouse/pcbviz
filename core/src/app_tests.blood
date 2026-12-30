@@ -660,6 +660,7 @@ test "sparse heatmap_cells matches full-grid history and occupancy after multi-i
         graphic_tris: []
         texts: []
         bounds: Bounds { min_x: 0.0, min_y: 0.0, max_x: 10.0 * pitch, max_y: 10.0 * pitch }
+        rules: default_design_rules()
     }
     let app = init_app()
     app.auto_play_on_load = false

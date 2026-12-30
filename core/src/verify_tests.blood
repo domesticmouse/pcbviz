@@ -441,6 +441,7 @@ struct SynthBoardSpec {
     has_keepout: bool
     ko_gx: u64
     ko_gy: u64
+    has_power_class: bool
 }
 
 fn slot_occupied(pads: Vec<SynthPadSpec>, gx: u64, gy: u64, min_dist: u64) -> bool {
@@ -496,6 +497,8 @@ fn gen_synth_board_spec(mut t: std.Tape, max_nets: u64, allow_smd: bool) -> Synt
         }
     }
 
+    let has_power_class = t.bool()
+
     SynthBoardSpec {
         cols
         rows
@@ -504,11 +507,42 @@ fn gen_synth_board_spec(mut t: std.Tape, max_nets: u64, allow_smd: bool) -> Synt
         has_keepout
         ko_gx
         ko_gy
+        has_power_class
     }
 }
 
 fn build_synth_board(spec: SynthBoardSpec) -> Board {
-    let pitch = 0.40
+    let rules = if spec.has_power_class {
+        let r = DesignRules {
+            from_project: true
+            class_count: 2
+            min_clearance: 0.127
+            min_track_width: 0.127
+            min_via_diameter: 0.45
+            min_via_annular_width: 0.10
+            min_through_hole_diameter: 0.30
+            min_hole_clearance: 0.25
+            min_hole_to_hole: 0.25
+            min_copper_edge_clearance: 0.0
+            default_net_class: NetClass {
+                clearance: 0.20
+                track_width: 0.25
+                via_diameter: 0.60
+                via_drill: 0.30
+            }
+            net_classes: Map.new()
+        }
+        r.net_classes.insert(1, NetClass {
+            clearance: 0.25
+            track_width: 0.45
+            via_diameter: 0.65
+            via_drill: 0.30
+        })
+        r
+    } else {
+        default_design_rules()
+    }
+    let pitch = rules.base_grid_pitch()
     let copper_layers: Vec<str> = []
     copper_layers.push("F.Cu")
     if spec.layers > 2 {
@@ -583,6 +617,7 @@ fn build_synth_board(spec: SynthBoardSpec) -> Board {
         graphic_tris: []
         texts: []
         bounds: Bounds { min_x: 0.0, min_y: 0.0, max_x: bw, max_y: bh }
+        rules: move rules
     }
 }
 
@@ -727,6 +762,7 @@ fn make_mutation_fixture_board() -> Board {
         graphic_tris: []
         texts: []
         bounds: Bounds { min_x: 0.0, min_y: 0.0, max_x: bw, max_y: bh }
+        rules: default_design_rules()
     }
 }
 
@@ -794,6 +830,7 @@ fn make_polygon_keepout_4l() -> (Board, RouterState) {
         graphic_tris: []
         texts: []
         bounds: Bounds { min_x: 0.0, min_y: 0.0, max_x: bw, max_y: bh }
+        rules: default_design_rules()
     }
     let st = init_router(b, .PathFinder)
     run_to_end(mut st)
@@ -1241,6 +1278,7 @@ priv fn make_clean_routed_6l() -> (Board, RouterState) {
         graphic_tris: []
         texts: []
         bounds: Bounds { min_x: 0.0, min_y: 0.0, max_x: bw, max_y: bh }
+        rules: default_design_rules()
     }
     let st = init_router(b, .PathFinder)
     run_to_end(mut st)
@@ -1316,6 +1354,92 @@ test "fail-first mutation gates: physical DRC and LVS catch 6-layer B.Cu (bit 5)
         "lvs_6l_bcu_net_open",
         lvs_6l_open,
         verify.BreakOptions { op: .Some("verify_lvs"), kind: .Some(.Custom("lvs_net_open")) }
+    ))
+
+    verify.assert_all_break(checks)
+}
+
+test "verify.breaks: audit_physical_drc catches pairwise Net Class clearances and board floors" {
+    let checks: Vec<verify.BreakVerdict> = []
+
+    // Mutant 1: Pairwise Net Class clearance violation (tracks 2 cells = 0.80mm apart -> gap 0.58mm passes legacy 0.127mm,
+    // but fails when Net 1 requires 0.65mm Net Class clearance)
+    let nc_clr_res = verify.simulate(
+        "mutant_net_class_pairwise_clearance",
+        verify.CampaignOptions { seed: 1341, trials: 4, max_steps: 1, name: "mutant_net_class_pairwise_clearance" }
+    ) { mut t, mut _reach =>
+        let _ = t.pick(2)
+        let (b, st) = make_clean_routed_4l()
+        b.rules.net_classes.insert(1, NetClass {
+            clearance: 0.65
+            track_width: 0.22
+            via_diameter: 0.56
+            via_drill: 0.30
+        })
+        audit_to_check(audit_physical_drc(b, st, b.rules.min_clearance))
+    }
+    checks.push(verify.breaks(
+        "drc_net_class_pairwise_clearance",
+        nc_clr_res,
+        verify.BreakOptions { op: .Some("verify_physical_drc"), kind: .Some(.Custom("phys_track_clearance")) }
+    ))
+
+    // Mutant 2: Routed track violates board min_track_width floor
+    let min_tw_res = verify.simulate(
+        "mutant_min_track_width_floor",
+        verify.CampaignOptions { seed: 1342, trials: 4, max_steps: 1, name: "mutant_min_track_width_floor" }
+    ) { mut t, mut _reach =>
+        let _ = t.pick(2)
+        let (b, st) = make_clean_routed_4l()
+        b.rules.min_track_width = 0.35
+        audit_to_check(audit_physical_drc(b, st, b.rules.min_clearance))
+    }
+    checks.push(verify.breaks(
+        "drc_min_track_width",
+        min_tw_res,
+        verify.BreakOptions { op: .Some("verify_physical_drc"), kind: .Some(.Custom("phys_min_track_width")) }
+    ))
+
+    // Mutant 3: Routed via violates board min_via_diameter floor
+    let min_vd_res = verify.simulate(
+        "mutant_min_via_diameter_floor",
+        verify.CampaignOptions { seed: 1343, trials: 4, max_steps: 1, name: "mutant_min_via_diameter_floor" }
+    ) { mut t, mut _reach =>
+        let _ = t.pick(2)
+        let (b, st) = make_clean_routed_4l()
+        // Force Net 1 through a via from F.Cu (L0) to B.Cu (L3)
+        set_net_route(mut st, 1, [
+            cidx(st, 0, 2, 3), cidx(st, 0, 3, 3), cidx(st, 0, 4, 3),
+            cidx(st, 3, 4, 3), cidx(st, 3, 5, 3), cidx(st, 3, 6, 3), cidx(st, 3, 7, 3), cidx(st, 3, 8, 3)
+        ])
+        b.rules.min_via_diameter = 0.70
+        audit_to_check(audit_physical_drc(b, st, b.rules.min_clearance))
+    }
+    checks.push(verify.breaks(
+        "drc_min_via_diameter",
+        min_vd_res,
+        verify.BreakOptions { op: .Some("verify_physical_drc"), kind: .Some(.Custom("phys_min_via_diameter")) }
+    ))
+
+    // Mutant 4: Routed via violates board min_via_annular_width floor
+    let min_ann_res = verify.simulate(
+        "mutant_min_via_annular_width_floor",
+        verify.CampaignOptions { seed: 1344, trials: 4, max_steps: 1, name: "mutant_min_via_annular_width_floor" }
+    ) { mut t, mut _reach =>
+        let _ = t.pick(2)
+        let (b, st) = make_clean_routed_4l()
+        set_net_route(mut st, 1, [
+            cidx(st, 0, 2, 3), cidx(st, 0, 3, 3), cidx(st, 0, 4, 3),
+            cidx(st, 3, 4, 3), cidx(st, 3, 5, 3), cidx(st, 3, 6, 3), cidx(st, 3, 7, 3), cidx(st, 3, 8, 3)
+        ])
+        // Via is 0.56mm dia / 0.30mm drill -> 0.13mm annular; floor 0.20mm must fail
+        b.rules.min_via_annular_width = 0.20
+        audit_to_check(audit_physical_drc(b, st, b.rules.min_clearance))
+    }
+    checks.push(verify.breaks(
+        "drc_min_via_annular_width",
+        min_ann_res,
+        verify.BreakOptions { op: .Some("verify_physical_drc"), kind: .Some(.Custom("phys_min_via_annular_width")) }
     ))
 
     verify.assert_all_break(checks)
@@ -1478,6 +1602,7 @@ fn smoke_board_route_and_render(move board: Board, algo: Algo) -> bool {
         pan_y: 0.0
         drag_last: .None
         status_msg: ""
+        rules_summary: format_rules_summary(board.rules)
     }
     let tris = build_board_tris(app, 640.0, 480.0)
     tris.len() >= 2
@@ -1620,5 +1745,94 @@ test "fuzz: synthetic mini-board routing invariants" (seed: u64, mut t: std.Tape
     assert check_is_pass(check_lvs_connectivity(b, st, false))
     if st.phase == .Done {
         assert check_is_pass(check_routed_board_full(b, st))
+    }
+}
+
+priv fn gen_glob_str(mut t: std.Tape) -> str {
+    let len = t.uint_span(0, 18)
+    let out = std.bytes.Bytes.new()
+    let alpha = "*?+_-ABC123"
+    let alen = alpha.len()
+    for _ in 0..len {
+        out.push_byte(alpha.byte(t.pick(alen)))
+    }
+    out.to_str() catch { std.Malformed { .. } => "*" }
+}
+
+priv fn gen_kicad_pro_src(mut t: std.Tape) -> str {
+    let mode = t.pick(3)
+    if mode == 0 {
+        return t.ascii(128)
+    }
+    if mode == 1 {
+        // Adversarial JSON soup
+        let len = t.uint_span(0, 96)
+        let out = std.bytes.Bytes.new()
+        let chars = "{}[]\":,0123456789.-nulltruefalse \n\t"
+        let clen = chars.len()
+        for _ in 0..len {
+            out.push_byte(chars.byte(t.pick(clen)))
+        }
+        return out.to_str() catch { std.Malformed { .. } => "{" }
+    }
+    // Semi-structured .kicad_pro JSON with randomized rules, priorities, null fields, and glob patterns
+    let pat1 = gen_glob_str(mut t)
+    let pat2 = gen_glob_str(mut t)
+    let prio1 = t.uint_span(0, 10)
+    let prio2 = t.uint_span(0, 10)
+    let clr_field = if t.bool() { "0.25" } else { "null" }
+    let tw_field = if t.bool() { "0.5" } else { "null" }
+    let vd_field = if t.bool() { "0.65" } else { "null" }
+    let bad_field = if t.pick(6) == 0 { ", \"min_clearance\": -1.0" } else { "" }
+    "{\"board\":{\"design_settings\":{\"rules\":{\"min_clearance\":0.15,\"min_track_width\":0.15,\"min_via_diameter\":0.5,\"min_via_annular_width\":0.1,\"min_through_hole_diameter\":0.3,\"min_hole_clearance\":0.25,\"min_hole_to_hole\":0.25,\"min_copper_edge_clearance\":0.4$bad_field}}},\"net_settings\":{\"classes\":[{\"name\":\"Default\",\"priority\":2147483647,\"clearance\":0.2,\"track_width\":0.25,\"via_diameter\":0.6,\"via_drill\":0.3},{\"name\":\"C1\",\"priority\":$prio1,\"clearance\":$clr_field,\"track_width\":$tw_field,\"via_diameter\":$vd_field,\"via_drill\":null},{\"name\":\"C2\",\"priority\":$prio2,\"clearance\":null,\"track_width\":0.8,\"via_diameter\":null,\"via_drill\":null}],\"netclass_assignments\":{\"+12V\":[\"C1\",\"C2\"]},\"netclass_patterns\":[{\"pattern\":\"$pat1\",\"netclass\":\"C1\"},{\"pattern\":\"$pat2\",\"netclass\":\"C2\"}]}}"
+}
+
+@tag("fuzz")
+test "fuzz: kicad_pro JSON parser and netclass_patterns glob matcher never trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let p = gen_glob_str(mut t)
+    let s = gen_glob_str(mut t)
+    let _ = glob_match(p, s)
+    let pro_src = gen_kicad_pro_src(mut t)
+    let nets: Vec<Net> = [
+        Net { id: 0, name: "" },
+        Net { id: 1, name: "+12V" },
+        Net { id: 2, name: s.clone() },
+        Net { id: 3, name: "SIG_A" },
+    ]
+    match try parse_kicad_pro(.Some(pro_src), nets) {
+        .Ok(r) => {
+            assert r.from_project
+            assert r.base_grid_pitch() >= 0.40
+            assert r.pairwise_clearance(1, 2) == r.pairwise_clearance(2, 1)
+            let nc1 = r.net_class(1)
+            assert nc1.track_width >= r.min_track_width
+            assert nc1.via_diameter >= r.min_via_diameter
+            assert nc1.via_drill >= r.min_through_hole_diameter
+        }
+        .Err(err) => {
+            assert err.message.len() > 0
+        }
+    }
+}
+
+@tag("seeded")
+test "seeded: kicad_pro JSON parser and netclass_patterns glob invariants" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let p = gen_glob_str(mut t)
+    let s = gen_glob_str(mut t)
+    assert glob_match("*", s)
+    let _ = glob_match(p, s)
+    let pro_src = gen_kicad_pro_src(mut t)
+    let nets: Vec<Net> = [
+        Net { id: 1, name: "+12V" },
+        Net { id: 2, name: s.clone() },
+    ]
+    match try parse_kicad_pro(.Some(pro_src), nets) {
+        .Ok(r) => {
+            assert r.base_grid_pitch() >= 0.40
+            assert r.pairwise_clearance(1, 2) == r.pairwise_clearance(2, 1)
+        }
+        .Err(err) => assert err.message.len() > 0
     }
 }

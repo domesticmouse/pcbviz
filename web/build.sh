@@ -164,7 +164,7 @@ cp "$REPO_ROOT/web/index.html" "$STAGE_DIR/index.html"
 chmod 0644 "$STAGE_DIR/index.html"
 : > "$STAGE_DIR/.nojekyll"
 
-# 5. Deterministically pre-gzip only the KiCad .kicad_pcb board files.
+# 5. Deterministically pre-gzip KiCad .kicad_pcb and sibling .kicad_pro files.
 PCB_FILES=("$REPO_ROOT"/fixtures/kicad/*.kicad_pcb)
 if [[ ${#PCB_FILES[@]} -eq 0 ]]; then
   echo "error: no .kicad_pcb fixtures found in $REPO_ROOT/fixtures/kicad" >&2
@@ -173,6 +173,12 @@ fi
 for pcb in "${PCB_FILES[@]}"; do
   base="$(basename -- "$pcb")"
   gzip -n -9 -c "$pcb" > "$STAGE_DIR/fixtures/kicad/$base.gz"
+done
+
+PRO_FILES=("$REPO_ROOT"/fixtures/kicad/*.kicad_pro)
+for pro in "${PRO_FILES[@]}"; do
+  base="$(basename -- "$pro")"
+  gzip -n -9 -c "$pro" > "$STAGE_DIR/fixtures/kicad/$base.gz"
 done
 
 # 6. Atomically swap the staged bundle into dist/, preserving any prior dist/ on failure.

@@ -170,3 +170,4 @@ jobs:
           check_asset "$BASE_URL/render.js" "javascript"
           check_asset "$BASE_URL/ui.wgsl" ""
           check_asset "$BASE_URL/fixtures/kicad/kick_drum.kicad_pcb.gz" ""
+          check_asset "$BASE_URL/fixtures/kicad/kick_drum.kicad_pro.gz" ""

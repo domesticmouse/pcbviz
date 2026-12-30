@@ -1,6 +1,6 @@
 --- a/window.js
 +++ b/window.js
-@@ -193,6 +193,52 @@
+@@ -193,6 +193,58 @@
  
    return {
      get dead() { return dead },
@@ -22,16 +22,22 @@
 +        return decoder.decode(new Uint8Array(e.memory.buffer, planes.input.ptr, got))
 +      })
 +    },
-+    loadBoardSource(idx, payload) {
++    loadBoardSource(idx, payload, proPayload = null) {
 +      if (typeof e.load_board_source !== 'function') return false
 +      const bytes = payload instanceof Uint8Array ? payload : new Uint8Array(payload)
++      const proBytes = proPayload == null ? new Uint8Array(0)
++        : (proPayload instanceof Uint8Array ? proPayload : new Uint8Array(proPayload))
 +      return guard(() => {
 +        const allocLen = Math.max(bytes.length, 1)
++        const proAllocLen = Math.max(proBytes.length, 1)
 +        const ptr = alloc(allocLen)
++        const proPtr = alloc(proAllocLen)
 +        try {
 +          if (bytes.length > 0) new Uint8Array(e.memory.buffer, ptr, bytes.length).set(bytes)
-+          return !!e.load_board_source(handle, idx >>> 0, ptr, bytes.length)
++          if (proBytes.length > 0) new Uint8Array(e.memory.buffer, proPtr, proBytes.length).set(proBytes)
++          return !!e.load_board_source(handle, idx >>> 0, ptr, bytes.length, proPtr, proBytes.length)
 +        } finally {
++          if (!dead) e.blood_free(proPtr, proAllocLen)
 +          if (!dead) e.blood_free(ptr, allocLen)
 +        }
 +      })

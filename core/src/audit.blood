@@ -509,20 +509,21 @@ pub fn audit_routed_board(st: RouterState) -> Option<AuditFailure> {
 
 @derive(Copy)
 struct CopperSeg {
-    // Always stored with x1 <= x2 so min_x == x1 and max_x == x2 (48 bytes, fits <= 64B Copy limit)
+    // Always stored with x1 <= x2 so min_x == x1 and max_x == x2 (56 bytes, fits <= 64B Copy limit)
     x1: f64
     y1: f64
     x2: f64
     y2: f64
+    width: f64
     layer: u64
     net_id: u64
 }
 
-fn make_copper_seg(ax: f64, ay: f64, bx: f64, by: f64, layer: u64, net_id: u64) -> CopperSeg {
+fn make_copper_seg(ax: f64, ay: f64, bx: f64, by: f64, width: f64, layer: u64, net_id: u64) -> CopperSeg {
     if ax <= bx {
-        CopperSeg { x1: ax, y1: ay, x2: bx, y2: by, layer, net_id }
+        CopperSeg { x1: ax, y1: ay, x2: bx, y2: by, width, layer, net_id }
     } else {
-        CopperSeg { x1: bx, y1: by, x2: ax, y2: ay, layer, net_id }
+        CopperSeg { x1: bx, y1: by, x2: ax, y2: ay, width, layer, net_id }
     }
 }
 
@@ -530,6 +531,8 @@ fn make_copper_seg(ax: f64, ay: f64, bx: f64, by: f64, layer: u64, net_id: u64) 
 struct CopperVia {
     x: f64
     y: f64
+    size: f64
+    drill: f64
     net_id: u64
 }
 
@@ -574,6 +577,7 @@ fn materialize_copper(st: RouterState) -> (Vec<CopperSeg>, Vec<CopperVia>) {
     for r in st.routes {
         let n = r.cells.len()
         if n < 2 { continue }
+        let nc = st.net_class(r.net_id)
         let seg_start = idx_to_cell(st.cols, st.rows, r.cells[0])
         let prev = seg_start
         let cur_dx: i64 = 0
@@ -587,12 +591,14 @@ fn materialize_copper(st: RouterState) -> (Vec<CopperSeg>, Vec<CopperVia>) {
                     let y1 = st.cell_world_y(seg_start.y)
                     let x2 = st.cell_world_x(prev.x)
                     let y2 = st.cell_world_y(prev.y)
-                    segs.push(make_copper_seg(x1, y1, x2, y2, seg_start.layer, r.net_id))
+                    segs.push(make_copper_seg(x1, y1, x2, y2, nc.track_width, seg_start.layer, r.net_id))
                     in_seg = false
                 }
                 vias.push(CopperVia {
                     x: st.cell_world_x(prev.x)
                     y: st.cell_world_y(prev.y)
+                    size: nc.via_diameter
+                    drill: nc.via_drill
                     net_id: r.net_id
                 })
                 seg_start = cur
@@ -610,7 +616,7 @@ fn materialize_copper(st: RouterState) -> (Vec<CopperSeg>, Vec<CopperVia>) {
                     let y1 = st.cell_world_y(seg_start.y)
                     let x2 = st.cell_world_x(prev.x)
                     let y2 = st.cell_world_y(prev.y)
-                    segs.push(make_copper_seg(x1, y1, x2, y2, seg_start.layer, r.net_id))
+                    segs.push(make_copper_seg(x1, y1, x2, y2, nc.track_width, seg_start.layer, r.net_id))
                     seg_start = prev
                     cur_dx = dx
                     cur_dy = dy
@@ -623,7 +629,7 @@ fn materialize_copper(st: RouterState) -> (Vec<CopperSeg>, Vec<CopperVia>) {
             let y1 = st.cell_world_y(seg_start.y)
             let x2 = st.cell_world_x(prev.x)
             let y2 = st.cell_world_y(prev.y)
-            segs.push(make_copper_seg(x1, y1, x2, y2, seg_start.layer, r.net_id))
+            segs.push(make_copper_seg(x1, y1, x2, y2, nc.track_width, seg_start.layer, r.net_id))
         }
     }
     segs.sort_by { a, b =>
@@ -707,8 +713,64 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
     let clr = if min_clearance_mm > 0.0 { min_clearance_mm } else { 0.0 }
     let eps = 1e-6
 
+    // 0. Board-level constraint floor checks on routed copper
+    let max_tr: f64 = TRACE_RADIUS_MM
+    for i in 0..nsegs {
+        let s = segs[i]
+        if s.width + eps < b.rules.min_track_width {
+            return .Some(AuditFailure {
+                op: "verify_physical_drc"
+                kind: "phys_min_track_width"
+                message: "L${s.layer} track of net ${s.net_id} width=${fmt_mm3(s.width)}mm < min_track_width=${fmt_mm3(b.rules.min_track_width)}mm"
+            })
+        }
+        let r = s.width * 0.5
+        if r > max_tr { max_tr = r }
+    }
+    let max_vr: f64 = VIA_RADIUS_MM
+    let max_vd: f64 = 0.30
+    for i in 0..nvias {
+        let v = vias[i]
+        if v.size + eps < b.rules.min_via_diameter {
+            return .Some(AuditFailure {
+                op: "verify_physical_drc"
+                kind: "phys_min_via_diameter"
+                message: "via of net ${v.net_id} diameter=${fmt_mm3(v.size)}mm < min_via_diameter=${fmt_mm3(b.rules.min_via_diameter)}mm"
+            })
+        }
+        if v.drill + eps < b.rules.min_through_hole_diameter {
+            return .Some(AuditFailure {
+                op: "verify_physical_drc"
+                kind: "phys_min_through_hole_diameter"
+                message: "via of net ${v.net_id} drill=${fmt_mm3(v.drill)}mm < min_through_hole_diameter=${fmt_mm3(b.rules.min_through_hole_diameter)}mm"
+            })
+        }
+        let annular = (v.size - v.drill) * 0.5
+        if annular + eps < b.rules.min_via_annular_width {
+            return .Some(AuditFailure {
+                op: "verify_physical_drc"
+                kind: "phys_min_via_annular_width"
+                message: "via of net ${v.net_id} annular=${fmt_mm3(annular)}mm < min_via_annular_width=${fmt_mm3(b.rules.min_via_annular_width)}mm"
+            })
+        }
+        let r = v.size * 0.5
+        if r > max_vr { max_vr = r }
+        if v.drill > max_vd { max_vd = v.drill }
+    }
+
+    // Compute upper bound on pairwise clearance for sweep-line pruning
+    let max_clr = geom_max(clr, geom_max(b.rules.min_clearance, b.rules.default_net_class.clearance))
+    for k in b.rules.net_classes.keys_view() {
+        let nc_c = b.rules.net_class(k).clearance
+        if nc_c > max_clr { max_clr = nc_c }
+    }
+    let max_pour_clr = max_clr
+    for z in st.pour.zones {
+        if z.clearance > max_pour_clr { max_pour_clr = z.clearance }
+    }
+
     // 1. Track vs Track (same layer, X-sweep)
-    let tt_margin = 2.0 * TRACE_RADIUS_MM + clr + eps
+    let tt_margin = 2.0 * max_tr + max_clr + eps
     for i in 0..nsegs {
         let a = segs[i]
         let x_limit = a.x2 + tt_margin
@@ -719,7 +781,8 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
             if c.x1 > x_limit { break }
             if a.layer != c.layer || a.net_id == c.net_id { continue }
             if geom_max(c.y1, c.y2) < amin_y || geom_min(c.y1, c.y2) > amax_y { continue }
-            let gap = dist_seg_to_seg(a.x1, a.y1, a.x2, a.y2, c.x1, c.y1, c.x2, c.y2) - 2.0 * TRACE_RADIUS_MM
+            let req = geom_max(clr, b.rules.pairwise_clearance(a.net_id, c.net_id))
+            let gap = dist_seg_to_seg(a.x1, a.y1, a.x2, a.y2, c.x1, c.y1, c.x2, c.y2) - (a.width + c.width) * 0.5
             if gap <= eps {
                 return .Some(AuditFailure {
                     op: "verify_physical_drc"
@@ -727,27 +790,39 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                     message: "tracks of net ${a.net_id} and net ${c.net_id} overlap on L${a.layer} (gap=${fmt_mm3(gap)}mm)"
                 })
             }
-            if gap + eps < clr {
+            if gap + eps < req {
                 return .Some(AuditFailure {
                     op: "verify_physical_drc"
                     kind: "phys_track_clearance"
-                    message: "tracks of net ${a.net_id} and net ${c.net_id} on L${a.layer} have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(clr)}mm"
+                    message: "tracks of net ${a.net_id} and net ${c.net_id} on L${a.layer} have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(req)}mm"
                 })
             }
         }
     }
 
-    // 2. Via vs Via (all-layer through-vias, X-sweep)
-    let vv_margin = 2.0 * VIA_RADIUS_MM + clr + eps
+    // 2. Via vs Via (all-layer through-vias, X-sweep + min_hole_to_hole)
+    let vv_margin = geom_max(2.0 * max_vr + max_clr, max_vd + b.rules.min_hole_to_hole) + eps
     for i in 0..nvias {
         let a = vias[i]
         let x_limit = a.x + vv_margin
         for j in (i + 1)..nvias {
             let c = vias[j]
             if c.x > x_limit { break }
-            if a.net_id == c.net_id { continue }
             if geom_abs(c.y - a.y) > vv_margin { continue }
-            let gap = std.f64.hypot(a.x - c.x, a.y - c.y) - 2.0 * VIA_RADIUS_MM
+            let dist = std.f64.hypot(a.x - c.x, a.y - c.y)
+            if b.rules.min_hole_to_hole > 0.0 && dist > eps {
+                let hole_gap = dist - (a.drill + c.drill) * 0.5
+                if hole_gap + eps < b.rules.min_hole_to_hole {
+                    return .Some(AuditFailure {
+                        op: "verify_physical_drc"
+                        kind: "phys_min_hole_to_hole"
+                        message: "via drills of net ${a.net_id} and net ${c.net_id} have gap=${fmt_mm3(hole_gap)}mm < min_hole_to_hole=${fmt_mm3(b.rules.min_hole_to_hole)}mm"
+                    })
+                }
+            }
+            if a.net_id == c.net_id { continue }
+            let req = geom_max(clr, b.rules.pairwise_clearance(a.net_id, c.net_id))
+            let gap = dist - (a.size + c.size) * 0.5
             if gap <= eps {
                 return .Some(AuditFailure {
                     op: "verify_physical_drc"
@@ -755,18 +830,18 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                     message: "vias of net ${a.net_id} and net ${c.net_id} overlap at (${fmt_mm3(a.x)},${fmt_mm3(a.y)}) (gap=${fmt_mm3(gap)}mm)"
                 })
             }
-            if gap + eps < clr {
+            if gap + eps < req {
                 return .Some(AuditFailure {
                     op: "verify_physical_drc"
                     kind: "phys_via_clearance"
-                    message: "vias of net ${a.net_id} and net ${c.net_id} have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(clr)}mm"
+                    message: "vias of net ${a.net_id} and net ${c.net_id} have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(req)}mm"
                 })
             }
         }
     }
 
     // 3. Via vs Track (through-via spans all copper layers)
-    let vt_margin = VIA_RADIUS_MM + TRACE_RADIUS_MM + clr + eps
+    let vt_margin = max_vr + max_tr + max_clr + eps
     for i in 0..nsegs {
         let s = segs[i]
         let lo_x = s.x1 - vt_margin
@@ -779,7 +854,8 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
             if v.x > hi_x { break }
             if v.net_id == s.net_id { continue }
             if v.y < lo_y || v.y > hi_y { continue }
-            let gap = dist_pt_to_seg(v.x, v.y, s.x1, s.y1, s.x2, s.y2) - VIA_RADIUS_MM - TRACE_RADIUS_MM
+            let req = geom_max(clr, b.rules.pairwise_clearance(v.net_id, s.net_id))
+            let gap = dist_pt_to_seg(v.x, v.y, s.x1, s.y1, s.x2, s.y2) - (v.size + s.width) * 0.5
             if gap <= eps {
                 return .Some(AuditFailure {
                     op: "verify_physical_drc"
@@ -787,18 +863,18 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                     message: "via of net ${v.net_id} overlaps L${s.layer} track of net ${s.net_id} at (${fmt_mm3(v.x)},${fmt_mm3(v.y)}) (gap=${fmt_mm3(gap)}mm)"
                 })
             }
-            if gap + eps < clr {
+            if gap + eps < req {
                 return .Some(AuditFailure {
                     op: "verify_physical_drc"
                     kind: "phys_via_track_clearance"
-                    message: "via of net ${v.net_id} and L${s.layer} track of net ${s.net_id} have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(clr)}mm"
+                    message: "via of net ${v.net_id} and L${s.layer} track of net ${s.net_id} have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(req)}mm"
                 })
             }
         }
     }
 
     // 4. Track vs Pad (shared copper layer, including unconnected net_id == 0 pads)
-    let tp_margin = TRACE_RADIUS_MM + clr + eps
+    let tp_margin = max_tr + max_clr + eps
     for pi in 0..npads {
         let p = b.pads[pi]
         if !pad_is_finite(p) { continue }
@@ -813,7 +889,8 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
             if s.net_id == p.net_id { continue }
             if (pmask & (1u32 << s.layer.to_u32())) == 0 { continue }
             if geom_max(s.y1, s.y2) < p.y - rpad || geom_min(s.y1, s.y2) > p.y + rpad { continue }
-            let gap = dist_seg_to_pad(s.x1, s.y1, s.x2, s.y2, p) - TRACE_RADIUS_MM
+            let req = geom_max(clr, b.rules.pairwise_clearance(s.net_id, p.net_id))
+            let gap = dist_seg_to_pad(s.x1, s.y1, s.x2, s.y2, p) - s.width * 0.5
             if gap <= eps {
                 return .Some(AuditFailure {
                     op: "verify_physical_drc"
@@ -821,18 +898,18 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                     message: "L${s.layer} track of net ${s.net_id} overlaps pad ${p.fp_ref}.${p.number} (net ${p.net_id}) (gap=${fmt_mm3(gap)}mm)"
                 })
             }
-            if gap + eps < clr {
+            if gap + eps < req {
                 return .Some(AuditFailure {
                     op: "verify_physical_drc"
                     kind: "phys_track_pad_clearance"
-                    message: "L${s.layer} track of net ${s.net_id} and pad ${p.fp_ref}.${p.number} (net ${p.net_id}) have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(clr)}mm"
+                    message: "L${s.layer} track of net ${s.net_id} and pad ${p.fp_ref}.${p.number} (net ${p.net_id}) have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(req)}mm"
                 })
             }
         }
     }
 
     // 5. Via vs Pad (through-via spans all copper layers, including net_id == 0 pads)
-    let vp_margin = VIA_RADIUS_MM + clr + eps
+    let vp_margin = max_vr + max_clr + eps
     for pi in 0..npads {
         let p = b.pads[pi]
         if !pad_is_finite(p) { continue }
@@ -845,7 +922,8 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
             if v.x > hi_x { break }
             if v.net_id == p.net_id { continue }
             if geom_abs(v.y - p.y) > rpad { continue }
-            let gap = dist_pt_to_pad(v.x, v.y, p) - VIA_RADIUS_MM
+            let req = geom_max(clr, b.rules.pairwise_clearance(v.net_id, p.net_id))
+            let gap = dist_pt_to_pad(v.x, v.y, p) - v.size * 0.5
             if gap <= eps {
                 return .Some(AuditFailure {
                     op: "verify_physical_drc"
@@ -853,11 +931,11 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                     message: "via of net ${v.net_id} overlaps pad ${p.fp_ref}.${p.number} (net ${p.net_id}) at (${fmt_mm3(v.x)},${fmt_mm3(v.y)}) (gap=${fmt_mm3(gap)}mm)"
                 })
             }
-            if gap + eps < clr {
+            if gap + eps < req {
                 return .Some(AuditFailure {
                     op: "verify_physical_drc"
                     kind: "phys_via_pad_clearance"
-                    message: "via of net ${v.net_id} and pad ${p.fp_ref}.${p.number} (net ${p.net_id}) have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(clr)}mm"
+                    message: "via of net ${v.net_id} and pad ${p.fp_ref}.${p.number} (net ${p.net_id}) have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(req)}mm"
                 })
             }
         }
@@ -866,11 +944,12 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
     // 6. Pour vs Pour (same layer, different net, Y-bucket + X-sweep)
     let npours = st.pour_rects.len()
     let pour_idx = build_pour_y_buckets(st.pour_rects, st.layers)
-    let pp_margin = clr + eps
+    let pp_margin = max_pour_clr + eps
     for i in 0..npours {
         let a = st.pour_rects[i]
         let al = a.layer.to_u64()
         if al >= pour_idx.layers || pour_idx.num_bins == 0 { continue }
+        let za_clr = if a.zone_idx.to_u64() < st.pour.zones.len() { st.pour.zones[a.zone_idx.to_u64()].clearance } else { 0.0 }
         let x_limit = a.max_x + pp_margin
         let lo_y = a.min_y - pp_margin
         let hi_y = a.max_y + pp_margin
@@ -884,6 +963,8 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                 if c.min_x > x_limit { break }
                 if a.net_id == c.net_id { continue }
                 if c.max_y < lo_y || c.min_y > hi_y { continue }
+                let zc_clr = if c.zone_idx.to_u64() < st.pour.zones.len() { st.pour.zones[c.zone_idx.to_u64()].clearance } else { 0.0 }
+                let req = geom_max(geom_max(clr, geom_max(za_clr, zc_clr)), b.rules.pairwise_clearance(a.net_id, c.net_id))
                 let gap = dist_aabb_to_aabb(a.min_x, a.min_y, a.max_x, a.max_y, c.min_x, c.min_y, c.max_x, c.max_y)
                 if gap <= eps {
                     return .Some(AuditFailure {
@@ -892,11 +973,11 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                         message: "copper pours of net ${a.net_id} and net ${c.net_id} overlap on L${a.layer} (gap=${fmt_mm3(gap)}mm)"
                     })
                 }
-                if gap + eps < clr {
+                if gap + eps < req {
                     return .Some(AuditFailure {
                         op: "verify_physical_drc"
                         kind: "phys_pour_clearance"
-                        message: "copper pours of net ${a.net_id} and net ${c.net_id} on L${a.layer} have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(clr)}mm"
+                        message: "copper pours of net ${a.net_id} and net ${c.net_id} on L${a.layer} have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(req)}mm"
                     })
                 }
             }
@@ -904,7 +985,7 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
     }
 
     // 7. Pour vs Track (same layer, different net, Y-bucket + X-sweep)
-    let pt_margin = TRACE_RADIUS_MM + clr + eps
+    let pt_margin = max_tr + max_pour_clr + eps
     if npours > 0 && pour_idx.num_bins > 0 {
         for i in 0..nsegs {
             let s = segs[i]
@@ -923,7 +1004,9 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                     if r.max_x < lo_x { continue }
                     if r.net_id == s.net_id { continue }
                     if r.max_y < lo_y || r.min_y > hi_y { continue }
-                    let gap = dist_seg_to_aabb(s.x1, s.y1, s.x2, s.y2, r.min_x, r.min_y, r.max_x, r.max_y) - TRACE_RADIUS_MM
+                    let zr_clr = if r.zone_idx.to_u64() < st.pour.zones.len() { st.pour.zones[r.zone_idx.to_u64()].clearance } else { 0.0 }
+                    let req = geom_max(geom_max(clr, zr_clr), b.rules.pairwise_clearance(r.net_id, s.net_id))
+                    let gap = dist_seg_to_aabb(s.x1, s.y1, s.x2, s.y2, r.min_x, r.min_y, r.max_x, r.max_y) - s.width * 0.5
                     if gap <= eps {
                         return .Some(AuditFailure {
                             op: "verify_physical_drc"
@@ -931,11 +1014,11 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                             message: "L${s.layer} track of net ${s.net_id} overlaps copper pour of net ${r.net_id} (gap=${fmt_mm3(gap)}mm)"
                         })
                     }
-                    if gap + eps < clr {
+                    if gap + eps < req {
                         return .Some(AuditFailure {
                             op: "verify_physical_drc"
                             kind: "phys_pour_track_clearance"
-                            message: "L${s.layer} track of net ${s.net_id} and copper pour of net ${r.net_id} have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(clr)}mm"
+                            message: "L${s.layer} track of net ${s.net_id} and copper pour of net ${r.net_id} have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(req)}mm"
                         })
                     }
                 }
@@ -944,7 +1027,7 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
     }
 
     // 8. Pour vs Via (through-via spans all copper layers, different net)
-    let pv_margin = VIA_RADIUS_MM + clr + eps
+    let pv_margin = max_vr + max_pour_clr + eps
     if npours > 0 && pour_idx.num_bins > 0 {
         for j in 0..nvias {
             let v = vias[j]
@@ -963,7 +1046,9 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                         if r.max_x < lo_x { continue }
                         if v.net_id == r.net_id { continue }
                         if r.max_y < lo_y || r.min_y > hi_y { continue }
-                        let gap = dist_pt_to_aabb(v.x, v.y, r.min_x, r.min_y, r.max_x, r.max_y) - VIA_RADIUS_MM
+                        let zr_clr = if r.zone_idx.to_u64() < st.pour.zones.len() { st.pour.zones[r.zone_idx.to_u64()].clearance } else { 0.0 }
+                        let req = geom_max(geom_max(clr, zr_clr), b.rules.pairwise_clearance(r.net_id, v.net_id))
+                        let gap = dist_pt_to_aabb(v.x, v.y, r.min_x, r.min_y, r.max_x, r.max_y) - v.size * 0.5
                         if gap <= eps {
                             return .Some(AuditFailure {
                                 op: "verify_physical_drc"
@@ -971,11 +1056,11 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                                 message: "via of net ${v.net_id} overlaps L${r.layer} copper pour of net ${r.net_id} (gap=${fmt_mm3(gap)}mm)"
                             })
                         }
-                        if gap + eps < clr {
+                        if gap + eps < req {
                             return .Some(AuditFailure {
                                 op: "verify_physical_drc"
                                 kind: "phys_pour_via_clearance"
-                                message: "via of net ${v.net_id} and L${r.layer} copper pour of net ${r.net_id} have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(clr)}mm"
+                                message: "via of net ${v.net_id} and L${r.layer} copper pour of net ${r.net_id} have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(req)}mm"
                             })
                         }
                     }
@@ -985,7 +1070,7 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
     }
 
     // 9. Pour vs Pad (shared copper layer, including unconnected net_id == 0 pads)
-    let ppad_margin = clr + eps
+    let ppad_margin = max_pour_clr + eps
     if npours > 0 && pour_idx.num_bins > 0 {
         for pi in 0..npads {
             let p = b.pads[pi]
@@ -1009,6 +1094,8 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                         if r.max_x < lo_x { continue }
                         if r.net_id == p.net_id { continue }
                         if r.max_y < lo_y || r.min_y > hi_y { continue }
+                        let zr_clr = if r.zone_idx.to_u64() < st.pour.zones.len() { st.pour.zones[r.zone_idx.to_u64()].clearance } else { 0.0 }
+                        let req = geom_max(geom_max(clr, zr_clr), b.rules.pairwise_clearance(r.net_id, p.net_id))
                         let gap = dist_aabb_to_pad(r.min_x, r.min_y, r.max_x, r.max_y, p)
                         if gap <= eps {
                             return .Some(AuditFailure {
@@ -1017,11 +1104,11 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                                 message: "L${r.layer} copper pour of net ${r.net_id} overlaps pad ${p.fp_ref}.${p.number} (net ${p.net_id}) (gap=${fmt_mm3(gap)}mm)"
                             })
                         }
-                        if gap + eps < clr {
+                        if gap + eps < req {
                             return .Some(AuditFailure {
                                 op: "verify_physical_drc"
                                 kind: "phys_pour_pad_clearance"
-                                message: "L${r.layer} copper pour of net ${r.net_id} and pad ${p.fp_ref}.${p.number} (net ${p.net_id}) have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(clr)}mm"
+                                message: "L${r.layer} copper pour of net ${r.net_id} and pad ${p.fp_ref}.${p.number} (net ${p.net_id}) have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(req)}mm"
                             })
                         }
                     }
@@ -1053,9 +1140,19 @@ pub fn audit_lvs_connectivity(b: Board, st: RouterState, require_all_done: bool)
     for i in 0..ntot { uf.push(i) }
 
     let touch_eps = 1e-6
+    let max_tr: f64 = TRACE_RADIUS_MM
+    for s in segs {
+        let r = s.width * 0.5
+        if r > max_tr { max_tr = r }
+    }
+    let max_vr: f64 = VIA_RADIUS_MM
+    for v in vias {
+        let r = v.size * 0.5
+        if r > max_vr { max_vr = r }
+    }
 
     // Track–Track touching on same layer
-    let tt_m = 2.0 * TRACE_RADIUS_MM + touch_eps
+    let tt_m = 2.0 * max_tr + touch_eps
     for i in 0..nsegs {
         let a = segs[i]
         let x_limit = a.x2 + tt_m
@@ -1066,14 +1163,14 @@ pub fn audit_lvs_connectivity(b: Board, st: RouterState, require_all_done: bool)
             if c.x1 > x_limit { break }
             if a.layer != c.layer { continue }
             if geom_max(c.y1, c.y2) < amin_y || geom_min(c.y1, c.y2) > amax_y { continue }
-            if dist_seg_to_seg(a.x1, a.y1, a.x2, a.y2, c.x1, c.y1, c.x2, c.y2) <= tt_m {
+            if dist_seg_to_seg(a.x1, a.y1, a.x2, a.y2, c.x1, c.y1, c.x2, c.y2) <= (a.width + c.width) * 0.5 + touch_eps {
                 uf_union(mut uf, npads + i, npads + j)
             }
         }
     }
 
     // Via–Via touching
-    let vv_m = 2.0 * VIA_RADIUS_MM + touch_eps
+    let vv_m = 2.0 * max_vr + touch_eps
     for i in 0..nvias {
         let a = vias[i]
         let x_limit = a.x + vv_m
@@ -1081,14 +1178,14 @@ pub fn audit_lvs_connectivity(b: Board, st: RouterState, require_all_done: bool)
             let c = vias[j]
             if c.x > x_limit { break }
             if geom_abs(c.y - a.y) > vv_m { continue }
-            if std.f64.hypot(a.x - c.x, a.y - c.y) <= vv_m {
+            if std.f64.hypot(a.x - c.x, a.y - c.y) <= (a.size + c.size) * 0.5 + touch_eps {
                 uf_union(mut uf, npads + nsegs + i, npads + nsegs + j)
             }
         }
     }
 
     // Via–Track touching (through-via touches any layer)
-    let vt_m = VIA_RADIUS_MM + TRACE_RADIUS_MM + touch_eps
+    let vt_m = max_vr + max_tr + touch_eps
     for i in 0..nsegs {
         let s = segs[i]
         let lo_x = s.x1 - vt_m
@@ -1100,15 +1197,15 @@ pub fn audit_lvs_connectivity(b: Board, st: RouterState, require_all_done: bool)
             if v.x < lo_x { continue }
             if v.x > hi_x { break }
             if v.y < lo_y || v.y > hi_y { continue }
-            if dist_pt_to_seg(v.x, v.y, s.x1, s.y1, s.x2, s.y2) <= vt_m {
+            if dist_pt_to_seg(v.x, v.y, s.x1, s.y1, s.x2, s.y2) <= (v.size + s.width) * 0.5 + touch_eps {
                 uf_union(mut uf, npads + nsegs + j, npads + i)
             }
         }
     }
 
     // Track–Pad & Via–Pad touching
-    let tp_m = TRACE_RADIUS_MM + touch_eps
-    let vp_m = VIA_RADIUS_MM + touch_eps
+    let tp_m = max_tr + touch_eps
+    let vp_m = max_vr + touch_eps
     for pi in 0..npads {
         let p = b.pads[pi]
         if !pad_is_finite(p) { continue }
@@ -1122,7 +1219,7 @@ pub fn audit_lvs_connectivity(b: Board, st: RouterState, require_all_done: bool)
             if s.x2 < p.x - r_tp { continue }
             if (pmask & (1u32 << s.layer.to_u32())) == 0 { continue }
             if geom_max(s.y1, s.y2) < p.y - r_tp || geom_min(s.y1, s.y2) > p.y + r_tp { continue }
-            if dist_seg_to_pad(s.x1, s.y1, s.x2, s.y2, p) <= tp_m {
+            if dist_seg_to_pad(s.x1, s.y1, s.x2, s.y2, p) <= s.width * 0.5 + touch_eps {
                 uf_union(mut uf, pi, npads + i)
             }
         }
@@ -1134,7 +1231,7 @@ pub fn audit_lvs_connectivity(b: Board, st: RouterState, require_all_done: bool)
             if v.x < lo_vp { continue }
             if v.x > hi_vp { break }
             if geom_abs(v.y - p.y) > r_vp { continue }
-            if dist_pt_to_pad(v.x, v.y, p) <= vp_m {
+            if dist_pt_to_pad(v.x, v.y, p) <= v.size * 0.5 + touch_eps {
                 uf_union(mut uf, pi, npads + nsegs + j)
             }
         }
@@ -1170,10 +1267,11 @@ pub fn audit_lvs_connectivity(b: Board, st: RouterState, require_all_done: bool)
             for i in 0..nsegs {
                 let s = segs[i]
                 if s.layer >= pour_idx.layers { continue }
-                let lo_x = s.x1 - tp_m
-                let hi_x = s.x2 + tp_m
-                let lo_y = geom_min(s.y1, s.y2) - tp_m
-                let hi_y = geom_max(s.y1, s.y2) + tp_m
+                let sm = s.width * 0.5 + touch_eps
+                let lo_x = s.x1 - sm
+                let hi_x = s.x2 + sm
+                let lo_y = geom_min(s.y1, s.y2) - sm
+                let hi_y = geom_max(s.y1, s.y2) + sm
                 let b0 = pour_y_bin(lo_y, pour_idx.min_y, pour_idx.bin_h, pour_idx.num_bins)
                 let b1 = pour_y_bin(hi_y, pour_idx.min_y, pour_idx.bin_h, pour_idx.num_bins)
                 let l_off = s.layer * pour_idx.num_bins
@@ -1183,7 +1281,7 @@ pub fn audit_lvs_connectivity(b: Board, st: RouterState, require_all_done: bool)
                         if r.min_x > hi_x { break }
                         if r.max_x < lo_x { continue }
                         if r.max_y < lo_y || r.min_y > hi_y { continue }
-                        if dist_seg_to_aabb(s.x1, s.y1, s.x2, s.y2, r.min_x, r.min_y, r.max_x, r.max_y) <= tp_m {
+                        if dist_seg_to_aabb(s.x1, s.y1, s.x2, s.y2, r.min_x, r.min_y, r.max_x, r.max_y) <= sm {
                             uf_union(mut uf, npads + i, pour_base + j)
                         }
                     }
@@ -1192,10 +1290,11 @@ pub fn audit_lvs_connectivity(b: Board, st: RouterState, require_all_done: bool)
 
             for j in 0..nvias {
                 let v = vias[j]
-                let lo_x = v.x - vp_m
-                let hi_x = v.x + vp_m
-                let lo_y = v.y - vp_m
-                let hi_y = v.y + vp_m
+                let vm = v.size * 0.5 + touch_eps
+                let lo_x = v.x - vm
+                let hi_x = v.x + vm
+                let lo_y = v.y - vm
+                let hi_y = v.y + vm
                 let b0 = pour_y_bin(lo_y, pour_idx.min_y, pour_idx.bin_h, pour_idx.num_bins)
                 let b1 = pour_y_bin(hi_y, pour_idx.min_y, pour_idx.bin_h, pour_idx.num_bins)
                 for l in 0..pour_idx.layers {
@@ -1206,7 +1305,7 @@ pub fn audit_lvs_connectivity(b: Board, st: RouterState, require_all_done: bool)
                             if r.min_x > hi_x { break }
                             if r.max_x < lo_x { continue }
                             if r.max_y < lo_y || r.min_y > hi_y { continue }
-                            if dist_pt_to_aabb(v.x, v.y, r.min_x, r.min_y, r.max_x, r.max_y) <= vp_m {
+                            if dist_pt_to_aabb(v.x, v.y, r.min_x, r.min_y, r.max_x, r.max_y) <= vm {
                                 uf_union(mut uf, npads + nsegs + j, pour_base + i)
                             }
                         }
@@ -1311,7 +1410,7 @@ pub fn audit_routed_board_full(b: Board, st: RouterState) -> Option<AuditFailure
     if audit_routed_board(st) is .Some(f) {
         return .Some(move f)
     }
-    if audit_physical_drc(b, st, MIN_CLEARANCE_MM) is .Some(f) {
+    if audit_physical_drc(b, st, b.rules.min_clearance) is .Some(f) {
         return .Some(move f)
     }
     audit_lvs_connectivity(b, st, true)

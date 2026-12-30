@@ -1,0 +1,709 @@
+namespace pcbviz.core
+
+pub const DEFAULT_PRIORITY: i64 = 2147483647
+
+@derive(Copy, Eq, Show)
+pub struct NetClass {
+    pub clearance: f64
+    pub track_width: f64
+    pub via_diameter: f64
+    pub via_drill: f64
+}
+
+pub struct DesignRules {
+    pub from_project: bool
+    pub class_count: u64
+    pub min_clearance: f64
+    pub min_track_width: f64
+    pub min_via_diameter: f64
+    pub min_via_annular_width: f64
+    pub min_through_hole_diameter: f64
+    pub min_hole_clearance: f64
+    pub min_hole_to_hole: f64
+    pub min_copper_edge_clearance: f64
+    pub default_net_class: NetClass
+    pub net_classes: Map<u64, NetClass>
+}
+
+pub fn legacy_default_net_class() -> NetClass {
+    NetClass {
+        clearance: MIN_CLEARANCE_MM
+        track_width: TRACE_WIDTH_MM
+        via_diameter: VIA_RADIUS_MM * 2.0
+        via_drill: 0.30
+    }
+}
+
+pub fn default_design_rules() -> DesignRules {
+    DesignRules {
+        from_project: false
+        class_count: 1
+        min_clearance: MIN_CLEARANCE_MM
+        min_track_width: 0.0
+        min_via_diameter: 0.0
+        min_via_annular_width: 0.0
+        min_through_hole_diameter: 0.0
+        min_hole_clearance: MIN_CLEARANCE_MM
+        min_hole_to_hole: 0.0
+        min_copper_edge_clearance: 0.0
+        default_net_class: legacy_default_net_class()
+        net_classes: Map.new()
+    }
+}
+
+pub fn DesignRules.clamp_net_class(r: DesignRules, nc: NetClass) -> NetClass {
+    let tw = if nc.track_width > r.min_track_width { nc.track_width } else { r.min_track_width }
+    let vd = if nc.via_drill > r.min_through_hole_diameter { nc.via_drill } else { r.min_through_hole_diameter }
+    let min_ann_dia = vd + 2.0 * r.min_via_annular_width
+    let vs = nc.via_diameter
+    if r.min_via_diameter > vs { vs = r.min_via_diameter }
+    if min_ann_dia > vs { vs = min_ann_dia }
+    let clr = if nc.clearance > r.min_clearance { nc.clearance } else { r.min_clearance }
+    NetClass {
+        clearance: clr
+        track_width: tw
+        via_diameter: vs
+        via_drill: vd
+    }
+}
+
+pub fn DesignRules.net_class(r: DesignRules, net_id: u64) -> NetClass {
+    let raw = r.net_classes.lookup(net_id) ?? r.default_net_class
+    r.clamp_net_class(raw)
+}
+
+pub fn DesignRules.pairwise_clearance(r: DesignRules, net_a: u64, net_b: u64) -> f64 {
+    let ca = r.net_class(net_a).clearance
+    let cb = r.net_class(net_b).clearance
+    let c = if ca > cb { ca } else { cb }
+    if r.min_clearance > c { r.min_clearance } else { c }
+}
+
+pub fn DesignRules.base_grid_pitch(r: DesignRules) -> f64 {
+    let def = r.clamp_net_class(r.default_net_class)
+    let min_default_pitch = def.track_width + def.clearance + 0.005
+    if min_default_pitch > 0.40 { min_default_pitch } else { 0.40 }
+}
+
+/// Non-backtracking O(N*M) wildcard glob matcher supporting `*` (0+ chars) and `?` (1 char).
+/// Operates on UTF-8 bytes (`*` and `?` are ASCII); zero allocations and zero recursion.
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let plen = pattern.len()
+    let tlen = text.len()
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0
+
+    while ti < tlen {
+        if pi < plen && pattern.byte(pi) == 42u8 {
+            // '*'
+            star_pi = .Some(pi)
+            star_ti = ti
+            pi += 1
+        } else if pi < plen && (pattern.byte(pi) == 63u8 || pattern.byte(pi) == text.byte(ti)) {
+            // '?' or exact byte match
+            pi += 1
+            ti += 1
+        } else if star_pi is .Some(sp) {
+            pi = sp + 1
+            star_ti += 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < plen && pattern.byte(pi) == 42u8 {
+        pi += 1
+    }
+    pi == plen
+}
+
+priv struct RawNetClassDef {
+    name: str
+    priority: i64
+    decl_order: u64
+    clearance: Option<f64>
+    track_width: Option<f64>
+    via_diameter: Option<f64>
+    via_drill: Option<f64>
+}
+
+priv struct RawNetClassPattern {
+    pattern: str
+    netclass: str
+}
+
+priv fn json_bad_to_parse_error(b: std.json.Bad) -> ParseError {
+    ParseError {
+        message: "invalid .kicad_pro JSON: ${b.format()}"
+        pos: b.offset()
+    }
+}
+
+priv fn read_nonneg_f64(c: std.json.Cursor, label: str) -> f64 fails { ParseError } {
+    let v = c.as_f64() catch { b => fail json_bad_to_parse_error(b) }
+    if !v.is_finite() || v < 0.0 {
+        fail ParseError { message: "invalid .kicad_pro $label: must be finite and >= 0", pos: c.offset() }
+    }
+    v
+}
+
+priv fn read_opt_nonneg_f64(c: std.json.Cursor, label: str) -> Option<f64> fails { ParseError } {
+    let k = c.kind() catch { b => fail json_bad_to_parse_error(b) }
+    if k == .Null {
+        return .None
+    }
+    .Some(read_nonneg_f64(c, label)?)
+}
+
+priv fn parse_board_rules(c: std.json.Cursor, mut rules: DesignRules) fails { ParseError } {
+    let k = c.kind() catch { b => fail json_bad_to_parse_error(b) }
+    if k == .Null {
+        return
+    }
+    if k != .Object {
+        fail ParseError { message: "invalid .kicad_pro board.design_settings.rules: expected object", pos: c.offset() }
+    }
+    let cur = c
+    while true {
+        let next = cur.next_field() catch { b => fail json_bad_to_parse_error(b) }
+        let .Some(f) = next else { break }
+        if f.key_eq("min_clearance") {
+            rules.min_clearance = read_nonneg_f64(f.value, "min_clearance")?
+        } else if f.key_eq("min_track_width") {
+            rules.min_track_width = read_nonneg_f64(f.value, "min_track_width")?
+        } else if f.key_eq("min_via_diameter") {
+            rules.min_via_diameter = read_nonneg_f64(f.value, "min_via_diameter")?
+        } else if f.key_eq("min_via_annular_width") {
+            rules.min_via_annular_width = read_nonneg_f64(f.value, "min_via_annular_width")?
+        } else if f.key_eq("min_through_hole_diameter") {
+            rules.min_through_hole_diameter = read_nonneg_f64(f.value, "min_through_hole_diameter")?
+        } else if f.key_eq("min_hole_clearance") {
+            rules.min_hole_clearance = read_nonneg_f64(f.value, "min_hole_clearance")?
+        } else if f.key_eq("min_hole_to_hole") {
+            rules.min_hole_to_hole = read_nonneg_f64(f.value, "min_hole_to_hole")?
+        } else if f.key_eq("min_copper_edge_clearance") {
+            rules.min_copper_edge_clearance = read_nonneg_f64(f.value, "min_copper_edge_clearance")?
+        }
+    }
+}
+
+priv fn parse_board_section(c: std.json.Cursor, mut rules: DesignRules) fails { ParseError } {
+    let k = c.kind() catch { b => fail json_bad_to_parse_error(b) }
+    if k == .Null {
+        return
+    }
+    if k != .Object {
+        fail ParseError { message: "invalid .kicad_pro board: expected object", pos: c.offset() }
+    }
+    let cur = c
+    while true {
+        let next = cur.next_field() catch { b => fail json_bad_to_parse_error(b) }
+        let .Some(f) = next else { break }
+        if f.key_eq("design_settings") {
+            let dk = f.value.kind() catch { b => fail json_bad_to_parse_error(b) }
+            if dk == .Null { continue }
+            if dk != .Object {
+                fail ParseError { message: "invalid .kicad_pro board.design_settings: expected object", pos: f.value.offset() }
+            }
+            let dcur = f.value
+            while true {
+                let dnext = dcur.next_field() catch { b => fail json_bad_to_parse_error(b) }
+                let .Some(df) = dnext else { break }
+                if df.key_eq("rules") {
+                    parse_board_rules(df.value, mut rules)?
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_net_classes_array(c: std.json.Cursor, mut out: Vec<RawNetClassDef>) fails { ParseError } {
+    let k = c.kind() catch { b => fail json_bad_to_parse_error(b) }
+    if k == .Null {
+        return
+    }
+    if k != .Array {
+        fail ParseError { message: "invalid .kicad_pro net_settings.classes: expected array", pos: c.offset() }
+    }
+    let cur = c
+    let idx: u64 = 0
+    while true {
+        let next = cur.next_elem() catch { b => fail json_bad_to_parse_error(b) }
+        let .Some(elem) = next else { break }
+        let ek = elem.kind() catch { b => fail json_bad_to_parse_error(b) }
+        if ek != .Object {
+            fail ParseError { message: "invalid .kicad_pro net class entry: expected object", pos: elem.offset() }
+        }
+        let name = ""
+        let priority: Option<i64> = .None
+        let clearance: Option<f64> = .None
+        let track_width: Option<f64> = .None
+        let via_diameter: Option<f64> = .None
+        let via_drill: Option<f64> = .None
+
+        let ecur = elem
+        while true {
+            let fnext = ecur.next_field() catch { b => fail json_bad_to_parse_error(b) }
+            let .Some(f) = fnext else { break }
+            if f.key_eq("name") {
+                name = f.value.as_str() catch { b => fail json_bad_to_parse_error(b) }
+            } else if f.key_eq("priority") {
+                let pk = f.value.kind() catch { b => fail json_bad_to_parse_error(b) }
+                if pk != .Null {
+                    let pv = f.value.as_i64() catch { b => fail json_bad_to_parse_error(b) }
+                    priority = .Some(pv)
+                }
+            } else if f.key_eq("clearance") {
+                clearance = read_opt_nonneg_f64(f.value, "clearance")?
+            } else if f.key_eq("track_width") {
+                track_width = read_opt_nonneg_f64(f.value, "track_width")?
+            } else if f.key_eq("via_diameter") {
+                via_diameter = read_opt_nonneg_f64(f.value, "via_diameter")?
+            } else if f.key_eq("via_drill") {
+                via_drill = read_opt_nonneg_f64(f.value, "via_drill")?
+            }
+        }
+        if !name.is_empty() {
+            let eff_prio = match priority {
+                .Some(p) => p
+                .None => if name == "Default" { DEFAULT_PRIORITY } else { idx.to_i64() }
+            }
+            out.push(RawNetClassDef {
+                name: move name
+                priority: eff_prio
+                decl_order: idx
+                clearance
+                track_width
+                via_diameter
+                via_drill
+            })
+        }
+        idx += 1
+    }
+}
+
+priv fn parse_netclass_assignments(c: std.json.Cursor, mut out: Map<str, Vec<str>>) fails { ParseError } {
+    let k = c.kind() catch { b => fail json_bad_to_parse_error(b) }
+    if k == .Null {
+        return
+    }
+    if k != .Object {
+        fail ParseError { message: "invalid .kicad_pro netclass_assignments: expected object", pos: c.offset() }
+    }
+    let cur = c
+    while true {
+        let next = cur.next_field() catch { b => fail json_bad_to_parse_error(b) }
+        let .Some(f) = next else { break }
+        let net_name = f.key_str() catch { b => fail json_bad_to_parse_error(b) }
+        let vk = f.value.kind() catch { b => fail json_bad_to_parse_error(b) }
+        if vk == .Null { continue }
+        if vk != .Array {
+            fail ParseError { message: "invalid .kicad_pro netclass_assignments value: expected array", pos: f.value.offset() }
+        }
+        let classes: Vec<str> = []
+        let acur = f.value
+        while true {
+            let anext = acur.next_elem() catch { b => fail json_bad_to_parse_error(b) }
+            let .Some(elem) = anext else { break }
+            let cname = elem.as_str() catch { b => fail json_bad_to_parse_error(b) }
+            classes.push(move cname)
+        }
+        out.insert(move net_name, move classes)
+    }
+}
+
+priv fn parse_netclass_patterns(c: std.json.Cursor, mut out: Vec<RawNetClassPattern>) fails { ParseError } {
+    let k = c.kind() catch { b => fail json_bad_to_parse_error(b) }
+    if k == .Null {
+        return
+    }
+    if k != .Array {
+        fail ParseError { message: "invalid .kicad_pro netclass_patterns: expected array", pos: c.offset() }
+    }
+    let cur = c
+    while true {
+        let next = cur.next_elem() catch { b => fail json_bad_to_parse_error(b) }
+        let .Some(elem) = next else { break }
+        let ek = elem.kind() catch { b => fail json_bad_to_parse_error(b) }
+        if ek != .Object {
+            fail ParseError { message: "invalid .kicad_pro netclass_patterns entry: expected object", pos: elem.offset() }
+        }
+        let pattern = ""
+        let netclass = ""
+        let ecur = elem
+        while true {
+            let fnext = ecur.next_field() catch { b => fail json_bad_to_parse_error(b) }
+            let .Some(f) = fnext else { break }
+            if f.key_eq("pattern") {
+                pattern = f.value.as_str() catch { b => fail json_bad_to_parse_error(b) }
+            } else if f.key_eq("netclass") {
+                netclass = f.value.as_str() catch { b => fail json_bad_to_parse_error(b) }
+            }
+        }
+        if !pattern.is_empty() && !netclass.is_empty() {
+            out.push(RawNetClassPattern { pattern: move pattern, netclass: move netclass })
+        }
+    }
+}
+
+priv fn resolve_net_class_chain(
+    move matched: Vec<u64>,
+    defs: Vec<RawNetClassDef>,
+    fallback: NetClass,
+) -> NetClass {
+    let order = matched
+    order.sort_by { a, b =>
+        let da = defs[a]
+        let db = defs[b]
+        if da.priority < db.priority {
+            .Less
+        } else if da.priority > db.priority {
+            .Greater
+        } else if da.decl_order < db.decl_order {
+            .Less
+        } else if da.decl_order > db.decl_order {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let clr: Option<f64> = .None
+    let tw: Option<f64> = .None
+    let vd: Option<f64> = .None
+    let vdr: Option<f64> = .None
+    for idx in order {
+        let d = defs[idx]
+        if clr is .None && d.clearance is .Some(v) { clr = .Some(v) }
+        if tw is .None && d.track_width is .Some(v) { tw = .Some(v) }
+        if vd is .None && d.via_diameter is .Some(v) { vd = .Some(v) }
+        if vdr is .None && d.via_drill is .Some(v) { vdr = .Some(v) }
+    }
+    NetClass {
+        clearance: clr ?? fallback.clearance
+        track_width: tw ?? fallback.track_width
+        via_diameter: vd ?? fallback.via_diameter
+        via_drill: vdr ?? fallback.via_drill
+    }
+}
+
+/// Parses an optional KiCad `.kicad_pro` JSON project file and resolves per-net `NetClass`
+/// assignments for `nets` using KiCad's ascending-priority + `null`-inheritance rules.
+pub fn parse_kicad_pro(pro_src: Option<str>, nets: Vec<Net>) -> DesignRules fails { ParseError } {
+    let .Some(src) = pro_src else {
+        return default_design_rules()
+    }
+    let bytes = std.bytes.of_str(src)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let rk = root.kind() catch { b => fail json_bad_to_parse_error(b) }
+    if rk != .Object {
+        fail ParseError { message: "invalid .kicad_pro JSON: expected root object", pos: root.offset() }
+    }
+    // Validate the entire JSON syntax and reject trailing garbage fail-closed.
+    let validator = root
+    validator.skip_value() catch { b => fail json_bad_to_parse_error(b) }
+    if !validator.at_end() {
+        fail ParseError { message: "invalid .kicad_pro JSON: unexpected trailing tokens", pos: validator.offset() }
+    }
+
+    let rules = DesignRules {
+        from_project: true
+        class_count: 1
+        min_clearance: 0.0
+        min_track_width: 0.0
+        min_via_diameter: 0.0
+        min_via_annular_width: 0.0
+        min_through_hole_diameter: 0.0
+        min_hole_clearance: 0.0
+        min_hole_to_hole: 0.0
+        min_copper_edge_clearance: 0.0
+        default_net_class: legacy_default_net_class()
+        net_classes: Map.new()
+    }
+
+    let class_defs: Vec<RawNetClassDef> = []
+    let assignments: Map<str, Vec<str>> = Map.new()
+    let patterns: Vec<RawNetClassPattern> = []
+
+    let cur = root
+    while true {
+        let next = cur.next_field() catch { b => fail json_bad_to_parse_error(b) }
+        let .Some(f) = next else { break }
+        if f.key_eq("board") {
+            parse_board_section(f.value, mut rules)?
+        } else if f.key_eq("net_settings") {
+            let nk = f.value.kind() catch { b => fail json_bad_to_parse_error(b) }
+            if nk == .Null { continue }
+            if nk != .Object {
+                fail ParseError { message: "invalid .kicad_pro net_settings: expected object", pos: f.value.offset() }
+            }
+            let ncur = f.value
+            while true {
+                let nnext = ncur.next_field() catch { b => fail json_bad_to_parse_error(b) }
+                let .Some(nf) = nnext else { break }
+                if nf.key_eq("classes") {
+                    parse_net_classes_array(nf.value, mut class_defs)?
+                } else if nf.key_eq("netclass_assignments") {
+                    parse_netclass_assignments(nf.value, mut assignments)?
+                } else if nf.key_eq("netclass_patterns") {
+                    parse_netclass_patterns(nf.value, mut patterns)?
+                }
+            }
+        }
+    }
+
+    // Build class-name -> index lookup (first definition wins for duplicate names)
+    let class_by_name: Map<str, u64> = Map.new()
+    let default_idx: Option<u64> = .None
+    for i in 0..class_defs.len() {
+        let cname = class_defs[i].name.clone()
+        if !class_by_name.contains(cname) {
+            if cname == "Default" {
+                default_idx = .Some(i)
+            }
+            class_by_name.insert(move cname, i)
+        }
+    }
+    rules.class_count = if class_by_name.len() > 0 { class_by_name.len() } else { 1 }
+
+    // Resolve Default net class first
+    let legacy = legacy_default_net_class()
+    let default_nc = match default_idx {
+        .Some(di) => {
+            let d = class_defs[di]
+            NetClass {
+                clearance: d.clearance ?? legacy.clearance
+                track_width: d.track_width ?? legacy.track_width
+                via_diameter: d.via_diameter ?? legacy.via_diameter
+                via_drill: d.via_drill ?? legacy.via_drill
+            }
+        }
+        .None => legacy
+    }
+    rules.default_net_class = rules.clamp_net_class(default_nc)
+
+    // Resolve per-net classes for every named net
+    for net in nets {
+        if net.id == 0 || net.name.is_empty() { continue }
+        let matched: Vec<u64> = []
+        let seen: Set<u64> = Set.new()
+
+        // 1. Explicit netclass_assignments
+        if assignments.get_view(net.name) is .Some(cnames) {
+            for cname in cnames {
+                if class_by_name.lookup(cname) is .Some(ci) {
+                    if seen.insert(ci) {
+                        matched.push(ci)
+                    }
+                }
+            }
+        }
+
+        // 2. Wildcard netclass_patterns
+        for pat in patterns {
+            if glob_match(pat.pattern, net.name) {
+                if class_by_name.lookup(pat.netclass) is .Some(ci) {
+                    if seen.insert(ci) {
+                        matched.push(ci)
+                    }
+                }
+            }
+        }
+
+        if matched.len() > 0 {
+            if default_idx is .Some(di) {
+                if seen.insert(di) {
+                    matched.push(di)
+                }
+            }
+            let resolved = resolve_net_class_chain(move matched, class_defs, rules.default_net_class)
+            let clamped = rules.clamp_net_class(resolved)
+            rules.net_classes.insert(net.id, clamped)
+        }
+    }
+
+    rules
+}
+
+test "glob_match handles wildcards, single-char, and edge cases" {
+    assert glob_match("*", "")
+    assert glob_match("*", "+12V_KICK")
+    assert glob_match("***", "abc")
+    assert glob_match("+12V*", "+12V")
+    assert glob_match("+12V*", "+12V_KICK")
+    assert !glob_match("+12V*", "-12V_KICK")
+    assert glob_match("*_PWR_*", "A_PWR_B")
+    assert !glob_match("*_PWR_*", "A_PWR")
+    assert glob_match("PWR_??", "PWR_IN")
+    assert !glob_match("PWR_??", "PWR_1")
+    assert !glob_match("PWR_??", "PWR_123")
+    assert glob_match("?12V*", "+12V_FM")
+    assert glob_match("?12V*", "-12V")
+    assert !glob_match("?12V*", "12V")
+    assert glob_match("", "")
+    assert !glob_match("", "a")
+}
+
+test "parse_kicad_pro returns legacy defaults when absent" {
+    let nets: Vec<Net> = [Net { id: 1, name: "+12V" }]
+    let r = parse_kicad_pro(.None, nets)?
+    assert !r.from_project
+    assert r.class_count == 1
+    assert r.min_clearance == 0.127
+    assert r.min_hole_clearance == 0.127
+    assert r.min_copper_edge_clearance == 0.0
+    assert r.default_net_class.track_width == 0.22
+    assert r.default_net_class.via_diameter == 0.56
+    assert r.default_net_class.via_drill == 0.30
+    assert r.default_net_class.clearance == 0.127
+    assert r.base_grid_pitch() == 0.40
+    assert r.pairwise_clearance(1, 2) == 0.127
+}
+
+test "parse_kicad_pro resolves ascending priority, null inheritance, globs, and board floors" {
+    let pro = """
+{
+  "board": {
+    "design_settings": {
+      "rules": {
+        "min_clearance": 0.15,
+        "min_track_width": 0.18,
+        "min_via_diameter": 0.50,
+        "min_via_annular_width": 0.12,
+        "min_through_hole_diameter": 0.30,
+        "min_hole_clearance": 0.25,
+        "min_hole_to_hole": 0.25,
+        "min_copper_edge_clearance": 0.40
+      }
+    }
+  },
+  "net_settings": {
+    "classes": [
+      {
+        "name": "Default",
+        "priority": 2147483647,
+        "clearance": 0.20,
+        "track_width": 0.25,
+        "via_diameter": 0.60,
+        "via_drill": 0.30
+      },
+      {
+        "name": "HighVoltage",
+        "priority": 0,
+        "clearance": 0.40,
+        "track_width": null,
+        "via_diameter": null,
+        "via_drill": null
+      },
+      {
+        "name": "Power",
+        "priority": 5,
+        "clearance": 0.25,
+        "track_width": 0.50,
+        "via_diameter": 0.70,
+        "via_drill": null
+      },
+      {
+        "name": "Tiny",
+        "priority": 2,
+        "clearance": 0.10,
+        "track_width": 0.10,
+        "via_diameter": 0.40,
+        "via_drill": 0.20
+      }
+    ],
+    "netclass_assignments": {
+      "HV_PWR": ["Power", "HighVoltage"],
+      "TINY_SIG": ["Tiny"]
+    },
+    "netclass_patterns": [
+      { "pattern": "?12V*", "netclass": "Power" },
+      { "pattern": "HV_*", "netclass": "HighVoltage" }
+    ]
+  }
+}
+"""
+    let nets: Vec<Net> = [
+        Net { id: 0, name: "" },
+        Net { id: 1, name: "SIG_A" },
+        Net { id: 2, name: "+12V_KICK" },
+        Net { id: 3, name: "HV_PWR" },
+        Net { id: 4, name: "TINY_SIG" },
+        Net { id: 5, name: "HV_SENSE" },
+    ]
+    let r = parse_kicad_pro(.Some(pro), nets)?
+    assert r.from_project
+    assert r.class_count == 4
+    assert r.min_clearance == 0.15
+    assert r.min_track_width == 0.18
+    assert r.min_via_diameter == 0.50
+    assert r.min_via_annular_width == 0.12
+    assert r.min_through_hole_diameter == 0.30
+    assert r.min_hole_clearance == 0.25
+    assert r.min_hole_to_hole == 0.25
+    assert r.min_copper_edge_clearance == 0.40
+
+    // Adaptive pitch: max(0.40, 0.25 + 0.20 + 0.005) = 0.455
+    assert (r.base_grid_pitch() - 0.455).abs() < 1e-9
+
+    // SIG_A -> Default
+    let nc_sig = r.net_class(1)
+    assert nc_sig.track_width == 0.25
+    assert nc_sig.clearance == 0.20
+    assert nc_sig.via_diameter == 0.60
+    assert nc_sig.via_drill == 0.30
+
+    // +12V_KICK -> matched by pattern "?12V*" -> Power (inherits via_drill=0.30 from Default)
+    let nc_pwr = r.net_class(2)
+    assert nc_pwr.track_width == 0.50
+    assert nc_pwr.clearance == 0.25
+    assert nc_pwr.via_diameter == 0.70
+    assert nc_pwr.via_drill == 0.30
+
+    // HV_PWR -> HighVoltage (prio 0: clearance=0.40, track_width=null) + Power (prio 5: track_width=0.50, via_diameter=0.70) + Default (via_drill=0.30)
+    let nc_hv_pwr = r.net_class(3)
+    assert nc_hv_pwr.clearance == 0.40
+    assert nc_hv_pwr.track_width == 0.50
+    assert nc_hv_pwr.via_diameter == 0.70
+    assert nc_hv_pwr.via_drill == 0.30
+
+    // TINY_SIG -> clamped up to board floors:
+    // min_clearance=0.15, min_track_width=0.18, min_through_hole_diameter=0.30,
+    // via_diameter = max(0.40, 0.50, 0.30 + 2*0.12 = 0.54) = 0.54
+    let nc_tiny = r.net_class(4)
+    assert nc_tiny.clearance == 0.15
+    assert nc_tiny.track_width == 0.18
+    assert nc_tiny.via_drill == 0.30
+    assert (nc_tiny.via_diameter - 0.54).abs() < 1e-9
+
+    // HV_SENSE -> matched by pattern "HV_*" -> HighVoltage + Default
+    let nc_hv_sense = r.net_class(5)
+    assert nc_hv_sense.clearance == 0.40
+    assert nc_hv_sense.track_width == 0.25
+
+    // Symmetric pairwise clearance: max(nc(A).clearance, nc(B).clearance, min_clearance)
+    assert r.pairwise_clearance(1, 3) == 0.40
+    assert r.pairwise_clearance(3, 1) == 0.40
+    assert r.pairwise_clearance(1, 2) == 0.25
+    assert r.pairwise_clearance(1, 4) == 0.20
+}
+
+test "parse_kicad_pro fails closed with ParseError on malformed JSON" {
+    let nets: Vec<Net> = []
+    let bad_inputs: Vec<str> = [
+        "",
+        "{",
+        "[]",
+        "{\"board\": {}} trailing",
+        "{\"board\": {\"design_settings\": {\"rules\": {\"min_clearance\": \"bad\"}}}}",
+        "{\"board\": {\"design_settings\": {\"rules\": {\"min_clearance\": -0.1}}}}",
+        "{\"net_settings\": {\"classes\": \"not_array\"}}",
+        "{\"net_settings\": {\"netclass_assignments\": {\"+12V\": \"Power\"}}}",
+        "{\"net_settings\": {\"netclass_patterns\": [123]}}",
+    ]
+    for bad in bad_inputs {
+        let res = try parse_kicad_pro(.Some(bad.clone()), nets)
+        assert res.is_err()
+    }
+}
