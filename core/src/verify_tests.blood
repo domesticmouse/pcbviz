@@ -253,7 +253,7 @@ fn gen_kicad_like_src(mut t: std.Tape) -> str {
     let high_net_ids: [u64; 3] = [65536, 70000, 131072]
     let high_net_names: [str; 3] = ["HI_A", "HI_B", "HI_C"]
     for i in 0..nitems {
-        let kind = t.pick(9)
+        let kind = t.pick(10)
         if kind == 0 {
             let ex = if t.pick(4) == 0 { gen_coord_str(mut t) } else { "${t.uint_span(1, 30)}" }
             let ey = if t.pick(4) == 0 { gen_coord_str(mut t) } else { "${t.uint_span(1, 30)}" }
@@ -394,12 +394,33 @@ fn gen_kicad_like_src(mut t: std.Tape) -> str {
                 out.push_u64(high_net_ids[ni])
                 out.push_str(" \"")
                 out.push_str(high_net_names[ni])
-                out.push_str("\"))) ")
+                out.push_str("\")) ")
             } else {
                 out.push_str("(net \"N")
                 out.push_u64(t.uint_span(0, 4))
-                out.push_str("\"))) ")
+                out.push_str("\")) ")
             }
+            if t.pick(3) == 0 {
+                // Footprint-embedded Copper Zone (named or netless) with min_thickness and island_removal_mode
+                let znet = if t.pick(4) == 0 { "" } else if use_high_nets { high_net_names[t.pick(3)] } else { "N1" }
+                let mt_vals: [str; 5] = ["0.0", "0.2", "0.6", "1.2", "-0.5"]
+                let im_mode = t.pick(4)
+                out.push_str("(zone (net \"")
+                out.push_str(znet)
+                out.push_str("\") (layer \"L0.Cu\") (min_thickness ")
+                out.push_str(mt_vals[t.pick(5)])
+                out.push_str(") (fill yes (island_removal_mode ")
+                out.push_u64(im_mode)
+                out.push_str(")")
+                if im_mode == 2 && t.bool() {
+                    let iam_vals: [str; 4] = ["-1.0", "0.0", "4.0", "25.0"]
+                    out.push_str(" (island_area_min ")
+                    out.push_str(iam_vals[t.pick(4)])
+                    out.push_str(")")
+                }
+                out.push_str(") (polygon (pts (xy 2 2) (xy 12 2) (xy 12 10) (xy 2 10)))) ")
+            }
+            out.push_str(") ")
         } else if kind == 4 {
             // Polygon Keepout Zone: convex, concave, degenerate (< 3 vertices), self-intersecting, or via-only
             let zkind = t.pick(6)
@@ -485,6 +506,27 @@ fn gen_kicad_like_src(mut t: std.Tape) -> str {
             } else {
                 out.push_str("(net \"N1\")) ")
             }
+        } else if kind == 8 {
+            // Top-level Copper Zone exercising min_thickness and island_removal_mode 0/1/2
+            let mt_vals: [str; 6] = ["0.0", "0.2", "0.5", "0.8", "1e6", "-0.1"]
+            let im_mode = t.pick(3)
+            let znet = if t.pick(5) == 0 { "" } else if use_high_nets { high_net_names[t.pick(3)] } else { "N1" }
+            out.push_str("(zone (net \"")
+            out.push_str(znet)
+            out.push_str("\") (layer \"L0.Cu\") (priority ")
+            out.push_u64(t.uint_span(0, 3))
+            out.push_str(") (connect_pads (clearance 0.2)) (min_thickness ")
+            out.push_str(mt_vals[t.pick(6)])
+            out.push_str(") (fill yes (island_removal_mode ")
+            out.push_u64(im_mode)
+            out.push_str(")")
+            if im_mode == 2 && t.bool() {
+                let iam_vals: [str; 4] = ["-2.0", "0.0", "6.0", "15.0"]
+                out.push_str(" (island_area_min ")
+                out.push_str(iam_vals[t.pick(4)])
+                out.push_str(")")
+            }
+            out.push_str(") (polygon (pts (xy 1 1) (xy 16 1) (xy 16 12) (xy 1 12)))) ")
         } else {
             // Two-pad pair on a valid net so router & renderer have active connections
             let net_clause = if use_high_nets { "(net 65536 \"HI_A\")" } else { "(net \"N1\")" }
@@ -2005,6 +2047,61 @@ fn budgeted_build_board_tris_heatmap_keepout(s: AppState, cw: f32, ch: f32) -> V
     build_board_tris(s, cw, ch)
 }
 
+// Measured deterministic baseline (routed pour_budget_inline_pcb, min_thickness k>1 opening + island_removal_mode 2):
+//   compute_dynamic_pour(...) -> 11 heap allocs, 1 buffer copy (static_grid.clone()); ceil(1.5x) ceiling: 17 allocs, 1 copy.
+@budget(max_heap_allocs: 17, max_buffer_copies: 1)
+fn budgeted_compute_dynamic_pour(
+    ctx: PourContext,
+    origin_x: f64,
+    origin_y: f64,
+    layers: u64,
+    segs: Vec<CopperSeg>,
+    vias: Vec<CopperVia>,
+) -> (Vec<i32>, Vec<PourRect>) {
+    compute_dynamic_pour(ctx, origin_x, origin_y, layers, segs, vias)
+}
+
+fn pour_budget_inline_pcb() -> str {
+    """
+(kicad_pcb
+  (version 20260101)
+  (layers
+    (0 "F.Cu" signal)
+    (31 "B.Cu" signal)
+  )
+  (gr_rect (start 0 0) (end 28 16) (layer "Edge.Cuts"))
+  (zone
+    (net "GND")
+    (layer "F.Cu")
+    (connect_pads (clearance 0.2))
+    (min_thickness 0.8)
+    (fill yes (thermal_gap 0.4) (thermal_bridge_width 0.2) (island_removal_mode 2) (island_area_min 6.0))
+    (polygon (pts
+      (xy 1 1) (xy 11 1) (xy 11 7.8) (xy 17 7.8) (xy 17 1) (xy 27 1)
+      (xy 27 15) (xy 17 15) (xy 17 8.2) (xy 11 8.2) (xy 11 15) (xy 1 15)
+    ))
+  )
+  (zone
+    (net "GND")
+    (layer "B.Cu")
+    (connect_pads yes (clearance 0.2))
+    (min_thickness 0.6)
+    (fill yes (island_removal_mode 2) (island_area_min 20.0))
+    (polygon (pts (xy 20 11) (xy 23 11) (xy 23 14) (xy 20 14)))
+  )
+  (footprint "J1" (at 5 8)
+    (property "Reference" "J1")
+    (pad "1" thru_hole circle (at 0 0) (size 1.2 1.2) (drill 0.6) (layers "*.Cu") (net "GND"))
+    (pad "2" thru_hole circle (at 0 4) (size 1.2 1.2) (drill 0.6) (layers "*.Cu") (net "SIG_A"))
+  )
+  (footprint "J2" (at 22 4)
+    (property "Reference" "J2")
+    (pad "1" thru_hole circle (at 0 0) (size 1.2 1.2) (drill 0.6) (layers "*.Cu") (net "SIG_A"))
+  )
+)
+"""
+}
+
 fn heatmap_keepout_inline_pcb() -> str {
     """
 (kicad_pcb
@@ -2096,6 +2193,37 @@ test "budget guard: build_board_tris with heatmap and polygon keepout stays with
     }
     let tris = budgeted_build_board_tris_heatmap_keepout(app, 990.0, 820.0)
     assert tris.len() > 20
+}
+
+test "budget guard: compute_dynamic_pour with min_thickness k>1 and island_removal_mode 2 stays within ceilings" {
+    let b = parse_kicad_pcb("budget_pour", pour_budget_inline_pcb())?
+    let st = init_router(b, .PathFinder)
+    run_to_end(mut st)
+    assert st.phase == .Done
+    let (segs, vias) = materialize_copper(st)
+    let (work, rects) = budgeted_compute_dynamic_pour(
+        st.pour,
+        st.origin_x,
+        st.origin_y,
+        st.layers,
+        segs,
+        vias,
+    )
+    assert rects.len() > 0
+    // Confirm k>1 opening pruned the 0.4mm neck, mode 2 retained the large right island (>=6mm²),
+    // and mode 2 pruned the small B.Cu island (<20mm²).
+    let pc = st.pour.pour_cols
+    let pr = st.pour.pour_rows
+    let pp = st.pour.pour_pitch
+    let nx = world_to_grid(14.0, st.origin_x, pp, pc)
+    let ny = world_to_grid(8.0, st.origin_y, pp, pr)
+    assert work[pour_cell_idx(pc, pr, 0, nx, ny)] < 0
+    let rx = world_to_grid(22.0, st.origin_x, pp, pc)
+    let ry = world_to_grid(11.0, st.origin_y, pp, pr)
+    assert work[pour_cell_idx(pc, pr, 0, rx, ry)] >= 0
+    let bx = world_to_grid(21.5, st.origin_x, pp, pc)
+    let by = world_to_grid(12.5, st.origin_y, pp, pr)
+    assert work[pour_cell_idx(pc, pr, 1, bx, by)] < 0
 }
 
 // ============================================================================

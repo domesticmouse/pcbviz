@@ -242,6 +242,13 @@ pub enum ZonePadConnect {
     None
 }
 
+@derive(Copy, Eq, Show)
+pub enum IslandRemovalMode {
+    Always
+    Never
+    MinArea
+}
+
 @derive(Show)
 pub struct CopperZone {
     pub net_id: u64
@@ -254,7 +261,8 @@ pub struct CopperZone {
     pub thermal_bridge_width: f64
     pub thermal_bridge_angle: f64
     pub pad_connect: ZonePadConnect
-    pub remove_islands: bool
+    pub island_removal_mode: IslandRemovalMode
+    pub island_area_min: f64
     pub pts: Vec<Point>
     pub bounds: Bounds
 }
@@ -1897,7 +1905,8 @@ fn parse_copper_zone(
     let thermal_gap = 0.18
     let thermal_bridge_width = 0.2
     let thermal_bridge_angle = find_child_f64(xs, "thermal_bridge_angle", 0.0)?
-    let remove_islands = true
+    let island_removal_mode = IslandRemovalMode.Always
+    let island_area_min = 10.0
     for child in xs {
         if child.is_tag("fill") {
             match child {
@@ -1909,12 +1918,20 @@ fn parse_copper_zone(
                     if find_optional_f64(fs, "thermal_bridge_angle")? is .Some(ta) {
                         thermal_bridge_angle = ta
                     }
+                    let iam = find_child_f64(fs, "island_area_min", island_area_min)?
+                    island_area_min = if iam < 0.0 { 0.0 } else { iam }
                     for fc in fs {
                         if fc.is_tag("island_removal_mode") {
                             match fc {
                                 .List(im) => {
                                     let mode = u64_at(im, 1, 0)
-                                    remove_islands = mode != 1
+                                    island_removal_mode = if mode == 1 {
+                                        IslandRemovalMode.Never
+                                    } else if mode == 2 {
+                                        IslandRemovalMode.MinArea
+                                    } else {
+                                        IslandRemovalMode.Always
+                                    }
                                 }
                                 .Atom(_) => {}
                             }
@@ -1945,7 +1962,8 @@ fn parse_copper_zone(
                                     thermal_bridge_width
                                     thermal_bridge_angle
                                     pad_connect
-                                    remove_islands
+                                    island_removal_mode
+                                    island_area_min
                                     pts: move poly_pts
                                     bounds
                                 })
@@ -2719,7 +2737,9 @@ pub fn parse_kicad_pcb_with_pro(name: str, src: str, pro_src: Option<str>) -> Bo
                             } else if child.is_tag("zone") {
                                 match child {
                                     .List(zs) => {
-                                        let _ = parse_keepout_zone(zs, copper_layers, mut keepouts)?
+                                        if !parse_keepout_zone(zs, copper_layers, mut keepouts)? {
+                                            parse_copper_zone(zs, copper_layers, mut tbl, mut zones)?
+                                        }
                                     }
                                     .Atom(_) => {}
                                 }
