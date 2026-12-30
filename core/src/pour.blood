@@ -88,6 +88,16 @@ pub fn PourContext.is_zone_net(ctx: PourContext, net_id: u64) -> bool {
     ctx.has_zones && ctx.zone_layer_masks.contains(net_id)
 }
 
+pub fn PourContext.has_zone_on_mask(ctx: PourContext, layer_mask: u32, net_id: u64) -> bool {
+    if !ctx.has_zones || layer_mask == 0u32 {
+        return false
+    }
+    match ctx.zone_layer_masks.lookup(net_id) {
+        .Some(zmask) => (zmask & layer_mask) != 0u32
+        .None => false
+    }
+}
+
 pub fn PourContext.layer_is_foreign_power_plane(ctx: PourContext, layer: u64, net_id: u64) -> bool {
     if !ctx.has_zones || layer >= 32 {
         return false
@@ -1636,6 +1646,7 @@ pub fn analyze_plane_stitching(
         for gy in 0..st.rows {
             if direct_vias.len() >= need_direct { break }
             for gx in 0..st.cols {
+                if st.via_blocked[gy * st.cols + gx] != 0 { continue }
                 let dst_l: u64 = st.layers
                 for l in 0..st.layers {
                     let ridx = cell_idx(st.cols, st.rows, l, gx, gy)
@@ -1689,10 +1700,11 @@ pub fn analyze_plane_stitching(
                     let scell = GridCell { x: sgx, y: sgy, layer: sgl }
 
                     // Expanding ring up to radius 20 cells (8 mm) finds nearby/underlying plane cells in O(1)
+                    let min_via_pen = if st.pour.has_zone_on_mask(p.layer_mask, net_id) { 0.0 } else { 4.0 }
                     let found_local = false
                     let max_r: u64 = 20
                     for r in 0..=max_r {
-                        if r.to_f64() >= best_dist {
+                        if r.to_f64() + min_via_pen >= best_dist {
                             break
                         }
                         let gx0 = if sgx > r { sgx - r } else { 0 }
@@ -1715,32 +1727,38 @@ pub fn analyze_plane_stitching(
                                     let tc = GridCell { x: gx, y: gy, layer: l }
                                     let tmask = 1u32 << l.to_u32()
                                     let d = pad_pair_dist(scell, p.layer_mask, tc, tmask)
-                                    if d < best_dist {
-                                        best_dist = d
-                                        best_src = scell
-                                        best_src_mask = p.layer_mask
-                                        best_dst = tc
-                                        best_dst_mask = tmask
-                                        found_local = true
+                                    if d >= best_dist {
+                                        continue
                                     }
+                                    if (tmask & p.layer_mask) == 0u32 && !can_place_via_for_net(st, gx, gy, net_id) {
+                                        continue
+                                    }
+                                    best_dist = d
+                                    best_src = scell
+                                    best_src_mask = p.layer_mask
+                                    best_dst = tc
+                                    best_dst_mask = tmask
+                                    found_local = true
                                 }
                             }
                         }
-                        if found_local && best_dist <= (r + 1).to_f64() {
+                        if found_local && best_dist <= (r + 1).to_f64() + min_via_pen {
                             break
                         }
                     }
 
-                    // Always also compare against main component's pads (covers pads outside zone polygons)
-                    for tc in main_pad_cells {
-                        let tmask = 1u32 << tc.layer.to_u32()
-                        let d = pad_pair_dist(scell, p.layer_mask, tc, tmask)
-                        if d < best_dist {
-                            best_dist = d
-                            best_src = scell
-                            best_src_mask = p.layer_mask
-                            best_dst = tc
-                            best_dst_mask = tmask
+                    // Fall back to main component's pads when no nearby plane cell was found
+                    if !found_local {
+                        for tc in main_pad_cells {
+                            let tmask = 1u32 << tc.layer.to_u32()
+                            let d = pad_pair_dist(scell, p.layer_mask, tc, tmask)
+                            if d < best_dist {
+                                best_dist = d
+                                best_src = scell
+                                best_src_mask = p.layer_mask
+                                best_dst = tc
+                                best_dst_mask = tmask
+                            }
                         }
                     }
                 }

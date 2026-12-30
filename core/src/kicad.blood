@@ -116,6 +116,7 @@ pub struct Pad {
     pub drill_offset_y: f64
     pub net_id: u64
     pub is_thru: bool
+    pub is_thermal: bool
     pub layer_mask: u32
     pub edge_exempt: bool
     pub zone_connect: Option<ZonePadConnect>
@@ -172,6 +173,7 @@ pub fn Pad.with_layer_mask(p: Pad, layer_mask: u32) -> Pad {
         drill_offset_y: p.drill_offset_y
         net_id: p.net_id
         is_thru: p.is_thru
+        is_thermal: p.is_thermal
         layer_mask
         edge_exempt: p.edge_exempt
         zone_connect: p.zone_connect
@@ -2041,6 +2043,113 @@ fn resolve_net_id(mut tbl: NetTable, items: Vec<SExpr>) -> u64 {
     0
 }
 
+priv fn sort_f64s(mut xs: Vec<f64>) {
+    let n = xs.len()
+    let i: u64 = 1
+    while i < n {
+        let key = xs[i]
+        let j = i
+        while j > 0 && xs[j - 1] > key {
+            xs[j] = xs[j - 1]
+            j -= 1
+        }
+        xs[j] = key
+        i += 1
+    }
+}
+
+priv fn is_power_or_gnd_net(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    if lower.is_empty() {
+        return false
+    }
+    match lower {
+        "gnd" | "vss" | "agnd" | "dgnd" | "pgnd"
+        | "vcc" | "vdd" | "avcc" | "avdd" | "dvcc" | "dvdd" | "vbus" => true
+        _ => lower.starts_with("+")
+            || lower.starts_with("-")
+            || lower.starts_with("v+")
+            || lower.contains("gnd")
+            || lower.contains("vcc")
+            || lower.contains("vdd")
+    }
+}
+
+// Classify exposed/thermal SMD pads per footprint, matching KiCad's VP-001 / TV-001 rules:
+// explicit `(property pad_prop_heatsink)` is already marked during pad parsing; here we also
+// detect QFN/DFN/PowerPAD center thermal pads by pad number / relative area / net class.
+priv fn classify_footprint_thermal_pads(mut pads: Vec<Pad>, fp_pad_start: u64, tbl: NetTable) {
+    let total_fp_pads = pads.len() - fp_pad_start
+    if total_fp_pads < 3 {
+        return
+    }
+    let smd_indices: Vec<u64> = []
+    let smd_areas: Vec<f64> = []
+    let area_sum = 0.0
+    for pi in fp_pad_start..pads.len() {
+        let .Some(p) = pads.get_view(pi) else { continue }
+        if p.is_thru || p.layer_mask == 0u32 || !(p.w > 0.0) || !(p.h > 0.0) {
+            continue
+        }
+        let area = p.w * p.h
+        if area.is_finite() && area > 0.0 {
+            smd_indices.push(pi)
+            smd_areas.push(area)
+            area_sum += area
+        }
+    }
+    let n_smd = smd_areas.len()
+    if n_smd == 0 {
+        return
+    }
+    let avg_area = area_sum / n_smd.to_f64()
+    let sorted_all = smd_areas.clone()
+    sort_f64s(mut sorted_all)
+    let median_area = sorted_all[n_smd / 2]
+
+    for k in 0..n_smd {
+        let pi = smd_indices[k]
+        let area = smd_areas[k]
+        if pads[pi].is_thermal {
+            continue
+        }
+        let net_id = pads[pi].net_id
+        if net_id == 0 {
+            continue
+        }
+        let pnum = pads[pi].number.clone()
+        let is_ep = pnum == "0" || pnum == "EP" || pnum == "ep" || pnum.is_empty()
+        if !is_ep && median_area > 0.0 {
+            let other_areas: Vec<f64> = []
+            for j in 0..n_smd {
+                if pads[smd_indices[j]].number != pnum {
+                    other_areas.push(smd_areas[j])
+                }
+            }
+            if other_areas.len() > 0 {
+                sort_f64s(mut other_areas)
+                let med_sig = other_areas[other_areas.len() / 2]
+                if med_sig > 0.0 && area >= med_sig * 3.0 {
+                    is_ep = true
+                }
+            }
+        }
+        if !((is_ep && area >= 2.0) || area > 6.0) {
+            continue
+        }
+        if avg_area > 0.0 && area < avg_area * 2.0 {
+            continue
+        }
+        if !is_ep {
+            let nname = net_name_for_id(tbl, net_id)
+            if !is_power_or_gnd_net(nname) {
+                continue
+            }
+        }
+        pads[pi].is_thermal = true
+    }
+}
+
 priv const EDGE_CHAIN_TOL_MM: f64 = 0.05
 
 priv fn pt_dist(a: Point, b: Point) -> f64 {
@@ -2619,6 +2728,7 @@ pub fn parse_kicad_pcb_with_pro(name: str, src: str, pro_src: Option<str>) -> Bo
                         let fp_thermal_bridge_width = find_optional_positive_f64(xs, "thermal_bridge_width")?
                         let fp_thermal_bridge_angle = find_optional_f64(xs, "thermal_bridge_angle")?
                         let fp_clearance = find_optional_positive_f64(xs, "clearance")?
+                        let fp_pad_start = pads.len()
                         for child in xs {
                             if child.is_tag("property") {
                                 match child {
@@ -2669,6 +2779,7 @@ pub fn parse_kicad_pcb_with_pro(name: str, src: str, pro_src: Option<str>) -> Bo
                                             let drill_h = raw_dh
                                             let net_id = resolve_net_id(mut tbl, ps)
                                             let is_thru = ptype == "thru_hole"
+                                            let is_thermal = !is_thru && find_child_str(ps, "property") == .Some("pad_prop_heatsink")
                                             let lmask: u32 = 0
                                             for pchild in ps {
                                                 if pchild.is_tag("layers") {
@@ -2721,6 +2832,7 @@ pub fn parse_kicad_pcb_with_pro(name: str, src: str, pro_src: Option<str>) -> Bo
                                                 drill_offset_y: doy
                                                 net_id
                                                 is_thru
+                                                is_thermal
                                                 layer_mask: lmask
                                                 edge_exempt
                                                 zone_connect: eff_zone_connect
@@ -3000,6 +3112,7 @@ pub fn parse_kicad_pcb_with_pro(name: str, src: str, pro_src: Option<str>) -> Bo
                                 }
                             }
                         }
+                        classify_footprint_thermal_pads(mut pads, fp_pad_start, tbl)
                     }
                     .Atom(_) => {}
                 }
