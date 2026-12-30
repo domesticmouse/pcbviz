@@ -122,6 +122,7 @@ pub enum Msg {
     ToggleHeatmap
     ToggleRefTracks
     ToggleRatsnest
+    TogglePlanes
     SetLayerPreset(LayerPreset)
     ToggleCopperLayer(u32)
     ToggleGraphicLayer(GraphicLayer)
@@ -154,6 +155,7 @@ pub struct AppState {
     pub show_heatmap: bool
     pub show_ref_tracks: bool
     pub show_ratsnest: bool
+    pub show_planes: bool
     pub layers: LayerVisibility
     pub layer_preset: Option<LayerPreset>
     pub zoom: f32
@@ -185,11 +187,13 @@ fn empty_board(name: str) -> Board {
     Board {
         name: name.clone()
         copper_layers: ["F.Cu", "B.Cu"]
+        power_layer_mask: 0u32
         nets: []
         pads: []
         edge_lines: []
         edge_circles: []
         keepouts: []
+        zones: []
         ref_tracks: []
         ref_vias: []
         graphic_lines: []
@@ -233,6 +237,7 @@ pub fn init_app() -> AppState {
         show_heatmap: true
         show_ref_tracks: false
         show_ratsnest: true
+        show_planes: true
         layers: LayerVisibility.default_all()
         layer_preset: .Some(.All)
         zoom: 1.0
@@ -609,6 +614,15 @@ fn push_via(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, outer_r: f32, dri
 
 fn estimate_board_tris(s: AppState) -> u64 {
     let est: u64 = 4
+    if s.show_planes {
+        if s.router.pour_rects.len() > 0 {
+            est += s.router.pour_rects.len() * 2
+        } else {
+            for z in s.board.zones {
+                est += z.pts.len() * 2
+            }
+        }
+    }
     for ko in s.board.keepouts {
         est += ko.tris.len()
     }
@@ -706,6 +720,53 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
 
     let flip_x = s.layers.flip_x
     let active_cu_mask = s.layers.copper_mask & s.board.all_copper_mask()
+
+    // 0b. Ground & power plane fills (poured copper rects after routing, or configured zone outlines while routing)
+    if s.show_planes && active_cu_mask != 0u32 && s.board.zones.len() > 0 {
+        let vis_cu_count: u64 = 0
+        for l in 0..s.board.layer_count() {
+            if s.layers.is_copper_visible(l) {
+                vis_cu_count += 1
+            }
+        }
+        let pour_alpha: f32 = if vis_cu_count <= 1 { 0.34 } else { 0.20 }
+        if s.router.pour_rects.len() > 0 {
+            for pr in s.router.pour_rects {
+                let l = pr.layer.to_u64()
+                if !s.layers.is_copper_visible(l) {
+                    continue
+                }
+                let col = layer_color(l, pour_alpha)
+                push_world_tri(mut out, pr.min_x, pr.min_y, pr.max_x, pr.min_y, pr.max_x, pr.max_y, ox, oy, cx_world, scale, flip_x, col)
+                push_world_tri(mut out, pr.min_x, pr.min_y, pr.max_x, pr.max_y, pr.min_x, pr.max_y, ox, oy, cx_world, scale, flip_x, col)
+            }
+        } else {
+            for z in s.board.zones {
+                let n = z.pts.len()
+                if n < 3 { continue }
+                for l in 0..s.board.layer_count() {
+                    let lbit = 1u32 << l.to_u32()
+                    if (z.layer_mask & lbit) == 0u32 || !s.layers.is_copper_visible(l) {
+                        continue
+                    }
+                    let ocol = layer_color(l, 0.45)
+                    for i in 0..n {
+                        let a = z.pts[i]
+                        let b = z.pts[(i + 1) % n]
+                        push_line(
+                            mut out,
+                            world_to_screen_x(a.x, ox, cx_world, scale, flip_x),
+                            oy + a.y.to_f32() * scale,
+                            world_to_screen_x(b.x, ox, cx_world, scale, flip_x),
+                            oy + b.y.to_f32() * scale,
+                            1.2,
+                            ocol,
+                        )
+                    }
+                }
+            }
+        }
+    }
 
     // 1. Keepout zones (pre-triangulated in world space on board load)
     let ko_col = ui.Color.srgb(190, 50, 90, 0.25)
@@ -1136,6 +1197,7 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
                 v.row("ov_row2", ui.Box { gap: 4.0 }) { mut v =>
                     v.button_styled("ov_ref", "Ref PCB", if s.show_ref_tracks { active_btn_st } else { btn_st }, Msg.ToggleRefTracks)
                     v.button_styled("ov_rat", "Ratsnest", if s.show_ratsnest { active_btn_st } else { btn_st }, Msg.ToggleRatsnest)
+                    v.button_styled("ov_planes", "Planes", if s.show_planes { active_btn_st } else { btn_st }, Msg.TogglePlanes)
                 }
                 v.row("zoom_row", ui.Box { gap: 4.0 }) { mut v =>
                     v.button_styled("z_in", "Zoom +", btn_st, Msg.ZoomIn)
@@ -1318,6 +1380,7 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         Msg.ToggleHeatmap => s.show_heatmap = !s.show_heatmap
         Msg.ToggleRefTracks => s.show_ref_tracks = !s.show_ref_tracks
         Msg.ToggleRatsnest => s.show_ratsnest = !s.show_ratsnest
+        Msg.TogglePlanes => s.show_planes = !s.show_planes
         Msg.SetLayerPreset(preset) => apply_layer_preset(mut s, preset)
         Msg.ToggleCopperLayer(layer_idx) => {
             if layer_idx < 31u32 {

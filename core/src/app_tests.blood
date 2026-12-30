@@ -635,6 +635,7 @@ test "sparse heatmap_cells matches full-grid history and occupancy after multi-i
     let conflict_board = Board {
         name: "heatmap_parity"
         copper_layers: ["F.Cu", "B.Cu"]
+        power_layer_mask: 0u32
         nets: [
             Net { id: 1, name: "N1" },
             Net { id: 2, name: "N2" },
@@ -651,6 +652,7 @@ test "sparse heatmap_cells matches full-grid history and occupancy after multi-i
         edge_lines: []
         edge_circles: []
         keepouts: []
+        zones: []
         ref_tracks: []
         ref_vias: []
         graphic_lines: []
@@ -1064,4 +1066,76 @@ test "layer presets (All, Front, Back) flip on Back, preserve winding, and suppo
     assert_viewport_lints_clean(move lint_4l, 1280.0, 820.0)
     let lint_4l_narrow = loaded_paused_app(multilayer_with_graphics_pcb(), .PathFinder)
     assert_viewport_lints_clean(move lint_4l_narrow, 320.0, 240.0)
+}
+
+
+test "copper plane fills render zone outlines before pour, poured copper after solve, respect TogglePlanes and Back flip" {
+    let src = """
+(kicad_pcb
+  (version 20260101)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (gr_rect (start 0 0) (end 24 16) (layer "Edge.Cuts"))
+  (zone
+    (net "GND")
+    (layer "F.Cu")
+    (connect_pads yes (clearance 0.2))
+    (polygon (pts (xy 0.5 0.5) (xy 23.5 0.5) (xy 23.5 15.5) (xy 0.5 15.5)))
+  )
+  (zone
+    (net "GND")
+    (layer "B.Cu")
+    (connect_pads yes (clearance 0.2))
+    (polygon (pts (xy 0.5 0.5) (xy 23.5 0.5) (xy 23.5 15.5) (xy 0.5 15.5)))
+  )
+  (footprint "J1" (at 4 4)
+    (property "Reference" "J1")
+    (pad "1" thru_hole circle (at 0 0) (size 1.2 1.2) (drill 0.6) (layers "*.Cu") (net "SIG"))
+    (pad "2" thru_hole circle (at 0 8) (size 1.2 1.2) (drill 0.6) (layers "*.Cu") (net "GND"))
+  )
+  (footprint "J2" (at 20 4)
+    (property "Reference" "J2")
+    (pad "1" thru_hole circle (at 0 0) (size 1.2 1.2) (drill 0.6) (layers "*.Cu") (net "SIG"))
+    (pad "2" thru_hole circle (at 0 8) (size 1.2 1.2) (drill 0.6) (layers "*.Cu") (net "GND"))
+  )
+)
+"""
+    let app = loaded_paused_app(src, .PathFinder)
+    let cmds = ui.Cmds.new<Msg>()
+    assert app.show_planes
+    assert app.board.zones.len() == 2
+
+    // Before routing finishes, zone outlines render and TogglePlanes hides them
+    let tris_outline = build_board_tris(app, 800.0, 600.0)
+    handle_msg(mut app, Msg.TogglePlanes, mut cmds)
+    assert !app.show_planes
+    let tris_no_planes_pre = build_board_tris(app, 800.0, 600.0)
+    assert tris_outline.len() > tris_no_planes_pre.len()
+    handle_msg(mut app, Msg.TogglePlanes, mut cmds)
+    assert app.show_planes
+
+    // Route to completion -> dynamic copper pours populate and emit positive-winding triangles
+    run_to_end(mut app.router)
+    assert app.router.phase == .Done
+    assert app.router.pour_rects.len() > 0
+
+    let tris_poured = build_board_tris(app, 800.0, 600.0)
+    for t in tris_poured {
+        assert tri_signed_area2(t) > 0.0
+    }
+    handle_msg(mut app, Msg.TogglePlanes, mut cmds)
+    let tris_poured_hidden = build_board_tris(app, 800.0, 600.0)
+    assert tris_poured.len() > tris_poured_hidden.len()
+    handle_msg(mut app, Msg.TogglePlanes, mut cmds)
+
+    // Back preset flips X while preserving strictly positive triangle winding on all pour rects
+    handle_msg(mut app, Msg.SetLayerPreset(.Back), mut cmds)
+    assert app.layers.flip_x
+    let tris_back = build_board_tris(app, 800.0, 600.0)
+    assert tris_back.len() < tris_poured.len()
+    for t in tris_back {
+        assert tri_signed_area2(t) > 0.0
+    }
+
+    // Sidebar with Planes toggle lints cleanly at desktop, floor, and narrow viewports
+    assert_viewport_lints_clean(move app, 1280.0, 820.0)
 }

@@ -82,10 +82,21 @@ pub struct RouterState {
     // 2D (cols * rows) all-layer pad clearance map for through-vias
     pub via_pad_net: Vec<u64>
 
-    // Routing connections (ratsnest 2-pin MST edges)
+    // Routing connections (ratsnest 2-pin MST edges + dynamic plane-stitch edges)
     pub conns: Vec<RatConn>
+    pub conn_target_root: Vec<u64>
     pub conn_idx: u64
     pub net_conns: Map<u64, Vec<u64>>
+
+    // Dynamic copper pour & plane-stitching state
+    pub pour: PourContext
+    pub pour_rects: Vec<PourRect>
+    pub pour_computed: bool
+    pub plane_target_root: Vec<u64>
+    pub plane_target_net: Vec<u64>
+    pub stitch_rounds: u64
+    pub plane_stitched_count: u64
+    pub prev_stitch_routed: u64
 
     // Queue of connection indices to route in the current iteration
     pub reroute_queue: Vec<u64>
@@ -125,6 +136,7 @@ pub struct RouterState {
     pub active_dst_x: u64
     pub active_dst_y: u64
     pub active_dst_mask: u32
+    pub active_target_root: u64
     pub search_gen: u32
     pub closed_gen: Vec<u32>
     pub open_gen: Vec<u32>
@@ -277,11 +289,11 @@ fn heap_pop(mut heap: Vec<HeapItem>) -> Option<HeapItem> {
     .Some(top)
 }
 
-fn build_ratsnest(b: Board, origin_x: f64, origin_y: f64, pitch: f64, cols: u64, rows: u64, layers: u64) -> Vec<RatConn> {
+fn build_ratsnest(b: Board, pour: PourContext, origin_x: f64, origin_y: f64, pitch: f64, cols: u64, rows: u64, layers: u64) -> Vec<RatConn> {
     let all_mask: u32 = (1u32 << layers.to_u32()) - 1
     let conns: Vec<RatConn> = []
     for net in b.nets {
-        if net.id == 0 {
+        if net.id == 0 || pour.is_zone_net(net.id) {
             continue
         }
         // Collect unique pad grid locations (merging layer masks if multiple pads hit same (x,y))
@@ -528,7 +540,7 @@ fn init_router_with_max_cells(b: Board, algo: Algo, max_cells: u64) -> RouterSta
 
     // Rasterize keepouts (AABB-prefiltered ray-casting point-in-polygon on cell centers)
     for ko in b.keepouts {
-        if !keepout_is_finite(ko) {
+        if !ko.blocks_tracks || !keepout_is_finite(ko) {
             continue
         }
         let x0 = world_to_grid(ko.bounds.min_x, origin_x, pitch, cols)
@@ -675,7 +687,9 @@ fn init_router_with_max_cells(b: Board, algo: Algo, max_cells: u64) -> RouterSta
         }
     }
 
-    let conns = build_ratsnest(b, origin_x, origin_y, pitch, cols, rows, layers)
+    let pour = build_pour_context(b, origin_x, origin_y, pitch, cols, rows, layers)
+    let conns = build_ratsnest(b, pour, origin_x, origin_y, pitch, cols, rows, layers)
+    let conn_target_root = Vec.filled<u64>(conns.len(), 0)
     let routes: Vec<RoutedNet> = []
     let reroute_queue: Vec<u64> = []
     let net_conns: Map<u64, Vec<u64>> = Map.new()
@@ -712,8 +726,17 @@ fn init_router_with_max_cells(b: Board, algo: Algo, max_cells: u64) -> RouterSta
         chord_edge_net: move chord_edge_net
         via_pad_net: move via_pad_net
         conns: move conns
+        conn_target_root: move conn_target_root
         conn_idx: 0
         net_conns: move net_conns
+        pour: move pour
+        pour_rects: []
+        pour_computed: false
+        plane_target_root: []
+        plane_target_net: []
+        stitch_rounds: 0
+        plane_stitched_count: 0
+        prev_stitch_routed: 0
         reroute_queue: move reroute_queue
         queue_pos: 0
         pf_iter: 1
@@ -741,6 +764,7 @@ fn init_router_with_max_cells(b: Board, algo: Algo, max_cells: u64) -> RouterSta
         active_dst_x: 0
         active_dst_y: 0
         active_dst_mask: 0
+        active_target_root: 0
         search_gen: 0
         closed_gen: Vec.filled<u32>(total, 0)
         open_gen: Vec.filled<u32>(total, 0)
@@ -757,6 +781,16 @@ fn init_router_with_max_cells(b: Board, algo: Algo, max_cells: u64) -> RouterSta
         total_wirelength_mm: 0.0
         overuse_cells: 0
         routed_count: 0
+    }
+    // If a board has only zone-covered nets (0 non-zone signal connections), run the copper pour
+    // immediately so planes populate and any required stitching vias are queued right away.
+    if st.conns.len() == 0 && st.pour.has_zones {
+        let added = run_pour_and_stitch_check(mut st)
+        if added > 0 {
+            st.phase = .Idle
+        } else {
+            st.phase = .Done
+        }
     }
     st
 }
@@ -927,6 +961,7 @@ fn uncommit_route(mut st: RouterState, ci: u64) {
     st.routes[ci].cells.clear()
     st.routes[ci].vias = 0
     st.routes[ci].wire_mm = 0.0
+    st.pour_computed = false
 }
 
 fn clear_search(mut st: RouterState) {
@@ -989,6 +1024,7 @@ fn begin_queue_item(mut st: RouterState, qpos: u64) {
     st.active_dst_x = c.dst.x
     st.active_dst_y = c.dst.y
     st.active_dst_mask = c.dst_mask
+    st.active_target_root = st.conn_target_root[ci]
     let primary_src = cell_idx(st.cols, st.rows, c.src.layer, c.src.x, c.src.y)
     let primary_dst = cell_idx(st.cols, st.rows, c.dst.layer, c.dst.x, c.dst.y)
     st.active_src = primary_src
@@ -997,11 +1033,14 @@ fn begin_queue_item(mut st: RouterState, qpos: u64) {
     // Stamp all cells currently routed by other branches of this same net
     mark_active_net_cells(mut st, c.net_id, ci)
 
-    // Seed all valid layers of the source pad (allows thru-hole pads to start on any copper layer!)
+    // Seed all valid layers of the source pad (allows thru-hole pads to start on any copper layer,
+    // while keeping non-zone nets off dedicated power planes). For plane-stitch connections on wide
+    // SMD pads, also seed every grid cell inside that pad's copper body so it can fan out or drop a
+    // via from any unobstructed edge of the pad.
     let gen = st.search_gen
     let h_weight = if st.algo == .PathFinder { 1.05 } else { 1.0 }
     for l in 0..st.layers {
-        if mask_has_layer(c.src_mask, l) {
+        if mask_has_layer(c.src_mask, l) && !st.pour.layer_is_foreign_power_plane(l, c.net_id) {
             let sidx = cell_idx(st.cols, st.rows, l, c.src.x, c.src.y)
             st.g_score[sidx] = 0.0
             st.parent[sidx] = sidx
@@ -1020,12 +1059,84 @@ fn begin_queue_item(mut st: RouterState, qpos: u64) {
             }
         }
     }
+    if st.active_target_root != 0 {
+        // Find the source pad matching c.src and seed all interior copper cells on its layers
+        for p in st.pour.pads {
+            if p.net_id != c.net_id { continue }
+            let pgx = world_to_grid(p.x, st.origin_x, st.pitch, st.cols)
+            let pgy = world_to_grid(p.y, st.origin_y, st.pitch, st.rows)
+            if pgx != c.src.x || pgy != c.src.y { continue }
+            let x0 = world_to_grid(p.x - p.w * 0.5, st.origin_x, st.pitch, st.cols)
+            let x1 = world_to_grid(p.x + p.w * 0.5, st.origin_x, st.pitch, st.cols)
+            let y0 = world_to_grid(p.y - p.h * 0.5, st.origin_y, st.pitch, st.rows)
+            let y1 = world_to_grid(p.y + p.h * 0.5, st.origin_y, st.pitch, st.rows)
+            for gy in y0..=y1 {
+                let wy = st.cell_world_y(gy)
+                for gx in x0..=x1 {
+                    let wx = st.cell_world_x(gx)
+                    let pad_tmp = Pad {
+                        fp_ref: ""
+                        number: ""
+                        x: p.x
+                        y: p.y
+                        w: p.w
+                        h: p.h
+                        shape: p.shape
+                        drill_w: 0.0
+                        drill_h: 0.0
+                        net_id: p.net_id
+                        is_thru: p.is_thru
+                        layer_mask: p.layer_mask
+                    }
+                    if dist_pt_to_pad(wx, wy, pad_tmp) > 1e-6 { continue }
+                    for l in 0..st.layers {
+                        if !mask_has_layer(c.src_mask, l) { continue }
+                        let sidx = cell_idx(st.cols, st.rows, l, gx, gy)
+                        if st.open_gen[sidx] == gen || st.blocked[sidx] != 0 { continue }
+                        if st.pad_net[sidx] != c.net_id { continue }
+                        if cell_near_foreign_via(st, gx, gy) || cell_near_foreign_diag(st, l, gx, gy) { continue }
+                        st.g_score[sidx] = 0.0
+                        st.parent[sidx] = sidx
+                        st.open_gen[sidx] = gen
+                        st.touched_cells.push(sidx)
+                        match st.algo {
+                            .Lee => st.bfs_queue.push(sidx)
+                            .AStar => {
+                                let h = heuristic_cost_mask(GridCell { x: gx, y: gy, layer: l }, c.dst.x, c.dst.y, c.dst_mask)
+                                heap_push(mut st.open_heap, HeapItem { f: h, g: 0.0, idx: sidx })
+                            }
+                            .PathFinder => {
+                                let h = heuristic_cost_mask(GridCell { x: gx, y: gy, layer: l }, c.dst.x, c.dst.y, c.dst_mask)
+                                heap_push(mut st.open_heap, HeapItem { f: h * h_weight, g: 0.0, idx: sidx })
+                            }
+                        }
+                    }
+                }
+            }
+            break
+        }
+    }
     st.phase = .Searching
 }
 
-fn is_target_cell(st: RouterState, idx: u64) -> bool {
+fn is_exact_dst_cell(st: RouterState, idx: u64) -> bool {
     let cell = idx_to_cell(st.cols, st.rows, idx)
     cell.x == st.active_dst_x && cell.y == st.active_dst_y && mask_has_layer(st.active_dst_mask, cell.layer)
+}
+
+fn is_target_cell(st: RouterState, idx: u64) -> bool {
+    if is_exact_dst_cell(st, idx) {
+        return true
+    }
+    if st.active_target_root != 0 && idx < st.plane_target_root.len() {
+        if st.plane_target_root[idx] == st.active_target_root
+            && st.plane_target_net[idx] == st.active_net_id
+            && foreign_occ(st, idx) == 0
+        {
+            return true
+        }
+    }
+    false
 }
 
 fn commit_found_path(mut st: RouterState, reached_idx: u64) {
@@ -1043,6 +1154,9 @@ fn commit_found_path(mut st: RouterState, reached_idx: u64) {
         guard += 1
     }
     let ci = st.conn_idx
+    if st.routes[ci].cells.len() > 0 {
+        uncommit_route(mut st, ci)
+    }
     let net_id = st.routes[ci].net_id
     st.routes[ci].cells.clear()
     let n = path.len()
@@ -1077,11 +1191,24 @@ fn commit_found_path(mut st: RouterState, reached_idx: u64) {
     }
     st.routes[ci].vias = vias
     st.routes[ci].wire_mm = wire
+    if st.conn_target_root[ci] != 0 && n >= 2 {
+        let sc = idx_to_cell(st.cols, st.rows, st.routes[ci].cells[0])
+        let rc = idx_to_cell(st.cols, st.rows, reached_idx)
+        let prev_c = st.conns[ci]
+        st.conns[ci] = RatConn {
+            net_id: prev_c.net_id
+            src: sc
+            dst: rc
+            src_mask: prev_c.src_mask | (1u32 << sc.layer.to_u32())
+            dst_mask: 1u32 << rc.layer.to_u32()
+        }
+    }
     if n >= 2 {
         st.routed_count += 1
         st.total_vias += vias
         st.total_wirelength_mm += wire
     }
+    st.pour_computed = false
 }
 
 fn route_has_conflict(st: RouterState, ci: u64) -> bool {
@@ -1112,13 +1239,138 @@ fn route_has_conflict(st: RouterState, ci: u64) -> bool {
     false
 }
 
+fn recompute_pour_only(mut st: RouterState) {
+    if !st.pour.has_zones {
+        st.pour_rects.clear()
+        st.pour_computed = true
+        return
+    }
+    let (segs, vias) = materialize_copper(st)
+    let (_, rects) = compute_dynamic_pour(st.pour, st.origin_x, st.origin_y, st.layers, segs, vias)
+    st.pour_rects = move rects
+    st.pour_computed = true
+}
+
+fn run_pour_and_stitch_check(mut st: RouterState) -> u64 {
+    if !st.pour.has_zones {
+        st.pour_rects.clear()
+        st.pour_computed = true
+        return 0
+    }
+    let (segs, vias) = materialize_copper(st)
+    let (work_grid, rects) = compute_dynamic_pour(st.pour, st.origin_x, st.origin_y, st.layers, segs, vias)
+    st.pour_rects = move rects
+    st.pour_computed = true
+
+    let (tasks, proot, pnet) = analyze_plane_stitching(st, work_grid, segs, vias)
+    st.plane_target_root = move proot
+    st.plane_target_net = move pnet
+
+    if tasks.len() == 0 {
+        return 0
+    }
+
+    st.reroute_queue.clear()
+    let reused_set: Set<u64> = Set.new()
+    let queued: u64 = 0
+    for task in tasks {
+        // Reuse an existing stale stitch from the same (net_id, src) pad instead of duplicating
+        let reuse_ci = st.conns.len()
+        for ei in 0..st.conns.len() {
+            if reused_set.contains(ei) { continue }
+            if st.conn_target_root[ei] != 0 && st.conns[ei].net_id == task.net_id {
+                let ec = st.conns[ei]
+                let dx = abs_diff_u64(ec.src.x, task.src.x)
+                let dy = abs_diff_u64(ec.src.y, task.src.y)
+                if dx <= 3 && dy <= 3 && (ec.src_mask & task.src_mask) != 0u32 {
+                    // Check if existing stitch's endpoint is no longer in main_root (or unrouted)
+                    let unrouted = st.routes[ei].cells.len() < 2
+                    let stale = if unrouted {
+                        true
+                    } else {
+                        let last_idx = st.routes[ei].cells[st.routes[ei].cells.len() - 1]
+                        last_idx >= st.plane_target_root.len()
+                            || st.plane_target_root[last_idx] != task.target_root
+                            || st.plane_target_net[last_idx] != task.net_id
+                    }
+                    if stale {
+                        reuse_ci = ei
+                        break
+                    }
+                }
+            }
+        }
+
+        if reuse_ci < st.conns.len() {
+            let _ = reused_set.insert(reuse_ci)
+            uncommit_route(mut st, reuse_ci)
+            st.conns[reuse_ci] = RatConn {
+                net_id: task.net_id
+                src: task.src
+                dst: task.dst
+                src_mask: task.src_mask
+                dst_mask: task.dst_mask
+            }
+            st.conn_target_root[reuse_ci] = task.target_root
+            st.reroute_queue.push(reuse_ci)
+            queued += 1
+        } else {
+            let ci = st.conns.len()
+            st.conns.push(RatConn {
+                net_id: task.net_id
+                src: task.src
+                dst: task.dst
+                src_mask: task.src_mask
+                dst_mask: task.dst_mask
+            })
+            st.conn_target_root.push(task.target_root)
+            st.routes.push(RoutedNet { net_id: task.net_id, cells: [], vias: 0, wire_mm: 0.0 })
+            st.reroute_queue.push(ci)
+            match st.net_conns.lookup(task.net_id) {
+                .Some(existing) => {
+                    let list = existing
+                    list.push(ci)
+                    st.net_conns.insert(task.net_id, move list)
+                }
+                .None => {
+                    let list: Vec<u64> = [ci]
+                    st.net_conns.insert(task.net_id, move list)
+                }
+            }
+            st.plane_stitched_count += 1
+            queued += 1
+        }
+    }
+    st.stitch_rounds += 1
+    st.prev_stitch_routed = st.routed_count
+    queued
+}
+
 fn finish_iteration(mut st: RouterState) {
+    let max_stitch_rounds: u64 = 8
     if st.algo == .PathFinder {
         if st.overuse_cells == 0 && st.routed_count == st.conns.len() {
+            if st.pour.has_zones && !st.pour_computed {
+                let added = run_pour_and_stitch_check(mut st)
+                if added == 0 {
+                    st.phase = .Done
+                    return
+                }
+                if st.stitch_rounds <= max_stitch_rounds {
+                    st.iter_expansions = 0
+                    st.phase = .IterComplete
+                    return
+                }
+                st.phase = .Failed
+                return
+            }
             st.phase = .Done
             return
         }
         if st.pf_iter >= st.pf_max_iters {
+            if st.pour.has_zones && !st.pour_computed {
+                recompute_pour_only(mut st)
+            }
             st.phase = if st.overuse_cells == 0 && st.routed_count == st.conns.len() { .Done } else { .Failed }
             return
         }
@@ -1150,6 +1402,23 @@ fn finish_iteration(mut st: RouterState) {
         st.iter_expansions = 0
         st.phase = .IterComplete
     } else {
+        if st.pour.has_zones && !st.pour_computed {
+            // Avoid looping if a previous stitch round routed zero new connections
+            if st.stitch_rounds == 0 || st.routed_count > st.prev_stitch_routed {
+                if st.stitch_rounds < max_stitch_rounds {
+                    let added = run_pour_and_stitch_check(mut st)
+                    if added > 0 {
+                        st.iter_expansions = 0
+                        st.phase = .IterComplete
+                        return
+                    }
+                } else {
+                    recompute_pour_only(mut st)
+                }
+            } else {
+                recompute_pour_only(mut st)
+            }
+        }
         st.phase = if st.routed_count == st.conns.len() && st.overuse_cells == 0 { .Done } else { .Failed }
     }
 }
@@ -1211,7 +1480,14 @@ fn cell_near_foreign_diag(st: RouterState, layer: u64, x: u64, y: u64) -> bool {
 }
 
 fn cell_passable(st: RouterState, idx: u64) -> bool {
-    if is_target_cell(st, idx) {
+    let c = idx_to_cell(st.cols, st.rows, idx)
+    if st.pour.layer_is_foreign_power_plane(c.layer, st.active_net_id) {
+        return false
+    }
+    if st.active_target_root == 0 && is_exact_dst_cell(st, idx) {
+        return true
+    }
+    if st.active_target_root != 0 && is_exact_dst_cell(st, idx) && st.pad_net[idx] == st.active_net_id && st.blocked[idx] == 0 {
         return true
     }
     if st.blocked[idx] != 0 {
@@ -1225,7 +1501,6 @@ fn cell_passable(st: RouterState, idx: u64) -> bool {
     if st.algo != .PathFinder && foreign_occ(st, idx) > 0 {
         return false
     }
-    let c = idx_to_cell(st.cols, st.rows, idx)
     if cell_near_foreign_via(st, c.x, c.y) {
         return false
     }
@@ -1255,6 +1530,58 @@ fn diag_crosses_foreign(st: RouterState, layer: u64, x1: u64, y1: u64, x2: u64, 
     if p2 != 0 && p2 != st.active_net_id { return true }
     if foreign_occ(st, c2) > 0 { return true }
     false
+}
+
+pub fn can_place_via_for_net(st: RouterState, x: u64, y: u64, net_id: u64) -> bool {
+    let xy = y * st.cols + x
+    let vpn = st.via_pad_net[xy]
+    if vpn != 0 && vpn != net_id {
+        return false
+    }
+    for l in 0..st.layers {
+        let vidx = cell_idx(st.cols, st.rows, l, x, y)
+        if st.blocked[vidx] != 0 { return false }
+        let pn = st.pad_net[vidx]
+        if pn != 0 && pn != net_id { return false }
+        let occ = st.occupancy[vidx]
+        if occ > 1 || (occ == 1 && st.owner_xor[vidx] != net_id) { return false }
+    }
+    let x0 = if x > 0 { x - 1 } else { 0 }
+    let x1 = if x + 1 < st.cols { x + 1 } else { st.cols - 1 }
+    let y0 = if y > 0 { y - 1 } else { 0 }
+    let y1 = if y + 1 < st.rows { y + 1 } else { st.rows - 1 }
+    for ny in y0..=y1 {
+        for nx in x0..=x1 {
+            let nxy = ny * st.cols + nx
+            let vocc = st.via_occ[nxy]
+            if vocc > 1 || (vocc == 1 && st.via_xor[nxy] != net_id) {
+                return false
+            }
+        }
+    }
+    for l in 0..st.layers {
+        if x > 0 {
+            let nidx = cell_idx(st.cols, st.rows, l, x - 1, y)
+            let occ = st.occupancy[nidx]
+            if occ > 1 || (occ == 1 && st.owner_xor[nidx] != net_id) { return false }
+        }
+        if x + 1 < st.cols {
+            let nidx = cell_idx(st.cols, st.rows, l, x + 1, y)
+            let occ = st.occupancy[nidx]
+            if occ > 1 || (occ == 1 && st.owner_xor[nidx] != net_id) { return false }
+        }
+        if y > 0 {
+            let nidx = cell_idx(st.cols, st.rows, l, x, y - 1)
+            let occ = st.occupancy[nidx]
+            if occ > 1 || (occ == 1 && st.owner_xor[nidx] != net_id) { return false }
+        }
+        if y + 1 < st.rows {
+            let nidx = cell_idx(st.cols, st.rows, l, x, y + 1)
+            let occ = st.occupancy[nidx]
+            if occ > 1 || (occ == 1 && st.owner_xor[nidx] != net_id) { return false }
+        }
+    }
+    true
 }
 
 fn can_place_via(st: RouterState, x: u64, y: u64) -> bool {
@@ -1296,7 +1623,7 @@ fn can_place_via(st: RouterState, x: u64, y: u64) -> bool {
 }
 
 fn step_cost(st: RouterState, from_cell: GridCell, to_cell: GridCell, to_idx: u64) -> f64 {
-    let base = if from_cell.layer != to_cell.layer {
+    let base: f64 = if from_cell.layer != to_cell.layer {
         4.5
     } else if from_cell.x != to_cell.x && from_cell.y != to_cell.y {
         1.41421356
@@ -1584,11 +1911,13 @@ fn make_bounds_test_board(bounds: Bounds, layers: u64) -> Board {
     Board {
         name: "bounds_test"
         copper_layers: move copper
+        power_layer_mask: 0u32
         nets: []
         pads: []
         edge_lines: []
         edge_circles: []
         keepouts: []
+        zones: []
         ref_tracks: []
         ref_vias: []
         graphic_lines: []
@@ -1664,6 +1993,7 @@ test "init_router bounds safety: NaN, Inf, inverted, huge, and extreme aspect ra
     let dirty = Board {
         name: "dirty_geom"
         copper_layers: ["F.Cu", "B.Cu"]
+        power_layer_mask: 0u32
         nets: [Net { id: 1, name: "N1" }]
         pads: [
             Pad { fp_ref: "U1", number: "1", x: std.f64.NAN, y: 2.0, w: 1.0, h: 1.0, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 1, is_thru: false, layer_mask: 1 },
@@ -1677,8 +2007,11 @@ test "init_router bounds safety: NaN, Inf, inverted, huge, and extreme aspect ra
                 bounds: Bounds { min_x: 1.0, min_y: 1.0, max_x: std.f64.INFINITY, max_y: 3.0 }
                 tris: []
                 layer_mask: 1
+                blocks_tracks: true
+                blocks_pour: true
             }
         ]
+        zones: []
         ref_tracks: []
         ref_vias: []
         graphic_lines: []
@@ -1746,6 +2079,7 @@ test "4-layer through-via barrel stamps intermediate layers in same_net_gen" {
     let b = Board {
         name: "via_barrel_4l"
         copper_layers: ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]
+        power_layer_mask: 0u32
         nets: [
             Net { id: 1, name: "SIG_3PIN" },
             Net { id: 2, name: "OTHER" }
@@ -1758,6 +2092,7 @@ test "4-layer through-via barrel stamps intermediate layers in same_net_gen" {
         edge_lines: []
         edge_circles: []
         keepouts: []
+        zones: []
         ref_tracks: []
         ref_vias: []
         graphic_lines: []
@@ -1891,6 +2226,7 @@ test "RouterPhase.Idle lifecycle, step_micro budget=0/N, and step_net transition
     let conflict_board = Board {
         name: "iter_complete_1l"
         copper_layers: ["F.Cu"]
+        power_layer_mask: 0u32
         nets: [
             Net { id: 1, name: "N1" },
             Net { id: 2, name: "N2" }
@@ -1904,6 +2240,7 @@ test "RouterPhase.Idle lifecycle, step_micro budget=0/N, and step_net transition
         edge_lines: []
         edge_circles: []
         keepouts: []
+        zones: []
         ref_tracks: []
         ref_vias: []
         graphic_lines: []

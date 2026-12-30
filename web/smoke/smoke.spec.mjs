@@ -244,7 +244,7 @@ test('controls, board switching, in-memory JS cache, and Solve All', async ({ pa
   await riserResponsePromise
   expect(boardRequests.get('drum_sequencer_riser.kicad_pcb.gz')).toBe(1)
   await expect
-    .poll(async () => (await readPaintedLabels(page)).some(t => t === 'Nets: 0 / 19'))
+    .poll(async () => (await readPaintedLabels(page)).some(t => t === 'Nets: 0 / 14'))
     .toBe(true)
   await expect(accessButton(page, 'Play')).toBeAttached()
   await waitForBoardPixels(page, 100)
@@ -255,7 +255,7 @@ test('controls, board switching, in-memory JS cache, and Solve All', async ({ pa
   // Switch back to kick_drum: must trigger ZERO extra network requests (in-memory JS cache).
   await clickAccessButton(page, 'kick_drum')
   await expect
-    .poll(async () => (await readPaintedLabels(page)).some(t => t.endsWith('/ 187')))
+    .poll(async () => (await readPaintedLabels(page)).some(t => t.endsWith('/ 130')))
     .toBe(true)
   expect(boardRequests.get('kick_drum.kicad_pcb.gz')).toBe(1)
   await expect(accessButton(page, 'Play')).toBeAttached()
@@ -264,7 +264,7 @@ test('controls, board switching, in-memory JS cache, and Solve All', async ({ pa
   // Switch back to drum_sequencer_riser (also cached: zero extra request) and run Solve All.
   await clickAccessButton(page, 'drum_sequencer_riser')
   await expect
-    .poll(async () => (await readPaintedLabels(page)).some(t => t === 'Nets: 0 / 19'))
+    .poll(async () => (await readPaintedLabels(page)).some(t => t === 'Nets: 0 / 14'))
     .toBe(true)
   expect(boardRequests.get('drum_sequencer_riser.kicad_pcb.gz')).toBe(1)
 
@@ -275,10 +275,17 @@ test('controls, board switching, in-memory JS cache, and Solve All', async ({ pa
     })
     .toBe(true)
   await expect
-    .poll(async () => (await readPaintedLabels(page)).some(t => t === 'Nets: 19 / 19'))
+    .poll(async () => (await readPaintedLabels(page)).some(t => t === 'Nets: 14 / 14'))
     .toBe(true)
   await expect(accessButton(page, 'Solve All')).toBeAttached()
   await expect(accessButton(page, 'Play')).toBeAttached()
+  await expect(accessButton(page, 'Planes')).toBeAttached()
+  await waitForBoardPixels(page, 100)
+
+  // Toggling Planes hides and restores the poured copper plane mesh cleanly.
+  await clickAccessButton(page, 'Planes')
+  await waitForBoardPixels(page, 100)
+  await clickAccessButton(page, 'Planes')
   await waitForBoardPixels(page, 100)
 
   // Re-clicking the currently active board is a no-op (does not reset routing progress or refetch).
@@ -289,7 +296,7 @@ test('controls, board switching, in-memory JS cache, and Solve All', async ({ pa
     .poll(async () => (await readPaintedLabels(page)).some(t => t === 'State: Routed (0 conflicts)'))
     .toBe(true)
   await expect
-    .poll(async () => (await readPaintedLabels(page)).some(t => t === 'Nets: 19 / 19'))
+    .poll(async () => (await readPaintedLabels(page)).some(t => t === 'Nets: 14 / 14'))
     .toBe(true)
 
   // Reset clears routed tracks and transitions telemetry to State: Idle.
@@ -298,7 +305,7 @@ test('controls, board switching, in-memory JS cache, and Solve All', async ({ pa
     .poll(async () => (await readPaintedLabels(page)).some(t => t === 'State: Idle'))
     .toBe(true)
   await expect
-    .poll(async () => (await readPaintedLabels(page)).some(t => t === 'Nets: 0 / 19'))
+    .poll(async () => (await readPaintedLabels(page)).some(t => t === 'Nets: 0 / 14'))
     .toBe(true)
 
   diag.assertClean()
@@ -382,11 +389,11 @@ test('mid-session board-switch HTTP 500 preserves current board without trapping
   await clickAccessButton(page, 'envelope_follower')
   await failedResponse
 
-  // Splash remains hidden, app does not trap, and kick_drum stays rendered (187 nets).
+  // Splash remains hidden, app does not trap, and kick_drum stays rendered (130 signal nets).
   await expect(page.locator('#splash')).toBeHidden()
   await waitForBoardPixels(page, 200)
   await expect
-    .poll(async () => (await readPaintedLabels(page)).some(t => t.endsWith('/ 187')))
+    .poll(async () => (await readPaintedLabels(page)).some(t => t.endsWith('/ 130')))
     .toBe(true)
 
   // Scroll the sidebar down to reveal Live Telemetry status line and verify the error surfaced,
@@ -410,7 +417,7 @@ test('mid-session board-switch HTTP 500 preserves current board without trapping
   await clickAccessButton(page, 'drum_sequencer_riser')
   await riserOk
   await expect
-    .poll(async () => (await readPaintedLabels(page)).some(t => t === 'Nets: 0 / 19'))
+    .poll(async () => (await readPaintedLabels(page)).some(t => t === 'Nets: 0 / 14'))
     .toBe(true)
   await waitForBoardPixels(page, 100)
 
