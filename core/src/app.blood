@@ -28,6 +28,7 @@ pub enum LayerPreset {
     All
     Front
     Back
+    Inner
 }
 
 @derive(Copy, Eq, Show)
@@ -79,17 +80,11 @@ pub fn LayerVisibility.is_graphic_visible(lv: LayerVisibility, gl: GraphicLayer)
 }
 
 pub fn Board.all_copper_mask(b: Board) -> u32 {
-    let n = b.layer_count()
-    let clamped = if n > 31 { 31 } else { n }
-    let mask: u32 = 0u32
-    for i in 0..clamped {
-        mask = mask | (1u32 << i.to_u32())
-    }
-    mask
+    all_layers_mask(b.layer_count())
 }
 
 pub fn Board.front_copper_mask(b: Board) -> u32 {
-    let limit = if b.copper_layers.len() > 31 { 31 } else { b.copper_layers.len() }
+    let limit = if b.copper_layers.len() > MAX_COPPER_LAYERS { MAX_COPPER_LAYERS } else { b.copper_layers.len() }
     for i in 0..limit {
         if b.copper_layers[i] == "F.Cu" {
             return 1u32 << i.to_u32()
@@ -99,13 +94,18 @@ pub fn Board.front_copper_mask(b: Board) -> u32 {
 }
 
 pub fn Board.back_copper_mask(b: Board) -> u32 {
-    let limit = if b.copper_layers.len() > 31 { 31 } else { b.copper_layers.len() }
+    let limit = if b.copper_layers.len() > MAX_COPPER_LAYERS { MAX_COPPER_LAYERS } else { b.copper_layers.len() }
     for i in 0..limit {
         if b.copper_layers[i] == "B.Cu" {
             return 1u32 << i.to_u32()
         }
     }
     if limit > 0 { 1u32 << (limit - 1).to_u32() } else { 2u32 }
+}
+
+pub fn Board.inner_copper_mask(b: Board) -> u32 {
+    let outer = b.front_copper_mask() | b.back_copper_mask()
+    b.all_copper_mask() & (0xFFFF_FFFFu32 ^ outer)
 }
 
 @derive(Copy, Eq)
@@ -163,6 +163,7 @@ pub struct AppState {
     pub pan_y: f32
     pub drag_last: Option<(f32, f32)>
     pub status_msg: str
+    pub rules_summary: str
 }
 
 pub fn fixture_names() -> Vec<str> {
@@ -190,8 +191,12 @@ fn empty_board(name: str) -> Board {
         power_layer_mask: 0u32
         nets: []
         pads: []
+        npth_holes: []
         edge_lines: []
         edge_circles: []
+        outlines: []
+        cutouts: []
+        warnings: []
         keepouts: []
         zones: []
         ref_tracks: []
@@ -201,6 +206,7 @@ fn empty_board(name: str) -> Board {
         graphic_tris: []
         texts: []
         bounds: Bounds { min_x: 0.0, min_y: 0.0, max_x: 24.0, max_y: 16.0 }
+        rules: default_design_rules()
     }
 }
 
@@ -223,6 +229,7 @@ pub fn init_app() -> AppState {
     let initial_name = names[default_idx].clone()
     let board = empty_board(initial_name)
     let router = init_router(board, .PathFinder)
+    let rules_summary = format_rules_summary(board.rules)
     AppState {
         board_idx: default_idx
         pending_board: .Some(default_idx)
@@ -245,6 +252,7 @@ pub fn init_app() -> AppState {
         pan_y: 0.0
         drag_last: .None
         status_msg: "Loading $initial_name..."
+        rules_summary: move rules_summary
     }
 }
 
@@ -271,6 +279,16 @@ pub fn apply_board_error(mut s: AppState, reason: str) {
 }
 
 pub fn apply_board_source(mut s: AppState, idx: u64, src: str, mut cmds: ui.Cmds<Msg>) -> bool {
+    apply_board_source_with_pro(mut s, idx, src, .None, mut cmds)
+}
+
+pub fn apply_board_source_with_pro(
+    mut s: AppState,
+    idx: u64,
+    src: str,
+    pro_src: Option<str>,
+    mut cmds: ui.Cmds<Msg>,
+) -> bool {
     if idx >= s.board_names.len() {
         s.pending_board = .None
         stop_run_mode(mut s)
@@ -279,7 +297,7 @@ pub fn apply_board_source(mut s: AppState, idx: u64, src: str, mut cmds: ui.Cmds
     }
     let bname = s.board_names[idx].clone()
     let algo = s.router.algo
-    let loaded = parse_kicad_pcb(bname, src) catch {
+    let loaded = parse_kicad_pcb_with_pro(bname, src, pro_src) catch {
         ParseError { message, .. } => {
             s.pending_board = .Some(idx)
             apply_board_error(mut s, "parse error: $message")
@@ -288,16 +306,26 @@ pub fn apply_board_source(mut s: AppState, idx: u64, src: str, mut cmds: ui.Cmds
     }
     s.board_idx = idx
     s.pending_board = .None
+    s.rules_summary = format_rules_summary(loaded.rules)
     s.board = move loaded
     if s.layer_preset is .Some(preset) {
-        apply_layer_preset(mut s, preset)
+        let eff_preset = if preset == .Inner && s.board.copper_layers.len() <= 2 {
+            LayerPreset.All
+        } else {
+            preset
+        }
+        apply_layer_preset(mut s, eff_preset)
     }
     s.router = init_router(s.board, algo)
     s.zoom = 1.0
     s.pan_x = 0.0
     s.pan_y = 0.0
     s.drag_last = .None
-    s.status_msg = "Loaded $bname (${s.board.pads.len()} pads)"
+    if s.board.warnings.len() > 0 {
+        s.status_msg = "Loaded $bname (${s.board.pads.len()} pads) — warning: ${s.board.warnings[0]}"
+    } else {
+        s.status_msg = "Loaded $bname (${s.board.pads.len()} pads)"
+    }
     if s.auto_play_on_load {
         s.auto_play_on_load = false
         if s.router.phase != .Done && s.router.phase != .Failed {
@@ -320,6 +348,37 @@ fn format_f64_1(v: f64) -> str {
     let whole = tenths / 10
     let frac = tenths % 10
     "$whole.$frac"
+}
+
+priv fn format_mm_compact(v: f64) -> str {
+    if !v.is_finite() || v <= 0.0 {
+        return "0.00"
+    }
+    let m = (v * 1000.0 + 0.5).to_u64()
+    let whole = m / 1000
+    let frac = m % 1000
+    if (frac % 10) == 0 {
+        let f2 = frac / 10
+        if f2 < 10 { "$whole.0$f2" } else { "$whole.$f2" }
+    } else if frac < 10 {
+        "$whole.00$frac"
+    } else if frac < 100 {
+        "$whole.0$frac"
+    } else {
+        "$whole.$frac"
+    }
+}
+
+pub fn format_rules_summary(r: DesignRules) -> str {
+    let def = r.clamp_net_class(r.default_net_class)
+    let tw = format_mm_compact(def.track_width)
+    let clr = format_mm_compact(def.clearance)
+    if r.from_project {
+        let unit = if r.class_count == 1 { "class" } else { "classes" }
+        "Rules: .kicad_pro ($tw/$clr mm, ${r.class_count} $unit)"
+    } else {
+        "Rules: defaults ($tw/$clr mm)"
+    }
 }
 
 fn apply_layer_preset(mut s: AppState, preset: LayerPreset) {
@@ -362,6 +421,19 @@ fn apply_layer_preset(mut s: AppState, preset: LayerPreset) {
             user_cmts: false
             edge_cuts: true
             flip_x: true
+        }
+        .Inner => LayerVisibility {
+            copper_mask: s.board.inner_copper_mask()
+            f_silk: false
+            b_silk: false
+            f_fab: false
+            b_fab: false
+            f_crtyd: false
+            b_crtyd: false
+            user_dwgs: false
+            user_cmts: false
+            edge_cuts: true
+            flip_x: false
         }
     }
     s.layer_preset = .Some(preset)
@@ -468,15 +540,43 @@ fn draw_graphic_layer(
     }
 }
 
-fn layer_color(layer: u64, alpha: f32) -> ui.Color {
+priv fn inner_layer_palette_color(inner_idx: u64, alpha: f32) -> ui.Color {
+    match inner_idx % 8 {
+        0 => ui.Color.srgb(46, 204, 113, alpha)   // Green
+        1 => ui.Color.srgb(241, 196, 15, alpha)   // Amber/Gold
+        2 => ui.Color.srgb(20, 184, 166, alpha)   // Teal
+        3 => ui.Color.srgb(168, 85, 247, alpha)   // Violet
+        4 => ui.Color.srgb(249, 115, 22, alpha)   // Orange
+        5 => ui.Color.srgb(236, 72, 153, alpha)   // Magenta
+        6 => ui.Color.srgb(163, 230, 53, alpha)   // Lime
+        _ => ui.Color.srgb(56, 189, 248, alpha)   // Sky
+    }
+}
+
+fn layer_color(board: Board, layer: u64, alpha: f32) -> ui.Color {
+    if layer < board.copper_layers.len() {
+        let name = board.copper_layers[layer]
+        if name == "F.Cu" {
+            return ui.Color.srgb(235, 77, 96, alpha)
+        }
+        if name == "B.Cu" {
+            return ui.Color.srgb(74, 144, 226, alpha)
+        }
+        let inner_idx: u64 = 0
+        for i in 0..layer {
+            let prev = board.copper_layers[i]
+            if prev != "F.Cu" && prev != "B.Cu" {
+                inner_idx += 1
+            }
+        }
+        return inner_layer_palette_color(inner_idx, alpha)
+    }
     if layer == 0 {
         ui.Color.srgb(235, 77, 96, alpha)
     } else if layer == 1 {
         ui.Color.srgb(74, 144, 226, alpha)
-    } else if layer == 2 {
-        ui.Color.srgb(46, 204, 113, alpha)
     } else {
-        ui.Color.srgb(241, 196, 15, alpha)
+        inner_layer_palette_color(layer - 2, alpha)
     }
 }
 
@@ -587,22 +687,199 @@ fn push_capsule(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, w: f32, h: f3
     }
 }
 
-fn push_round_rect(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, w: f32, h: f32, col: ui.Color) {
+fn push_round_rect(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, w: f32, h: f32, rratio: f32, col: ui.Color) {
     let min_dim = if w < h { w } else { h }
-    let r = min_dim * 0.25
+    let clamped = if rratio < 0.0 { 0.0 } else if rratio > 0.5 { 0.5 } else { rratio }
+    let r = min_dim * clamped
     if r < 0.4 {
         push_rect(mut out, cx - w * 0.5, cy - h * 0.5, w, h, col)
         return
     }
     let iw = w - r * 2.0
     let ih = h - r * 2.0
-    push_rect(mut out, cx - w * 0.5, cy - ih * 0.5, w, ih, col)
-    push_rect(mut out, cx - iw * 0.5, cy - h * 0.5, iw, r, col)
-    push_rect(mut out, cx - iw * 0.5, cy + ih * 0.5, iw, r, col)
+    if ih > 0.01 {
+        push_rect(mut out, cx - w * 0.5, cy - ih * 0.5, w, ih, col)
+    }
+    if iw > 0.01 {
+        push_rect(mut out, cx - iw * 0.5, cy - h * 0.5, iw, r, col)
+        push_rect(mut out, cx - iw * 0.5, cy + ih * 0.5, iw, r, col)
+    }
     push_arc_fan(mut out, cx + iw * 0.5, cy + ih * 0.5, r, 0, 4, col)
     push_arc_fan(mut out, cx - iw * 0.5, cy + ih * 0.5, r, 4, 4, col)
     push_arc_fan(mut out, cx - iw * 0.5, cy - ih * 0.5, r, 8, 4, col)
     push_arc_fan(mut out, cx + iw * 0.5, cy - ih * 0.5, r, 12, 4, col)
+}
+
+priv fn push_world_quad(
+    mut out: Vec<ui.engine.TriInst>,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    x3: f64,
+    y3: f64,
+    ox: f32,
+    oy: f32,
+    cx_world: f32,
+    scale: f32,
+    flip_x: bool,
+    col: ui.Color,
+) {
+    if cross2d(x0, y0, x1, y1, x2, y2).abs() > 1e-12 {
+        push_world_tri(mut out, x0, y0, x1, y1, x2, y2, ox, oy, cx_world, scale, flip_x, col)
+    }
+    if cross2d(x0, y0, x2, y2, x3, y3).abs() > 1e-12 {
+        push_world_tri(mut out, x0, y0, x2, y2, x3, y3, ox, oy, cx_world, scale, flip_x, col)
+    }
+}
+
+priv fn push_world_arc_fan(
+    mut out: Vec<ui.engine.TriInst>,
+    cx: f64,
+    cy: f64,
+    r: f64,
+    start_rad: f64,
+    sweep_rad: f64,
+    steps: u64,
+    ox: f32,
+    oy: f32,
+    cx_world: f32,
+    scale: f32,
+    flip_x: bool,
+    col: ui.Color,
+) {
+    if r <= 1e-6 || steps == 0 { return }
+    let step = sweep_rad / steps.to_f64()
+    for k in 0..steps {
+        let a0 = start_rad + k.to_f64() * step
+        let a1 = start_rad + (k + 1).to_f64() * step
+        let (s0, c0) = std.f64.sin_cos(a0)
+        let (s1, c1) = std.f64.sin_cos(a1)
+        push_world_tri(
+            mut out,
+            cx,
+            cy,
+            cx + c0 * r,
+            cy + s0 * r,
+            cx + c1 * r,
+            cy + s1 * r,
+            ox,
+            oy,
+            cx_world,
+            scale,
+            flip_x,
+            col,
+        )
+    }
+}
+
+priv fn push_world_local_rect(
+    mut out: Vec<ui.engine.TriInst>,
+    px: f64,
+    py: f64,
+    rot_deg: f64,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    ox: f32,
+    oy: f32,
+    cx_world: f32,
+    scale: f32,
+    flip_x: bool,
+    col: ui.Color,
+) {
+    let (x0, y0) = pad_local_to_world(min_x, min_y, px, py, rot_deg)
+    let (x1, y1) = pad_local_to_world(max_x, min_y, px, py, rot_deg)
+    let (x2, y2) = pad_local_to_world(max_x, max_y, px, py, rot_deg)
+    let (x3, y3) = pad_local_to_world(min_x, max_y, px, py, rot_deg)
+    push_world_quad(mut out, x0, y0, x1, y1, x2, y2, x3, y3, ox, oy, cx_world, scale, flip_x, col)
+}
+
+priv fn push_world_capsule(
+    mut out: Vec<ui.engine.TriInst>,
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    r: f64,
+    ox: f32,
+    oy: f32,
+    cx_world: f32,
+    scale: f32,
+    flip_x: bool,
+    col: ui.Color,
+) {
+    let dx = bx - ax
+    let dy = by - ay
+    let len = std.f64.hypot(dx, dy)
+    if len <= 1e-6 {
+        let sx = world_to_screen_x(ax, ox, cx_world, scale, flip_x)
+        let sy = oy + ay.to_f32() * scale
+        push_disc(mut out, sx, sy, r.to_f32() * scale, col)
+        return
+    }
+    let ux = dx / len
+    let uy = dy / len
+    let nx = -uy * r
+    let ny = ux * r
+    push_world_quad(
+        mut out,
+        ax - nx, ay - ny,
+        bx - nx, by - ny,
+        bx + nx, by + ny,
+        ax + nx, ay + ny,
+        ox, oy, cx_world, scale, flip_x, col,
+    )
+    let ang = std.f64.atan2(dy, dx)
+    let half_pi = std.f64.PI * 0.5
+    push_world_arc_fan(mut out, bx, by, r, ang - half_pi, std.f64.PI, 8, ox, oy, cx_world, scale, flip_x, col)
+    push_world_arc_fan(mut out, ax, ay, r, ang + half_pi, std.f64.PI, 8, ox, oy, cx_world, scale, flip_x, col)
+}
+
+priv fn push_world_round_rect(
+    mut out: Vec<ui.engine.TriInst>,
+    px: f64,
+    py: f64,
+    w: f64,
+    h: f64,
+    rot_deg: f64,
+    rratio: f64,
+    ox: f32,
+    oy: f32,
+    cx_world: f32,
+    scale: f32,
+    flip_x: bool,
+    col: ui.Color,
+) {
+    let hw = w * 0.5
+    let hh = h * 0.5
+    let r = geom_min(w, h) * geom_clamp(rratio, 0.0, 0.5)
+    if r.to_f32() * scale < 0.4 {
+        push_world_local_rect(mut out, px, py, rot_deg, -hw, -hh, hw, hh, ox, oy, cx_world, scale, flip_x, col)
+        return
+    }
+    let ihw = geom_max(0.0, hw - r)
+    let ihh = geom_max(0.0, hh - r)
+    if ihh > 1e-6 {
+        push_world_local_rect(mut out, px, py, rot_deg, -hw, -ihh, hw, ihh, ox, oy, cx_world, scale, flip_x, col)
+    }
+    if ihw > 1e-6 {
+        push_world_local_rect(mut out, px, py, rot_deg, -ihw, -hh, ihw, -ihh, ox, oy, cx_world, scale, flip_x, col)
+        push_world_local_rect(mut out, px, py, rot_deg, -ihw, ihh, ihw, hh, ox, oy, cx_world, scale, flip_x, col)
+    }
+    let base_rad = (-rot_deg) * (std.f64.PI / 180.0)
+    let half_pi = std.f64.PI * 0.5
+    let (c0x, c0y) = pad_local_to_world(ihw, ihh, px, py, rot_deg)
+    let (c1x, c1y) = pad_local_to_world(-ihw, ihh, px, py, rot_deg)
+    let (c2x, c2y) = pad_local_to_world(-ihw, -ihh, px, py, rot_deg)
+    let (c3x, c3y) = pad_local_to_world(ihw, -ihh, px, py, rot_deg)
+    push_world_arc_fan(mut out, c0x, c0y, r, base_rad, half_pi, 4, ox, oy, cx_world, scale, flip_x, col)
+    push_world_arc_fan(mut out, c1x, c1y, r, base_rad + half_pi, half_pi, 4, ox, oy, cx_world, scale, flip_x, col)
+    push_world_arc_fan(mut out, c2x, c2y, r, base_rad + std.f64.PI, half_pi, 4, ox, oy, cx_world, scale, flip_x, col)
+    push_world_arc_fan(mut out, c3x, c3y, r, base_rad + 1.5 * std.f64.PI, half_pi, 4, ox, oy, cx_world, scale, flip_x, col)
 }
 
 fn push_via(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, outer_r: f32, drill_r: f32, pad_col: ui.Color, hole_col: ui.Color) {
@@ -613,7 +890,17 @@ fn push_via(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, outer_r: f32, dri
 }
 
 fn estimate_board_tris(s: AppState) -> u64 {
-    let est: u64 = 4
+    let est: u64 = 2
+    if s.board.outlines.len() > 0 {
+        for ol in s.board.outlines {
+            est += ol.tris.len()
+        }
+        for cut in s.board.cutouts {
+            est += cut.tris.len()
+        }
+    } else {
+        est += 2
+    }
     if s.show_planes {
         if s.router.pour_rects.len() > 0 {
             est += s.router.pour_rects.len() * 2
@@ -649,12 +936,39 @@ fn estimate_board_tris(s: AppState) -> u64 {
             .Circle => 16
             .Oval => 18
             .RoundRect => 22
+            .Trapezoid => 2
+            .Custom => {
+                match p.custom {
+                    .Some(cp) => {
+                        let n: u64 = match cp.anchor {
+                            .Circle => 16
+                            .Rect => 2
+                        }
+                        for pr in cp.prims {
+                            n += match pr {
+                                .Segment { .. } => 18
+                                .Circle { filled, .. } => if filled { 16 } else { 32 }
+                                .Rect { filled, width, .. } => {
+                                    (if filled { 2 } else { 0 }) + (if !filled || width > 0.0 { 72 } else { 0 })
+                                }
+                                .Poly { tris, pts, filled, width, .. } => {
+                                    (if filled { tris.len() } else { 0 })
+                                        + (if !filled || width > 0.0 { pts.len() * 18 } else { 0 })
+                                }
+                            }
+                        }
+                        n
+                    }
+                    .None => 2
+                }
+            }
             .Rect => 2
         }
         if p.is_thru {
             est += 18
         }
     }
+    est += s.board.npth_holes.len() * 68
     if s.router.phase == .Searching && s.router.conn_idx < s.router.conns.len() {
         est += 64
     }
@@ -710,16 +1024,47 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
     let ox = cw * 0.5 + s.pan_x - cx_world * scale
     let oy = ch * 0.5 + s.pan_y - cy_world * scale
 
-    // Board substrate backdrop
-    let bx0 = ox + s.board.bounds.min_x.to_f32() * scale
-    let by0 = oy + s.board.bounds.min_y.to_f32() * scale
-    push_rect(mut out, bx0, by0, bw * scale, bh * scale, ui.Color.srgb(24, 34, 30, 1.0))
+    let flip_x = s.layers.flip_x
+    let active_cu_mask = s.layers.copper_mask & s.board.all_copper_mask()
+
+    // Board substrate backdrop (triangulated Board Outlines & Board Cutouts painted in ascending nesting depth
+    // so depth >= 2 islands inside cutouts render properly; falls back to Board.bounds AABB if unclosed)
+    let substrate_col = ui.Color.srgb(24, 34, 30, 1.0)
+    if s.board.outlines.len() > 0 {
+        let max_depth: u64 = 0
+        for ol in s.board.outlines {
+            if ol.depth > max_depth { max_depth = ol.depth }
+        }
+        for cut in s.board.cutouts {
+            if cut.depth > max_depth { max_depth = cut.depth }
+        }
+        for d in 0..=max_depth {
+            if (d % 2) == 0 {
+                for ol in s.board.outlines {
+                    if ol.depth == d {
+                        for tri in ol.tris {
+                            push_world_tri(mut out, tri.ax, tri.ay, tri.bx, tri.by, tri.cx, tri.cy, ox, oy, cx_world, scale, flip_x, substrate_col)
+                        }
+                    }
+                }
+            } else {
+                for cut in s.board.cutouts {
+                    if cut.depth == d {
+                        for tri in cut.tris {
+                            push_world_tri(mut out, tri.ax, tri.ay, tri.bx, tri.by, tri.cx, tri.cy, ox, oy, cx_world, scale, flip_x, bg)
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let bx0 = ox + s.board.bounds.min_x.to_f32() * scale
+        let by0 = oy + s.board.bounds.min_y.to_f32() * scale
+        push_rect(mut out, bx0, by0, bw * scale, bh * scale, substrate_col)
+    }
 
     let cell_px = s.router.pitch.to_f32() * scale
     let cell_draw = if cell_px > 1.5 { cell_px - 0.5 } else { cell_px }
-
-    let flip_x = s.layers.flip_x
-    let active_cu_mask = s.layers.copper_mask & s.board.all_copper_mask()
 
     // 0b. Ground & power plane fills (poured copper rects after routing, or configured zone outlines while routing)
     if s.show_planes && active_cu_mask != 0u32 && s.board.zones.len() > 0 {
@@ -736,20 +1081,21 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
                 if !s.layers.is_copper_visible(l) {
                     continue
                 }
-                let col = layer_color(l, pour_alpha)
+                let col = layer_color(s.board, l, pour_alpha)
                 push_world_tri(mut out, pr.min_x, pr.min_y, pr.max_x, pr.min_y, pr.max_x, pr.max_y, ox, oy, cx_world, scale, flip_x, col)
                 push_world_tri(mut out, pr.min_x, pr.min_y, pr.max_x, pr.max_y, pr.min_x, pr.max_y, ox, oy, cx_world, scale, flip_x, col)
             }
         } else {
+            let n_cu = if s.board.layer_count() > MAX_COPPER_LAYERS { MAX_COPPER_LAYERS } else { s.board.layer_count() }
             for z in s.board.zones {
                 let n = z.pts.len()
                 if n < 3 { continue }
-                for l in 0..s.board.layer_count() {
+                for l in 0..n_cu {
                     let lbit = 1u32 << l.to_u32()
                     if (z.layer_mask & lbit) == 0u32 || !s.layers.is_copper_visible(l) {
                         continue
                     }
-                    let ocol = layer_color(l, 0.45)
+                    let ocol = layer_color(s.board, l, 0.45)
                     for i in 0..n {
                         let a = z.pts[i]
                         let b = z.pts[(i + 1) % n]
@@ -770,12 +1116,14 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
 
     // 1. Keepout zones (pre-triangulated in world space on board load)
     let ko_col = ui.Color.srgb(190, 50, 90, 0.25)
+    let via_only_ko_col = ui.Color.srgb(217, 119, 6, 0.22)
     for ko in s.board.keepouts {
         if (ko.layer_mask & active_cu_mask) == 0u32 {
             continue
         }
+        let col = if !ko.blocks_tracks && !ko.blocks_pour && ko.blocks_vias { via_only_ko_col } else { ko_col }
         for tri in ko.tris {
-            push_world_tri(mut out, tri.ax, tri.ay, tri.bx, tri.by, tri.cx, tri.cy, ox, oy, cx_world, scale, flip_x, ko_col)
+            push_world_tri(mut out, tri.ax, tri.ay, tri.bx, tri.by, tri.cx, tri.cy, ox, oy, cx_world, scale, flip_x, col)
         }
     }
 
@@ -856,7 +1204,7 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
             if !s.layers.is_copper_visible(tr.layer.to_u64()) {
                 continue
             }
-            let col = layer_color(tr.layer.to_u64(), 0.28)
+            let col = layer_color(s.board, tr.layer.to_u64(), 0.28)
             let w = tr.width.to_f32() * scale
             let sw = if w < 0.9 { 0.9 } else { w }
             push_line(
@@ -899,18 +1247,16 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
         }
     }
 
-    // 6. Routed tracks (true-to-scale copper width matching physical DRC constants, with collinear merging & round elbows)
-    let phys_trace = TRACE_WIDTH_MM.to_f32() * scale
-    let trace_w = if phys_trace > 0.9 { phys_trace } else { 0.9 }
-    let joint_r = trace_w * 0.5
-    let phys_via_r = VIA_RADIUS_MM.to_f32() * scale
-    let via_r = if phys_via_r > 1.7 { phys_via_r } else { 1.7 }
-    let via_drill_r = via_r * 0.48
+    // 6. Routed tracks (true-to-scale per-net-class copper width matching physical DRC rules, with collinear merging & round elbows)
     let via_col = ui.Color.srgb(245, 208, 108, 0.98)
 
     for r in s.router.routes {
         let n = r.cells.len()
         if n < 2 { continue }
+        let nc = s.router.net_class(r.net_id)
+        let phys_trace = nc.track_width.to_f32() * scale
+        let trace_w = if phys_trace > 0.9 { phys_trace } else { 0.9 }
+        let joint_r = trace_w * 0.5
         let seg_start = idx_to_cell(s.router.cols, s.router.rows, r.cells[0])
         let prev = seg_start
         let cur_dx: i64 = 0
@@ -924,7 +1270,7 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
                     let sy = oy + s.router.cell_world_y(seg_start.y).to_f32() * scale
                     let ex = world_to_screen_x(s.router.cell_world_x(prev.x), ox, cx_world, scale, flip_x)
                     let ey = oy + s.router.cell_world_y(prev.y).to_f32() * scale
-                    let col = layer_color(seg_start.layer, 0.94)
+                    let col = layer_color(s.board, seg_start.layer, 0.94)
                     push_line(mut out, sx, sy, ex, ey, trace_w, col)
                 }
                 in_seg = false
@@ -944,7 +1290,7 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
                         let sy = oy + s.router.cell_world_y(seg_start.y).to_f32() * scale
                         let ex = world_to_screen_x(s.router.cell_world_x(prev.x), ox, cx_world, scale, flip_x)
                         let ey = oy + s.router.cell_world_y(prev.y).to_f32() * scale
-                        let col = layer_color(seg_start.layer, 0.94)
+                        let col = layer_color(s.board, seg_start.layer, 0.94)
                         push_line(mut out, sx, sy, ex, ey, trace_w, col)
                         if joint_r >= 0.8 {
                             push_disc(mut out, ex, ey, joint_r, col)
@@ -962,7 +1308,7 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
             let sy = oy + s.router.cell_world_y(seg_start.y).to_f32() * scale
             let ex = world_to_screen_x(s.router.cell_world_x(prev.x), ox, cx_world, scale, flip_x)
             let ey = oy + s.router.cell_world_y(prev.y).to_f32() * scale
-            let col = layer_color(seg_start.layer, 0.94)
+            let col = layer_color(s.board, seg_start.layer, 0.94)
             push_line(mut out, sx, sy, ex, ey, trace_w, col)
         }
     }
@@ -971,6 +1317,12 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
     if active_cu_mask != 0u32 {
         for r in s.router.routes {
             if r.cells.len() < 2 { continue }
+            let nc = s.router.net_class(r.net_id)
+            let phys_via_r = (nc.via_diameter * 0.5).to_f32() * scale
+            let via_r = if phys_via_r > 1.7 { phys_via_r } else { 1.7 }
+            let phys_drill_r = (nc.via_drill * 0.5).to_f32() * scale
+            let raw_drill = if phys_drill_r > 0.6 { phys_drill_r } else { via_r * 0.48 }
+            let via_drill_r = if raw_drill < via_r * 0.85 { raw_drill } else { via_r * 0.85 }
             for i in 1..r.cells.len() {
                 let a = idx_to_cell(s.router.cols, s.router.rows, r.cells[i - 1])
                 let b = idx_to_cell(s.router.cols, s.router.rows, r.cells[i])
@@ -983,7 +1335,7 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
         }
     }
 
-    // 7. Pads (true KiCad shapes: circle, oval/capsule, roundrect, rect; round/oval drill holes)
+    // 7. Pads (true KiCad shapes: circle, oval/capsule, roundrect, rect; arbitrary-angle rot_deg; round/oval drill holes)
     for p in s.board.pads {
         let pad_visible = if p.is_thru {
             active_cu_mask != 0u32
@@ -995,34 +1347,214 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
         }
         let px = world_to_screen_x(p.x, ox, cx_world, scale, flip_x)
         let py = oy + p.y.to_f32() * scale
+        let q = pad_rot_quadrant(p.rot_deg)
         let pw = p.w.to_f32() * scale
         let ph = p.h.to_f32() * scale
-        let rw = if pw < 2.2 { 2.2 } else { pw }
-        let rh = if ph < 2.2 { 2.2 } else { ph }
+        let rw_local = if pw < 2.2 { 2.2 } else { pw }
+        let rh_local = if ph < 2.2 { 2.2 } else { ph }
+        let rw = if q == 1 || q == 3 { rh_local } else { rw_local }
+        let rh = if q == 1 || q == 3 { rw_local } else { rh_local }
         let col = if p.is_thru {
             ui.Color.srgb(234, 179, 8, 0.95)
-        } else if (p.layer_mask & 1) != 0 {
-            ui.Color.srgb(220, 80, 90, 0.92)
         } else {
-            ui.Color.srgb(80, 145, 230, 0.92)
+            let vis_mask = p.layer_mask & active_cu_mask
+            let first_l = first_layer_in_mask(vis_mask, s.board.layer_count())
+            layer_color(s.board, first_l, 0.92)
         }
         match p.shape {
             .Circle => {
-                let r = if rw > rh { rw * 0.5 } else { rh * 0.5 }
+                let r = if rw_local > rh_local { rw_local * 0.5 } else { rh_local * 0.5 }
                 push_disc(mut out, px, py, r, col)
             }
-            .Oval => push_capsule(mut out, px, py, rw, rh, col)
-            .RoundRect => push_round_rect(mut out, px, py, rw, rh, col)
-            .Rect => push_rect(mut out, px - rw * 0.5, py - rh * 0.5, rw, rh, col)
+            .Oval => {
+                if q >= 0 {
+                    push_capsule(mut out, px, py, rw, rh, col)
+                } else {
+                    let min_w = (2.2 / scale).to_f64()
+                    let ew = if p.w < min_w { min_w } else { p.w }
+                    let eh = if p.h < min_w { min_w } else { p.h }
+                    let cap = rotated_capsule(p.x, p.y, ew, eh, p.rot_deg)
+                    push_world_capsule(mut out, cap.ax, cap.ay, cap.bx, cap.by, cap.r, ox, oy, cx_world, scale, flip_x, col)
+                }
+            }
+            .RoundRect => {
+                if q >= 0 {
+                    push_round_rect(mut out, px, py, rw, rh, p.roundrect_rratio.to_f32(), col)
+                } else {
+                    let min_w = (2.2 / scale).to_f64()
+                    let ew = if p.w < min_w { min_w } else { p.w }
+                    let eh = if p.h < min_w { min_w } else { p.h }
+                    push_world_round_rect(mut out, p.x, p.y, ew, eh, p.rot_deg, p.roundrect_rratio, ox, oy, cx_world, scale, flip_x, col)
+                }
+            }
+            .Trapezoid => {
+                let (c0, c1, c2, c3) = trapezoid_local_corners(p.w, p.h, p.rect_delta_x, p.rect_delta_y)
+                let (x0, y0) = pad_local_to_world(c0.x, c0.y, p.x, p.y, p.rot_deg)
+                let (x1, y1) = pad_local_to_world(c1.x, c1.y, p.x, p.y, p.rot_deg)
+                let (x2, y2) = pad_local_to_world(c2.x, c2.y, p.x, p.y, p.rot_deg)
+                let (x3, y3) = pad_local_to_world(c3.x, c3.y, p.x, p.y, p.rot_deg)
+                push_world_quad(mut out, x0, y0, x1, y1, x2, y2, x3, y3, ox, oy, cx_world, scale, flip_x, col)
+            }
+            .Custom => {
+                match p.custom {
+                    .Some(cp) => {
+                        if p.w > 0.0 && p.h > 0.0 {
+                            match cp.anchor {
+                                .Circle => {
+                                    let r = if rw_local > rh_local { rw_local * 0.5 } else { rh_local * 0.5 }
+                                    push_disc(mut out, px, py, r, col)
+                                }
+                                .Rect => {
+                                    push_world_local_rect(
+                                        mut out, p.x, p.y, p.rot_deg,
+                                        -p.w * 0.5, -p.h * 0.5, p.w * 0.5, p.h * 0.5,
+                                        ox, oy, cx_world, scale, flip_x, col,
+                                    )
+                                }
+                            }
+                        }
+                        for pr in cp.prims {
+                            match pr {
+                                .Segment { x1, y1, x2, y2, width } => {
+                                    let (wx1, wy1) = pad_local_to_world(x1, y1, p.x, p.y, p.rot_deg)
+                                    let (wx2, wy2) = pad_local_to_world(x2, y2, p.x, p.y, p.rot_deg)
+                                    let r = if width > 0.0 { width * 0.5 } else { (0.8 / scale).to_f64() }
+                                    push_world_capsule(mut out, wx1, wy1, wx2, wy2, r, ox, oy, cx_world, scale, flip_x, col)
+                                }
+                                .Circle { cx, cy, r, width, filled } => {
+                                    let (wcx, wcy) = pad_local_to_world(cx, cy, p.x, p.y, p.rot_deg)
+                                    let scx = world_to_screen_x(wcx, ox, cx_world, scale, flip_x)
+                                    let scy = oy + wcy.to_f32() * scale
+                                    if filled {
+                                        let sr = (r + width * 0.5).to_f32() * scale
+                                        push_disc(mut out, scx, scy, sr, col)
+                                    } else {
+                                        let sr = r.to_f32() * scale
+                                        let sw = width.to_f32() * scale
+                                        let eff_sw = if sw < 0.8 { 0.8 } else { sw }
+                                        push_ring(mut out, scx, scy, sr + eff_sw * 0.5, eff_sw, col)
+                                    }
+                                }
+                                .Rect { min_x, min_y, max_x, max_y, width, filled } => {
+                                    if filled {
+                                        push_world_local_rect(
+                                            mut out, p.x, p.y, p.rot_deg,
+                                            min_x, min_y, max_x, max_y,
+                                            ox, oy, cx_world, scale, flip_x, col,
+                                        )
+                                    }
+                                    if !filled || width > 0.0 {
+                                        let r = if width > 0.0 { width * 0.5 } else { (0.8 / scale).to_f64() }
+                                        let (x0, y0) = pad_local_to_world(min_x, min_y, p.x, p.y, p.rot_deg)
+                                        let (x1, y1) = pad_local_to_world(max_x, min_y, p.x, p.y, p.rot_deg)
+                                        let (x2, y2) = pad_local_to_world(max_x, max_y, p.x, p.y, p.rot_deg)
+                                        let (x3, y3) = pad_local_to_world(min_x, max_y, p.x, p.y, p.rot_deg)
+                                        push_world_capsule(mut out, x0, y0, x1, y1, r, ox, oy, cx_world, scale, flip_x, col)
+                                        push_world_capsule(mut out, x1, y1, x2, y2, r, ox, oy, cx_world, scale, flip_x, col)
+                                        push_world_capsule(mut out, x2, y2, x3, y3, r, ox, oy, cx_world, scale, flip_x, col)
+                                        push_world_capsule(mut out, x3, y3, x0, y0, r, ox, oy, cx_world, scale, flip_x, col)
+                                    }
+                                }
+                                .Poly { pts, tris, width, filled, .. } => {
+                                    if filled {
+                                        for t in tris {
+                                            let (ax, ay) = pad_local_to_world(t.ax, t.ay, p.x, p.y, p.rot_deg)
+                                            let (bx, by) = pad_local_to_world(t.bx, t.by, p.x, p.y, p.rot_deg)
+                                            let (cx, cy) = pad_local_to_world(t.cx, t.cy, p.x, p.y, p.rot_deg)
+                                            push_world_tri(mut out, ax, ay, bx, by, cx, cy, ox, oy, cx_world, scale, flip_x, col)
+                                        }
+                                    }
+                                    if !filled || width > 0.0 {
+                                        let r = if width > 0.0 { width * 0.5 } else { (0.8 / scale).to_f64() }
+                                        let pn = pts.len()
+                                        for pi in 0..pn {
+                                            let a = pts[pi]
+                                            let b = pts[(pi + 1) % pn]
+                                            let (wx1, wy1) = pad_local_to_world(a.x, a.y, p.x, p.y, p.rot_deg)
+                                            let (wx2, wy2) = pad_local_to_world(b.x, b.y, p.x, p.y, p.rot_deg)
+                                            push_world_capsule(mut out, wx1, wy1, wx2, wy2, r, ox, oy, cx_world, scale, flip_x, col)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .None => {
+                        push_world_local_rect(
+                            mut out, p.x, p.y, p.rot_deg,
+                            -p.w * 0.5, -p.h * 0.5, p.w * 0.5, p.h * 0.5,
+                            ox, oy, cx_world, scale, flip_x, col,
+                        )
+                    }
+                }
+            }
+            .Rect => {
+                if q >= 0 {
+                    push_rect(mut out, px - rw * 0.5, py - rh * 0.5, rw, rh, col)
+                } else {
+                    let min_w = (2.2 / scale).to_f64()
+                    let ew = if p.w < min_w { min_w } else { p.w }
+                    let eh = if p.h < min_w { min_w } else { p.h }
+                    push_world_local_rect(mut out, p.x, p.y, p.rot_deg, -ew * 0.5, -eh * 0.5, ew * 0.5, eh * 0.5, ox, oy, cx_world, scale, flip_x, col)
+                }
+            }
         }
         if p.is_thru {
-            let dw = if p.drill_w > 0.0 { p.drill_w.to_f32() * scale } else { (if rw < rh { rw } else { rh }) * 0.52 }
-            let dh = if p.drill_h > 0.0 { p.drill_h.to_f32() * scale } else { dw }
-            let clamped_dw = if dw > rw * 0.85 { rw * 0.85 } else { dw }
-            let clamped_dh = if dh > rh * 0.85 { rh * 0.85 } else { dh }
-            if clamped_dw > 0.6 && clamped_dh > 0.6 {
-                push_capsule(mut out, px, py, clamped_dw, clamped_dh, bg)
+            let dw_raw = if p.drill_w > 0.0 { p.drill_w } else { geom_min(p.w, p.h) * 0.52 }
+            let dh_raw = if p.drill_h > 0.0 { p.drill_h } else { dw_raw }
+            let dw = geom_min(dw_raw, p.w * 0.85)
+            let dh = geom_min(dh_raw, p.h * 0.85)
+            let dw_px = dw.to_f32() * scale
+            let dh_px = dh.to_f32() * scale
+            if dw_px > 0.6 && dh_px > 0.6 {
+                if q >= 0 {
+                    let (dcx, dcy) = p.drill_center()
+                    let dpx = world_to_screen_x(dcx, ox, cx_world, scale, flip_x)
+                    let dpy = oy + dcy.to_f32() * scale
+                    let cdw = if q == 1 || q == 3 { dh_px } else { dw_px }
+                    let cdh = if q == 1 || q == 3 { dw_px } else { dh_px }
+                    push_capsule(mut out, dpx, dpy, cdw, cdh, bg)
+                } else {
+                    let (dcx, dcy) = p.drill_center()
+                    let cap = rotated_capsule(dcx, dcy, dw, dh, p.rot_deg)
+                    push_world_capsule(mut out, cap.ax, cap.ay, cap.bx, cap.by, cap.r, ox, oy, cx_world, scale, flip_x, bg)
+                }
             }
+        }
+    }
+
+    // 7a. Non-Plated Through-Holes (NPTH): true drill_w x drill_h (circular or rotated oval capsule)
+    //     at offset drill center, filled with canvas bg and outlined with thin neutral mechanical stroke,
+    //     always visible regardless of copper layer toggles.
+    let npth_stroke = ui.Color.srgb(156, 163, 175, 0.90)
+    let raw_npth_w = scale * 0.08
+    let npth_stroke_w = if raw_npth_w < 1.0 { 1.0 } else if raw_npth_w > 2.0 { 2.0 } else { raw_npth_w }
+    for h in s.board.npth_holes {
+        if !npth_is_finite(h) { continue }
+        let cap = npth_capsule(h)
+        let ax = world_to_screen_x(cap.ax, ox, cx_world, scale, flip_x)
+        let ay = oy + cap.ay.to_f32() * scale
+        let bx = world_to_screen_x(cap.bx, ox, cx_world, scale, flip_x)
+        let by = oy + cap.by.to_f32() * scale
+        let r_px = cap.r.to_f32() * scale
+        let eff_r = if r_px < 1.2 { 1.2 } else { r_px }
+        let dx = ax - bx
+        let dy = ay - by
+        let adx = if dx < 0.0 { -dx } else { dx }
+        let ady = if dy < 0.0 { -dy } else { dy }
+        if adx < 0.1 && ady < 0.1 {
+            push_disc(mut out, ax, ay, eff_r, bg)
+            push_ring(mut out, ax, ay, eff_r, npth_stroke_w, npth_stroke)
+        } else {
+            let r_out = eff_r + npth_stroke_w * 0.5
+            let r_in_raw = eff_r - npth_stroke_w * 0.5
+            let r_in = if r_in_raw < 0.4 { 0.4 } else { r_in_raw }
+            push_line(mut out, ax, ay, bx, by, r_out * 2.0, npth_stroke)
+            push_disc(mut out, ax, ay, r_out, npth_stroke)
+            push_disc(mut out, bx, by, r_out, npth_stroke)
+            push_line(mut out, ax, ay, bx, by, r_in * 2.0, bg)
+            push_disc(mut out, ax, ay, r_in, bg)
+            push_disc(mut out, bx, by, r_in, bg)
         }
     }
 
@@ -1133,6 +1665,22 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
         radius: 5.0
         pad: ui.Insets.xy(8.0, 5.0)
     })
+    let cu_active_btn_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(37, 99, 235, 1.0))
+        hover_bg: .Some(ui.Color.srgb(59, 130, 246, 1.0))
+        color: .Some(ui.Color.srgb(255, 255, 255, 1.0))
+        font: ui.Font { size_pt: 11.0 }
+        radius: 5.0
+        pad: ui.Insets.xy(5.0, 4.0)
+    })
+    let cu_btn_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(42, 49, 61, 1.0))
+        hover_bg: .Some(ui.Color.srgb(56, 65, 81, 1.0))
+        color: .Some(ui.Color.srgb(226, 232, 240, 1.0))
+        font: ui.Font { size_pt: 11.0 }
+        radius: 5.0
+        pad: ui.Insets.xy(5.0, 4.0)
+    })
 
     v.row("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         // Left control sidebar
@@ -1226,6 +1774,7 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
                 v.label("Wire: $wl mm | Vias: ${s.router.total_vias}")
                 let pitch_s = format_f64_1(s.router.pitch)
                 v.label("Grid: ${s.router.cols}x${s.router.rows}x${s.router.layers} ($pitch_s mm)")
+                v.label_styled(s.rules_summary.clone(), heading_st)
                 v.label_styled(s.status_msg.clone(), heading_st)
             }
 
@@ -1236,21 +1785,19 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
                     v.button_styled("lp_all", "All", if s.layer_preset == .Some(.All) { active_btn_st } else { btn_st }, Msg.SetLayerPreset(.All))
                     v.button_styled("lp_front", "Front", if s.layer_preset == .Some(.Front) { active_btn_st } else { btn_st }, Msg.SetLayerPreset(.Front))
                     v.button_styled("lp_back", "Back", if s.layer_preset == .Some(.Back) { active_btn_st } else { btn_st }, Msg.SetLayerPreset(.Back))
-                }
-                v.row("layer_cu_row", ui.Box { gap: 4.0 }) { mut v =>
-                    let n_cu = s.board.copper_layers.len()
-                    let row1_end = if n_cu > 3 { 2 } else { n_cu }
-                    for i in 0..row1_end {
-                        let cname = s.board.copper_layers[i].clone()
-                        let cst = if s.layers.is_copper_visible(i) { active_btn_st } else { btn_st }
-                        v.button_styled("lcu_$i", cname, cst, Msg.ToggleCopperLayer(i.to_u32()))
+                    if s.board.copper_layers.len() > 2 {
+                        v.button_styled("lp_inner", "Inner", if s.layer_preset == .Some(.Inner) { active_btn_st } else { btn_st }, Msg.SetLayerPreset(.Inner))
                     }
                 }
-                if s.board.copper_layers.len() > 3 {
-                    v.row("layer_cu_row2", ui.Box { gap: 4.0 }) { mut v =>
-                        for i in 2..s.board.copper_layers.len() {
+                let n_cu = s.board.copper_layers.len()
+                let n_cu_rows = (n_cu + 3) / 4
+                for r in 0..n_cu_rows {
+                    let start = r * 4
+                    let end = if start + 4 < n_cu { start + 4 } else { n_cu }
+                    v.row("layer_cu_row_$r", ui.Box { gap: 4.0 }) { mut v =>
+                        for i in start..end {
                             let cname = s.board.copper_layers[i].clone()
-                            let cst = if s.layers.is_copper_visible(i) { active_btn_st } else { btn_st }
+                            let cst = if s.layers.is_copper_visible(i) { cu_active_btn_st } else { cu_btn_st }
                             v.button_styled("lcu_$i", cname, cst, Msg.ToggleCopperLayer(i.to_u32()))
                         }
                     }
@@ -1383,7 +1930,7 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         Msg.TogglePlanes => s.show_planes = !s.show_planes
         Msg.SetLayerPreset(preset) => apply_layer_preset(mut s, preset)
         Msg.ToggleCopperLayer(layer_idx) => {
-            if layer_idx < 31u32 {
+            if layer_idx < MAX_COPPER_LAYERS.to_u32() {
                 let bit = 1u32 << layer_idx
                 s.layers.copper_mask = s.layers.copper_mask ^ bit
                 s.layer_preset = .None

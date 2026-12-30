@@ -147,9 +147,13 @@ test('startup splash, full-viewport layout, Canvas 2D backend, auto-route & TriI
   })
 
   let kickDrumResponse = null
+  let kickDrumProResponse = null
   page.on('response', res => {
     if (res.url().includes('/fixtures/kicad/kick_drum.kicad_pcb.gz')) {
       kickDrumResponse = res
+    }
+    if (res.url().includes('/fixtures/kicad/kick_drum.kicad_pro.gz')) {
+      kickDrumProResponse = res
     }
   })
 
@@ -168,10 +172,13 @@ test('startup splash, full-viewport layout, Canvas 2D backend, auto-route & TriI
   await expect(page.locator('#splash')).toBeHidden()
   await expect(accessButton(page, 'Pause')).toBeAttached()
 
-  // Verify kick_drum.kicad_pcb.gz was served as raw gzip bytes (no Content-Encoding: gzip).
+  // Verify kick_drum.kicad_pcb.gz and kick_drum.kicad_pro.gz were served as raw gzip bytes (no Content-Encoding: gzip).
   expect(kickDrumResponse).not.toBeNull()
   expect(kickDrumResponse.status()).toBe(200)
   expect(kickDrumResponse.headers()['content-encoding']).toBeUndefined()
+  expect(kickDrumProResponse).not.toBeNull()
+  expect(kickDrumProResponse.status()).toBe(200)
+  expect(kickDrumProResponse.headers()['content-encoding']).toBeUndefined()
 
   // Verify Canvas 2D backend is active (WebGPU canvas returns null from getContext('2d')).
   const isCanvas2d = await page.evaluate(() => {
@@ -207,11 +214,17 @@ test('controls, board switching, in-memory JS cache, and Solve All', async ({ pa
   const diag = attachDiagnostics(page)
 
   const boardRequests = new Map()
+  const proRequests = new Map()
   page.on('request', req => {
     const match = req.url().match(/\/fixtures\/kicad\/([^/?#]+\.kicad_pcb\.gz)$/)
     if (match) {
       const file = match[1]
       boardRequests.set(file, (boardRequests.get(file) || 0) + 1)
+    }
+    const proMatch = req.url().match(/\/fixtures\/kicad\/([^/?#]+\.kicad_pro\.gz)$/)
+    if (proMatch) {
+      const file = proMatch[1]
+      proRequests.set(file, (proRequests.get(file) || 0) + 1)
     }
   })
 
@@ -220,6 +233,17 @@ test('controls, board switching, in-memory JS cache, and Solve All', async ({ pa
   await expect(accessButton(page, 'Pause')).toBeAttached()
   await waitForBoardPixels(page, 200)
   expect(boardRequests.get('kick_drum.kicad_pcb.gz')).toBe(1)
+  expect(proRequests.get('kick_drum.kicad_pro.gz')).toBe(1)
+
+  // Verify Rules: .kicad_pro (...) is painted in the sidebar
+  await page.mouse.move(140, 400)
+  await page.mouse.wheel(0, 320)
+  await expect
+    .poll(async () =>
+      (await readPaintedLabels(page)).some(t => t === 'Rules: .kicad_pro (0.25/0.20 mm, 3 classes)'),
+    )
+    .toBe(true)
+  await page.mouse.wheel(0, -320)
 
   // Pause -> Play -> Pause
   await clickAccessButton(page, 'Pause')
@@ -236,13 +260,17 @@ test('controls, board switching, in-memory JS cache, and Solve All', async ({ pa
   await expect(accessButton(page, 'Play')).toBeAttached()
   await waitForBoardPixels(page, 200)
 
-  // Switch to drum_sequencer_riser: fetches its .gz and lands paused (Play).
+  // Switch to drum_sequencer_riser: fetches its .kicad_pcb.gz and .kicad_pro.gz in parallel and lands paused (Play).
   const riserResponsePromise = page.waitForResponse(
     res => res.url().endsWith('/fixtures/kicad/drum_sequencer_riser.kicad_pcb.gz') && res.status() === 200,
   )
+  const riserProPromise = page.waitForResponse(
+    res => res.url().endsWith('/fixtures/kicad/drum_sequencer_riser.kicad_pro.gz') && res.status() === 200,
+  )
   await clickAccessButton(page, 'drum_sequencer_riser')
-  await riserResponsePromise
+  await Promise.all([riserResponsePromise, riserProPromise])
   expect(boardRequests.get('drum_sequencer_riser.kicad_pcb.gz')).toBe(1)
+  expect(proRequests.get('drum_sequencer_riser.kicad_pro.gz')).toBe(1)
   await expect
     .poll(async () => (await readPaintedLabels(page)).some(t => t === 'Nets: 0 / 14'))
     .toBe(true)
@@ -258,6 +286,7 @@ test('controls, board switching, in-memory JS cache, and Solve All', async ({ pa
     .poll(async () => (await readPaintedLabels(page)).some(t => t.endsWith('/ 130')))
     .toBe(true)
   expect(boardRequests.get('kick_drum.kicad_pcb.gz')).toBe(1)
+  expect(proRequests.get('kick_drum.kicad_pro.gz')).toBe(1)
   await expect(accessButton(page, 'Play')).toBeAttached()
   await waitForBoardPixels(page, 200)
 
@@ -267,6 +296,7 @@ test('controls, board switching, in-memory JS cache, and Solve All', async ({ pa
     .poll(async () => (await readPaintedLabels(page)).some(t => t === 'Nets: 0 / 14'))
     .toBe(true)
   expect(boardRequests.get('drum_sequencer_riser.kicad_pcb.gz')).toBe(1)
+  expect(proRequests.get('drum_sequencer_riser.kicad_pro.gz')).toBe(1)
 
   await clickAccessButton(page, 'Solve All')
   await expect
@@ -389,7 +419,7 @@ test('mid-session board-switch HTTP 500 preserves current board without trapping
   await clickAccessButton(page, 'envelope_follower')
   await failedResponse
 
-  // Splash remains hidden, app does not trap, and kick_drum stays rendered (130 signal nets).
+  // Splash remains hidden, app does not trap, and kick_drum stays rendered (130 signal connections).
   await expect(page.locator('#splash')).toBeHidden()
   await waitForBoardPixels(page, 200)
   await expect
@@ -656,12 +686,113 @@ test('mouse drag pans the PCB 1:1 and scroll wheel zooms anchored on the canvas'
     })
     .toBeGreaterThan(initial.w * 1.3)
 
-  // Scroll the sidebar down to reveal the Layers card and verify Front/Back exist without Flip.
+  // Scroll the sidebar down to reveal the Layers card and verify Front/Back exist without Flip
+  // and Inner is absent on 2-layer kick_drum.
   await page.mouse.move(140, 400)
   await page.mouse.wheel(0, 600)
   await expect(accessButton(page, 'Front')).toBeAttached()
   await expect(accessButton(page, 'Back')).toBeAttached()
   await expect(accessButton(page, 'Flip')).toHaveCount(0)
+  await expect(accessButton(page, 'Inner')).toHaveCount(0)
+
+  // Switch to 4-layer combined_unit and verify Inner preset button is visible and interactive.
+  await page.mouse.wheel(0, -600)
+  const combinedOk = page.waitForResponse(
+    res => res.url().endsWith('/fixtures/kicad/combined_unit.kicad_pcb.gz') && res.status() === 200,
+  )
+  await clickAccessButton(page, 'combined_unit')
+  await combinedOk
+  await waitForBoardPixels(page, 100)
+  await page.mouse.wheel(0, 600)
+  await expect(accessButton(page, 'Inner')).toBeAttached()
+  await clickAccessButton(page, 'Inner')
+  await waitForBoardPixels(page, 50)
+
+  diag.assertClean()
+})
+
+test('missing .kicad_pro.gz (HTTP 404) falls back to Rules: defaults with zero console/page errors', async ({ page }) => {
+  await installLabelSpy(page)
+  const pageErrors = []
+  const unexpectedConsoleErrors = []
+  page.on('pageerror', err => pageErrors.push(err?.stack || err?.message || String(err)))
+  page.on('console', msg => {
+    if (msg.type() === 'error') {
+      const text = msg.text()
+      if (!text.includes('404')) unexpectedConsoleErrors.push(text)
+    }
+  })
+
+  await page.route('**/fixtures/kicad/kick_drum.kicad_pro.gz', async route => {
+    await route.fulfill({
+      status: 404,
+      contentType: 'text/plain; charset=utf-8',
+      body: 'Not Found',
+    })
+  })
+
+  await page.goto(APP_URL)
+  await expect(page.locator('#splash')).toBeHidden()
+  await expect(accessButton(page, 'Pause')).toBeAttached()
+  await waitForBoardPixels(page, 200)
+
+  await page.mouse.move(140, 400)
+  await page.mouse.wheel(0, 320)
+  await expect
+    .poll(async () => (await readPaintedLabels(page)).some(t => t === 'Rules: defaults (0.22/0.127 mm)'))
+    .toBe(true)
+
+  expect(pageErrors).toEqual([])
+  expect(unexpectedConsoleErrors).toEqual([])
+})
+
+test('malformed .kicad_pro.gz surfaces a clean error without trapping while preserving active board', async ({ page }) => {
+  await installLabelSpy(page)
+  const diag = attachDiagnostics(page)
+
+  await page.goto(APP_URL)
+  await expect(page.locator('#splash')).toBeHidden()
+  await expect(accessButton(page, 'Pause')).toBeAttached()
+  await waitForBoardPixels(page, 200)
+  await clickAccessButton(page, 'Pause')
+  await expect(accessButton(page, 'Play')).toBeAttached()
+
+  await page.route('**/fixtures/kicad/envelope_follower.kicad_pro.gz', async route => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/octet-stream',
+      body: '{ malformed kicad_pro json',
+    })
+  })
+
+  const badProRes = page.waitForResponse(
+    res => res.url().endsWith('/fixtures/kicad/envelope_follower.kicad_pro.gz') && res.status() === 200,
+  )
+  await clickAccessButton(page, 'envelope_follower')
+  await badProRes
+
+  // Splash remains hidden, app does not trap, and kick_drum stays rendered (130 signal connections).
+  await expect(page.locator('#splash')).toBeHidden()
+  await waitForBoardPixels(page, 200)
+  await expect
+    .poll(async () => (await readPaintedLabels(page)).some(t => t.endsWith('/ 130')))
+    .toBe(true)
+
+  // Scroll sidebar to verify parse error surfaced cleanly in status line and Rules stays kick_drum's .kicad_pro
+  await page.mouse.move(140, 400)
+  await page.mouse.wheel(0, 320)
+  await expect
+    .poll(async () =>
+      (await readPaintedLabels(page)).some(
+        t => t.includes('Failed to load envelope_follower:') && t.includes('invalid .kicad_pro JSON'),
+      ),
+    )
+    .toBe(true)
+  await expect
+    .poll(async () =>
+      (await readPaintedLabels(page)).some(t => t === 'Rules: .kicad_pro (0.25/0.20 mm, 3 classes)'),
+    )
+    .toBe(true)
 
   diag.assertClean()
 })

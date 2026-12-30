@@ -10,6 +10,27 @@ pub fn load_board_source_by_name(name: str) -> str needs { std.sys.Fs } fails { 
     std.sys.Fs.read_text(path)?
 }
 
+priv fn read_optional_text(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        return .None
+    }
+    .Some(std.sys.Fs.read_text(path)?)
+}
+
+priv fn read_optional_pro_source_at(name: str, pro_path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if pro_path == "fixtures/kicad/$name.kicad_pro" {
+        return load_board_pro_source_by_name(name)?
+    }
+    read_optional_text(pro_path)?
+}
+
+pub fn load_board_pro_source_by_name(name: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    read_optional_text("fixtures/kicad/$name.kicad_pro")?
+}
+
 fn resolve_fixture_path_from(name: str, env_dir: Option<str>, exe_path: Option<str>) -> str needs { std.sys.Fs } {
     let filename = "$name.kicad_pcb"
     if env_dir is .Some(dir) {
@@ -54,6 +75,15 @@ fn read_board_source_at(name: str, path: str) -> str needs { std.sys.Fs } fails 
     }
 }
 
+priv fn sibling_pro_path(pcb_path: str) -> str {
+    if pcb_path.ends_with(".kicad_pcb") && pcb_path.len() >= 10 {
+        let stem = pcb_path[0..(pcb_path.len() - 10)].clone()
+        "$stem.kicad_pro"
+    } else {
+        "$pcb_path.kicad_pro"
+    }
+}
+
 fn fulfill_pending_board_with(mut s: pcbviz.core.AppState, mut cmds: ui.Cmds<pcbviz.core.Msg>, env_dir: Option<str>, exe_path: Option<str>) needs { std.sys.Fs } {
     let .Some(idx) = s.pending_board else { return }
     if idx >= s.board_names.len() {
@@ -73,7 +103,19 @@ fn fulfill_pending_board_with(mut s: pcbviz.core.AppState, mut cmds: ui.Cmds<pcb
             return
         }
     }
-    let _ = pcbviz.core.apply_board_source(mut s, idx, src, mut cmds)
+    let pro_path = sibling_pro_path(path)
+    let pro_src = read_optional_pro_source_at(bname, pro_path) catch {
+        std.sys.IoError { kind, path: err_path } => {
+            let detail_path = if err_path.is_empty() { pro_path } else { err_path }
+            pcbviz.core.apply_board_error(mut s, "${kind.message()} ($detail_path)")
+            return
+        }
+        std.Malformed { .. } => {
+            pcbviz.core.apply_board_error(mut s, "malformed UTF-8 ($pro_path)")
+            return
+        }
+    }
+    let _ = pcbviz.core.apply_board_source_with_pro(mut s, idx, src, pro_src, mut cmds)
 }
 
 pub fn fulfill_pending_board(mut s: pcbviz.core.AppState, mut cmds: ui.Cmds<pcbviz.core.Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {

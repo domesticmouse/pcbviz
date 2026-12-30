@@ -62,6 +62,20 @@ pub struct RoutedNet {
     pub wire_mm: f64
 }
 
+pub struct RouterKeepout {
+    pub pts: Vec<Point>
+    pub bounds: Bounds
+    pub layer_mask: u32
+    pub blocks_tracks: bool
+    pub blocks_vias: bool
+}
+
+@derive(Copy, Show)
+pub struct RouterNpth {
+    pub cap: DrillCapsule
+    pub clearance: f64
+}
+
 pub struct RouterState {
     pub algo: Algo
     pub phase: RouterPhase
@@ -75,6 +89,7 @@ pub struct RouterState {
     // Static obstacles: 0 = free, 1 = keepout/blocked; pad_net[idx] = net_id owning this pad halo
     // (std.u64.MAX marks cells inside >= 2 different nets' pad halos or unconnected pads).
     pub blocked: Vec<u8>
+    pub via_blocked: Vec<u8>
     pub pad_net: Vec<u64>
     // Sparse orthogonal edge chord-sagitta guard for curved pads (bit 0 = +x edge, bit 1 = +y edge)
     pub chord_edge_mask: Vec<u8>
@@ -155,6 +170,39 @@ pub struct RouterState {
     pub total_wirelength_mm: f64
     pub overuse_cells: u64
     pub routed_count: u64
+
+    // Resolved Design Rules & Net Class tables (cached from Board.rules at init_router)
+    pub default_nc: NetClass
+    pub net_classes: Map<u64, NetClass>
+    pub min_clearance: f64
+    pub min_hole_clearance: f64
+    pub min_hole_to_hole: f64
+    pub edge_clearance: f64
+    pub edge_lines: Vec<EdgeLine>
+    pub edge_circles: Vec<EdgeCircle>
+    pub keepouts: Vec<RouterKeepout>
+    pub npth_holes: Vec<RouterNpth>
+    pub max_track_r: f64
+    pub max_via_r: f64
+    pub max_via_drill: f64
+    pub max_net_clr: f64
+    pub max_pad_clr: f64
+    pub has_wide_nets: bool
+    pub wide_occ: Vec<u32>
+    pub active_track_r: f64
+    pub active_via_r: f64
+    pub active_via_drill: f64
+    pub active_clr: f64
+    pub active_is_wider: bool
+    pub router_pads: Vec<Pad>
+    pub pad_grid_cols: u64
+    pub pad_grid_rows: u64
+    pub pad_grid_cell: f64
+    pub pad_buckets: Vec<Vec<u64>>
+}
+
+pub fn RouterState.net_class(st: RouterState, net_id: u64) -> NetClass {
+    st.net_classes.lookup(net_id) ?? st.default_nc
 }
 
 pub fn cell_idx(cols: u64, rows: u64, layer: u64, x: u64, y: u64) -> u64 {
@@ -206,7 +254,8 @@ fn abs_diff_u64(a: u64, b: u64) -> u64 {
 }
 
 fn first_layer_in_mask(mask: u32, layers: u64) -> u64 {
-    for l in 0..layers {
+    let limit = if layers > MAX_COPPER_LAYERS { MAX_COPPER_LAYERS } else { layers }
+    for l in 0..limit {
         if (mask & (1u32 << l.to_u32())) != 0 {
             return l
         }
@@ -215,7 +264,7 @@ fn first_layer_in_mask(mask: u32, layers: u64) -> u64 {
 }
 
 fn mask_has_layer(mask: u32, layer: u64) -> bool {
-    (mask & (1u32 << layer.to_u32())) != 0
+    layer < MAX_COPPER_LAYERS && (mask & (1u32 << layer.to_u32())) != 0
 }
 
 // Octilinear lower-bound distance to any valid target layer (unit orthogonal step = 1.0,
@@ -290,7 +339,7 @@ fn heap_pop(mut heap: Vec<HeapItem>) -> Option<HeapItem> {
 }
 
 fn build_ratsnest(b: Board, pour: PourContext, origin_x: f64, origin_y: f64, pitch: f64, cols: u64, rows: u64, layers: u64) -> Vec<RatConn> {
-    let all_mask: u32 = (1u32 << layers.to_u32()) - 1
+    let all_mask: u32 = all_layers_mask(layers)
     let conns: Vec<RatConn> = []
     for net in b.nets {
         if net.id == 0 || pour.is_zone_net(net.id) {
@@ -381,7 +430,16 @@ fn build_ratsnest(b: Board, pour: PourContext, origin_x: f64, origin_y: f64, pit
 }
 
 fn pad_is_finite(p: Pad) -> bool {
-    p.x.is_finite() && p.y.is_finite() && p.w.is_finite() && p.h.is_finite() && p.w >= 0.0 && p.h >= 0.0
+    p.x.is_finite()
+        && p.y.is_finite()
+        && p.w.is_finite()
+        && p.h.is_finite()
+        && p.rot_deg.is_finite()
+        && p.roundrect_rratio.is_finite()
+        && p.rect_delta_x.is_finite()
+        && p.rect_delta_y.is_finite()
+        && p.w >= 0.0
+        && p.h >= 0.0
 }
 
 fn keepout_is_finite(ko: Keepout) -> bool {
@@ -462,14 +520,15 @@ pub fn init_router(b: Board, algo: Algo) -> RouterState {
 
 fn init_router_with_max_cells(b: Board, algo: Algo, max_cells: u64) -> RouterState {
     let layers = b.layer_count()
-    if layers > 4 { layers = 4 }
+    if layers > MAX_COPPER_LAYERS { layers = MAX_COPPER_LAYERS }
     let min_cells = 16 * layers
     let cap = if max_cells < min_cells { min_cells } else { max_cells }
     let max_plane = cap / layers
     let max_plane_f = max_plane.to_f64()
 
-    // Real-world PCB grid pitch: 0.40 mm cleanly separates 1.27 mm SOIC pins & 0.25 mm traces
-    let pitch = 0.40
+    // Adaptive Default-aligned base grid pitch: max(0.40, default_track_w + default_clearance + 0.005)
+    let base_pitch = b.rules.base_grid_pitch()
+    let pitch = base_pitch
     let origin_x = 0.0
     let origin_y = 0.0
     let cols: u64 = 4
@@ -505,7 +564,7 @@ fn init_router_with_max_cells(b: Board, algo: Algo, max_cells: u64) -> RouterSta
                 let factor = if scale > 1.0001 { scale } else { 1.05 }
                 let next_pitch = pitch * factor
                 if !next_pitch.is_finite() || next_pitch <= pitch {
-                    pitch = 0.40
+                    pitch = base_pitch
                     origin_x = 0.0
                     origin_y = 0.0
                     cf = 4.0
@@ -530,69 +589,247 @@ fn init_router_with_max_cells(b: Board, algo: Algo, max_cells: u64) -> RouterSta
         }
     }
     let total = cols * rows * layers
-    let all_mask: u32 = (1u32 << layers.to_u32()) - 1
+    let all_mask: u32 = all_layers_mask(layers)
 
     let blocked = Vec.filled<u8>(total, 0)
+    let via_blocked = Vec.filled<u8>(cols * rows, 0)
     let pad_net = Vec.filled<u64>(total, 0)
     let chord_edge_mask = Vec.filled<u8>(total, 0)
     let chord_edge_net: Map<u64, u64> = Map.new()
     let via_pad_net = Vec.filled<u64>(cols * rows, 0)
 
-    // Rasterize keepouts (AABB-prefiltered ray-casting point-in-polygon on cell centers)
-    for ko in b.keepouts {
-        if !ko.blocks_tracks || !keepout_is_finite(ko) {
-            continue
+    // Resolve clamped net classes and check whether dynamic per-net radial halos are needed.
+    let default_nc = b.rules.clamp_net_class(b.rules.default_net_class)
+    let net_classes: Map<u64, NetClass> = Map.new()
+    let default_tr = default_nc.track_width * 0.5
+    let default_vr = default_nc.via_diameter * 0.5
+    let default_vd = default_nc.via_drill
+    let default_clr = if default_nc.clearance > b.rules.min_clearance { default_nc.clearance } else { b.rules.min_clearance }
+    let min_hole_clr = if b.rules.min_hole_clearance > 0.0 { b.rules.min_hole_clearance } else { 0.0 }
+    let min_h2h = if b.rules.min_hole_to_hole > 0.0 { b.rules.min_hole_to_hole } else { 0.0 }
+    let edge_clearance = if b.rules.min_copper_edge_clearance > 0.0 { b.rules.min_copper_edge_clearance } else { 0.0 }
+    let max_track_r = default_tr
+    let max_via_r = default_vr
+    let max_via_drill = default_vd
+    let max_net_clr = default_clr
+    for k in b.rules.net_classes.keys_view() {
+        let nc = b.rules.net_class(k)
+        net_classes.insert(k, nc)
+        if nc.track_width * 0.5 > max_track_r { max_track_r = nc.track_width * 0.5 }
+        if nc.via_diameter * 0.5 > max_via_r { max_via_r = nc.via_diameter * 0.5 }
+        if nc.via_drill > max_via_drill { max_via_drill = nc.via_drill }
+        if nc.clearance > max_net_clr { max_net_clr = nc.clearance }
+    }
+    let max_pad_clr = geom_max(max_net_clr, min_hole_clr)
+    for p in b.pads {
+        if !pad_is_finite(p) { continue }
+        if p.clearance_override is .Some(cov) && cov > max_pad_clr {
+            max_pad_clr = cov
         }
-        let x0 = world_to_grid(ko.bounds.min_x, origin_x, pitch, cols)
-        let x1 = world_to_grid(ko.bounds.max_x, origin_x, pitch, cols)
-        let y0 = world_to_grid(ko.bounds.min_y, origin_y, pitch, rows)
-        let y1 = world_to_grid(ko.bounds.max_y, origin_y, pitch, rows)
-        for y in y0..=y1 {
+    }
+    let has_wide_nets = max_track_r > default_tr + 1e-6
+        || max_via_r > default_vr + 1e-6
+        || max_via_drill > default_vd + 1e-6
+        || max_net_clr > default_clr + 1e-6
+        || (2.0 * max_track_r + max_net_clr + 0.002 > pitch)
+        || (max_via_r + max_track_r + max_net_clr + 0.002 > pitch * 1.41421356)
+        || (2.0 * max_via_r + max_net_clr + 0.002 > 2.0 * pitch)
+        || (min_h2h > 0.0 && max_via_drill + min_h2h + 0.002 > 2.0 * pitch)
+        || (min_hole_clr > 0.0 && max_via_drill * 0.5 + max_track_r + min_hole_clr + 0.002 > pitch * 1.41421356)
+        || (min_hole_clr > 0.0 && max_via_drill * 0.5 + max_via_r + min_hole_clr + 0.002 > 2.0 * pitch)
+
+    // Cache finite Edge.Cuts primitives, Keepout Zones, and NPTH holes for zero-alloc dynamic search checks
+    let router_npth: Vec<RouterNpth> = []
+    for h in b.npth_holes {
+        if !npth_is_finite(h) { continue }
+        let eff_clr = geom_max(min_hole_clr, h.clearance_override ?? 0.0)
+        router_npth.push(RouterNpth { cap: npth_capsule(h), clearance: eff_clr })
+    }
+    let router_edge_lines: Vec<EdgeLine> = []
+    for e in b.edge_lines {
+        if e.x1.is_finite() && e.y1.is_finite() && e.x2.is_finite() && e.y2.is_finite() {
+            router_edge_lines.push(e)
+        }
+    }
+    let router_edge_circles: Vec<EdgeCircle> = []
+    for c in b.edge_circles {
+        if c.cx.is_finite() && c.cy.is_finite() && c.r.is_finite() && c.r >= 0.0 {
+            router_edge_circles.push(c)
+        }
+    }
+    let router_keepouts: Vec<RouterKeepout> = []
+    for ko in b.keepouts {
+        if (ko.blocks_tracks || ko.blocks_vias) && keepout_is_finite(ko) {
+            router_keepouts.push(RouterKeepout {
+                pts: ko.pts.clone()
+                bounds: ko.bounds
+                layer_mask: ko.layer_mask
+                blocks_tracks: ko.blocks_tracks
+                blocks_vias: ko.blocks_vias
+            })
+        }
+    }
+
+    // 1. Static Board Outline & Board Cutout containment (when closed outer loops exist)
+    if b.outlines.len() > 0 {
+        for y in 0..rows {
             let wy = origin_y + (y.to_f64() + 0.5) * pitch
-            if wy < ko.bounds.min_y || wy > ko.bounds.max_y {
-                continue
-            }
-            for x in x0..=x1 {
+            for x in 0..cols {
                 let wx = origin_x + (x.to_f64() + 0.5) * pitch
-                if wx < ko.bounds.min_x || wx > ko.bounds.max_x {
-                    continue
-                }
-                if point_in_polygon(ko.pts, wx, wy) {
+                if !point_inside_board(b, wx, wy) {
+                    via_blocked[y * cols + x] = 1
                     for l in 0..layers {
-                        if (ko.layer_mask & (1u32 << l.to_u32())) != 0 {
-                            blocked[cell_idx(cols, rows, l, x, y)] = 1
-                        }
+                        blocked[cell_idx(cols, rows, l, x, y)] = 1
                     }
                 }
             }
         }
     }
 
-    // Rasterize circular cutouts (Edge.Cuts circles) only when an outer outline exists;
-    // a circular board defined solely by an Edge.Cuts circle must not be blocked solid.
-    if b.edge_lines.len() > 0 {
-        for c in b.edge_circles {
-            if !c.cx.is_finite() || !c.cy.is_finite() || !c.r.is_finite() || c.r < 0.0 {
-                continue
+    // 2. Static Edge.Cuts centerline clearance (Default track_r + edge_clr and via_r + edge_clr)
+    let track_edge_req = default_tr + edge_clearance + 0.002
+    let via_edge_req = default_vr + edge_clearance + 0.002
+    let edge_scan_r = if via_edge_req > track_edge_req { via_edge_req } else { track_edge_req }
+    for e in router_edge_lines {
+        let emin_x = if e.x1 < e.x2 { e.x1 } else { e.x2 }
+        let emax_x = if e.x1 > e.x2 { e.x1 } else { e.x2 }
+        let emin_y = if e.y1 < e.y2 { e.y1 } else { e.y2 }
+        let emax_y = if e.y1 > e.y2 { e.y1 } else { e.y2 }
+        let x0 = world_to_grid(emin_x - edge_scan_r, origin_x, pitch, cols)
+        let x1 = world_to_grid(emax_x + edge_scan_r, origin_x, pitch, cols)
+        let y0 = world_to_grid(emin_y - edge_scan_r, origin_y, pitch, rows)
+        let y1 = world_to_grid(emax_y + edge_scan_r, origin_y, pitch, rows)
+        for y in y0..=y1 {
+            let wy = origin_y + (y.to_f64() + 0.5) * pitch
+            for x in x0..=x1 {
+                let wx = origin_x + (x.to_f64() + 0.5) * pitch
+                let d = dist_pt_to_seg(wx, wy, e.x1, e.y1, e.x2, e.y2)
+                if d < via_edge_req {
+                    via_blocked[y * cols + x] = 1
+                }
+                if d < track_edge_req {
+                    for l in 0..layers {
+                        blocked[cell_idx(cols, rows, l, x, y)] = 1
+                    }
+                }
             }
-            let eff_r = c.r + pitch * 0.4
-            let r2 = eff_r * eff_r
-            if !r2.is_finite() {
-                continue
+        }
+    }
+    for c in router_edge_circles {
+        let margin = c.r + edge_scan_r
+        let x0 = world_to_grid(c.cx - margin, origin_x, pitch, cols)
+        let x1 = world_to_grid(c.cx + margin, origin_x, pitch, cols)
+        let y0 = world_to_grid(c.cy - margin, origin_y, pitch, rows)
+        let y1 = world_to_grid(c.cy + margin, origin_y, pitch, rows)
+        for y in y0..=y1 {
+            let wy = origin_y + (y.to_f64() + 0.5) * pitch
+            for x in x0..=x1 {
+                let wx = origin_x + (x.to_f64() + 0.5) * pitch
+                let d = dist_pt_to_edge_circle(wx, wy, c)
+                if d < via_edge_req {
+                    via_blocked[y * cols + x] = 1
+                }
+                if d < track_edge_req {
+                    for l in 0..layers {
+                        blocked[cell_idx(cols, rows, l, x, y)] = 1
+                    }
+                }
             }
-            let x0 = world_to_grid(c.cx - c.r, origin_x, pitch, cols)
-            let x1 = world_to_grid(c.cx + c.r, origin_x, pitch, cols)
-            let y0 = world_to_grid(c.cy - c.r, origin_y, pitch, rows)
-            let y1 = world_to_grid(c.cy + c.r, origin_y, pitch, rows)
+        }
+    }
+
+    // 3. Static Keepout Zones with exact copper-body collision (clearance = 0):
+    //    blocks_tracks -> Default track_r per layer; blocks_vias -> Default via_r across all layers.
+    let track_ko_req = default_tr + 0.002
+    let via_ko_req = default_vr + 0.002
+    for ko in router_keepouts {
+        if ko.blocks_tracks {
+            let x0 = world_to_grid(ko.bounds.min_x - track_ko_req, origin_x, pitch, cols)
+            let x1 = world_to_grid(ko.bounds.max_x + track_ko_req, origin_x, pitch, cols)
+            let y0 = world_to_grid(ko.bounds.min_y - track_ko_req, origin_y, pitch, rows)
+            let y1 = world_to_grid(ko.bounds.max_y + track_ko_req, origin_y, pitch, rows)
             for y in y0..=y1 {
+                let wy = origin_y + (y.to_f64() + 0.5) * pitch
+                if wy < ko.bounds.min_y - track_ko_req || wy > ko.bounds.max_y + track_ko_req {
+                    continue
+                }
                 for x in x0..=x1 {
                     let wx = origin_x + (x.to_f64() + 0.5) * pitch
-                    let wy = origin_y + (y.to_f64() + 0.5) * pitch
-                    let dx = wx - c.cx
-                    let dy = wy - c.cy
-                    if dx * dx + dy * dy <= r2 {
+                    if wx < ko.bounds.min_x - track_ko_req || wx > ko.bounds.max_x + track_ko_req {
+                        continue
+                    }
+                    if dist_pt_to_polygon(wx, wy, ko.pts) < track_ko_req {
                         for l in 0..layers {
-                            blocked[cell_idx(cols, rows, l, x, y)] = 1
+                            if (ko.layer_mask & (1u32 << l.to_u32())) != 0 {
+                                blocked[cell_idx(cols, rows, l, x, y)] = 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if ko.blocks_vias {
+            let x0 = world_to_grid(ko.bounds.min_x - via_ko_req, origin_x, pitch, cols)
+            let x1 = world_to_grid(ko.bounds.max_x + via_ko_req, origin_x, pitch, cols)
+            let y0 = world_to_grid(ko.bounds.min_y - via_ko_req, origin_y, pitch, rows)
+            let y1 = world_to_grid(ko.bounds.max_y + via_ko_req, origin_y, pitch, rows)
+            for y in y0..=y1 {
+                let wy = origin_y + (y.to_f64() + 0.5) * pitch
+                if wy < ko.bounds.min_y - via_ko_req || wy > ko.bounds.max_y + via_ko_req {
+                    continue
+                }
+                for x in x0..=x1 {
+                    let wx = origin_x + (x.to_f64() + 0.5) * pitch
+                    if wx < ko.bounds.min_x - via_ko_req || wx > ko.bounds.max_x + via_ko_req {
+                        continue
+                    }
+                    if dist_pt_to_polygon(wx, wy, ko.pts) < via_ko_req {
+                        via_blocked[y * cols + x] = 1
+                    }
+                }
+            }
+        }
+    }
+
+    // 3b. Static NPTH hole-wall clearance (all layers, regardless of net) and min_hole_to_hole for vias
+    for nh in router_npth {
+        let track_req = default_tr + nh.clearance + 0.002
+        let via_cu_req = default_vr + nh.clearance + 0.002
+        let via_h2h_req = if min_h2h > 0.0 { default_vd * 0.5 + min_h2h + 0.002 } else { 0.0 }
+        let via_req = geom_max(via_cu_req, via_h2h_req)
+        let cb = capsule_bounds(nh.cap)
+        let scan_r = geom_max(track_req, via_req) + pitch
+        let x0 = world_to_grid(cb.min_x - scan_r, origin_x, pitch, cols)
+        let x1 = world_to_grid(cb.max_x + scan_r, origin_x, pitch, cols)
+        let y0 = world_to_grid(cb.min_y - scan_r, origin_y, pitch, rows)
+        let y1 = world_to_grid(cb.max_y + scan_r, origin_y, pitch, rows)
+        for y in y0..=y1 {
+            let wy = origin_y + (y.to_f64() + 0.5) * pitch
+            for x in x0..=x1 {
+                let wx = origin_x + (x.to_f64() + 0.5) * pitch
+                let d0 = dist_pt_to_capsule(wx, wy, nh.cap)
+                if d0 <= via_req {
+                    via_blocked[y * cols + x] = 1
+                }
+                if d0 <= track_req {
+                    for l in 0..layers {
+                        blocked[cell_idx(cols, rows, l, x, y)] = 1
+                    }
+                } else {
+                    if x + 1 < cols && dist_pt_to_capsule(wx + pitch, wy, nh.cap) > track_req
+                        && dist_seg_to_capsule(wx, wy, wx + pitch, wy, nh.cap) <= track_req
+                    {
+                        for l in 0..layers {
+                            let idx = cell_idx(cols, rows, l, x, y)
+                            stamp_edge_owner(mut chord_edge_mask, mut chord_edge_net, idx, 1u8, 0)
+                        }
+                    }
+                    if y + 1 < rows && dist_pt_to_capsule(wx, wy + pitch, nh.cap) > track_req
+                        && dist_seg_to_capsule(wx, wy, wx, wy + pitch, nh.cap) <= track_req
+                    {
+                        for l in 0..layers {
+                            let idx = cell_idx(cols, rows, l, x, y)
+                            stamp_edge_owner(mut chord_edge_mask, mut chord_edge_net, idx, 2u8, 0)
                         }
                     }
                 }
@@ -601,21 +838,29 @@ fn init_router_with_max_cells(b: Board, algo: Algo, max_cells: u64) -> RouterSta
     }
 
     // Pass 1: Rasterize pad copper bodies + physical clearance halos so foreign tracks and vias
-    // maintain >= MIN_CLEARANCE_MM against every pad shape (including unconnected net_id == 0 pads).
-    let track_halo = TRACE_RADIUS_MM + MIN_CLEARANCE_MM + 0.002
-    let via_halo = VIA_RADIUS_MM + MIN_CLEARANCE_MM + 0.002
+    // maintain >= pairwise clearance (floored by pad/footprint clearance override and hole rules)
+    // against every pad shape (including unconnected net_id == 0 pads).
     for p in b.pads {
         if !pad_is_finite(p) {
             continue
         }
-        let hw = p.w * 0.5
-        let hh = p.h * 0.5
+        let pad_ov = p.clearance_override ?? 0.0
+        let pad_clr = geom_max(b.rules.pairwise_clearance(0, p.net_id), pad_ov)
+        let track_halo = default_tr + pad_clr + 0.002
+        let via_cu_halo = default_vr + pad_clr + 0.002
+        let via_drill_halo = if min_hole_clr > 0.0 || pad_ov > 0.0 {
+            default_vd * 0.5 + geom_max(min_hole_clr, pad_ov) + 0.002
+        } else {
+            0.0
+        }
+        let via_halo = geom_max(via_cu_halo, via_drill_halo)
+        let pb = pad_bounds(p)
         let pmask = if p.is_thru { all_mask } else { p.layer_mask & all_mask }
         // Track-to-pad clearance halo on pad's copper layers (cell centers + exact edge chord sagitta)
-        let tx0 = world_to_grid(p.x - hw - track_halo - pitch, origin_x, pitch, cols)
-        let tx1 = world_to_grid(p.x + hw + track_halo + pitch, origin_x, pitch, cols)
-        let ty0 = world_to_grid(p.y - hh - track_halo - pitch, origin_y, pitch, rows)
-        let ty1 = world_to_grid(p.y + hh + track_halo + pitch, origin_y, pitch, rows)
+        let tx0 = world_to_grid(pb.min_x - track_halo - pitch, origin_x, pitch, cols)
+        let tx1 = world_to_grid(pb.max_x + track_halo + pitch, origin_x, pitch, cols)
+        let ty0 = world_to_grid(pb.min_y - track_halo - pitch, origin_y, pitch, rows)
+        let ty1 = world_to_grid(pb.max_y + track_halo + pitch, origin_y, pitch, rows)
         for y in ty0..=ty1 {
             let wy = origin_y + (y.to_f64() + 0.5) * pitch
             for x in tx0..=tx1 {
@@ -657,16 +902,74 @@ fn init_router_with_max_cells(b: Board, algo: Algo, max_cells: u64) -> RouterSta
             }
         }
         // Through-via-to-pad clearance halo across all layers (2D plane)
-        let vx0 = world_to_grid(p.x - hw - via_halo, origin_x, pitch, cols)
-        let vx1 = world_to_grid(p.x + hw + via_halo, origin_x, pitch, cols)
-        let vy0 = world_to_grid(p.y - hh - via_halo, origin_y, pitch, rows)
-        let vy1 = world_to_grid(p.y + hh + via_halo, origin_y, pitch, rows)
+        let vx0 = world_to_grid(pb.min_x - via_halo, origin_x, pitch, cols)
+        let vx1 = world_to_grid(pb.max_x + via_halo, origin_x, pitch, cols)
+        let vy0 = world_to_grid(pb.min_y - via_halo, origin_y, pitch, rows)
+        let vy1 = world_to_grid(pb.max_y + via_halo, origin_y, pitch, rows)
         for y in vy0..=vy1 {
             let wy = origin_y + (y.to_f64() + 0.5) * pitch
             for x in vx0..=vx1 {
                 let wx = origin_x + (x.to_f64() + 0.5) * pitch
                 if dist_pt_to_pad(wx, wy, p) <= via_halo {
                     stamp_pad_owner(mut via_pad_net, y * cols + x, p.net_id)
+                }
+            }
+        }
+        // PTH drill wall min_hole_clearance (different-net tracks/vias) & min_hole_to_hole (ALL vias)
+        if pad_has_drill(p) {
+            let dc = pad_drill_capsule(p)
+            let cb = capsule_bounds(dc)
+            let pth_hole_clr = geom_max(min_hole_clr, pad_ov)
+            let th_req = if pth_hole_clr > 0.0 { default_tr + pth_hole_clr + 0.002 } else { 0.0 }
+            let vh_cu_req = if pth_hole_clr > 0.0 { default_vr + pth_hole_clr + 0.002 } else { 0.0 }
+            let vh_h2h_req = if min_h2h > 0.0 { default_vd * 0.5 + min_h2h + 0.002 } else { 0.0 }
+            let hscan = geom_max(th_req, geom_max(vh_cu_req, vh_h2h_req)) + pitch
+            if hscan > pitch {
+                let hx0 = world_to_grid(cb.min_x - hscan, origin_x, pitch, cols)
+                let hx1 = world_to_grid(cb.max_x + hscan, origin_x, pitch, cols)
+                let hy0 = world_to_grid(cb.min_y - hscan, origin_y, pitch, rows)
+                let hy1 = world_to_grid(cb.max_y + hscan, origin_y, pitch, rows)
+                for y in hy0..=hy1 {
+                    let wy = origin_y + (y.to_f64() + 0.5) * pitch
+                    for x in hx0..=hx1 {
+                        let wx = origin_x + (x.to_f64() + 0.5) * pitch
+                        let d0 = dist_pt_to_capsule(wx, wy, dc)
+                        if vh_h2h_req > 0.0 && d0 <= vh_h2h_req {
+                            via_blocked[y * cols + x] = 1
+                        }
+                        if vh_cu_req > 0.0 && d0 <= vh_cu_req {
+                            stamp_pad_owner(mut via_pad_net, y * cols + x, p.net_id)
+                        }
+                        if th_req > 0.0 {
+                            if d0 <= th_req {
+                                for l in 0..layers {
+                                    let idx = cell_idx(cols, rows, l, x, y)
+                                    if p.net_id > 0 {
+                                        stamp_pad_owner(mut pad_net, idx, p.net_id)
+                                    } else {
+                                        blocked[idx] = 1
+                                    }
+                                }
+                            } else {
+                                if x + 1 < cols && dist_pt_to_capsule(wx + pitch, wy, dc) > th_req
+                                    && dist_seg_to_capsule(wx, wy, wx + pitch, wy, dc) <= th_req
+                                {
+                                    for l in 0..layers {
+                                        let idx = cell_idx(cols, rows, l, x, y)
+                                        stamp_edge_owner(mut chord_edge_mask, mut chord_edge_net, idx, 1u8, p.net_id)
+                                    }
+                                }
+                                if y + 1 < rows && dist_pt_to_capsule(wx, wy + pitch, dc) > th_req
+                                    && dist_seg_to_capsule(wx, wy, wx, wy + pitch, dc) <= th_req
+                                {
+                                    for l in 0..layers {
+                                        let idx = cell_idx(cols, rows, l, x, y)
+                                        stamp_edge_owner(mut chord_edge_mask, mut chord_edge_net, idx, 2u8, p.net_id)
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -711,6 +1014,58 @@ fn init_router_with_max_cells(b: Board, algo: Algo, max_cells: u64) -> RouterSta
         }
     }
 
+    // Build coarse spatial pad index for zero-alloc dynamic pad clearance checks on wider nets
+    let router_pads: Vec<Pad> = []
+    let pad_grid_cols: u64 = 0
+    let pad_grid_rows: u64 = 0
+    let pad_grid_cell: f64 = 4.0
+    let pad_buckets: Vec<Vec<u64>> = []
+    if has_wide_nets {
+        let bw = cols.to_f64() * pitch
+        let bh = rows.to_f64() * pitch
+        let cell_sz = 4.0
+        if bw / cell_sz > 64.0 { cell_sz = bw / 64.0 }
+        if bh / cell_sz > 64.0 { cell_sz = bh / 64.0 }
+        if cell_sz < 1.0 { cell_sz = 1.0 }
+        pad_grid_cell = cell_sz
+        let gc = (std.f64.floor(bw / cell_sz) + 1.0).to_u64()
+        let gr = (std.f64.floor(bh / cell_sz) + 1.0).to_u64()
+        pad_grid_cols = if gc < 1 { 1 } else if gc > 64 { 64 } else { gc }
+        pad_grid_rows = if gr < 1 { 1 } else if gr > 64 { 64 } else { gr }
+        let nb = pad_grid_cols * pad_grid_rows
+        for _ in 0..nb {
+            pad_buckets.push([])
+        }
+        for p in b.pads {
+            if !pad_is_finite(p) { continue }
+            let pmask = if p.is_thru { all_mask } else { p.layer_mask & all_mask }
+            if pmask == 0u32 { continue }
+            let pid = router_pads.len()
+            router_pads.push(p.with_layer_mask(pmask))
+            let pb = pad_bounds(p)
+            let bmin_x = pb.min_x
+            let bmax_x = pb.max_x
+            let bmin_y = pb.min_y
+            let bmax_y = pb.max_y
+            if pad_has_drill(p) {
+                let cb = capsule_bounds(pad_drill_capsule(p))
+                if cb.min_x < bmin_x { bmin_x = cb.min_x }
+                if cb.max_x > bmax_x { bmax_x = cb.max_x }
+                if cb.min_y < bmin_y { bmin_y = cb.min_y }
+                if cb.max_y > bmax_y { bmax_y = cb.max_y }
+            }
+            let bx0 = world_to_grid(bmin_x, origin_x, pad_grid_cell, pad_grid_cols)
+            let bx1 = world_to_grid(bmax_x, origin_x, pad_grid_cell, pad_grid_cols)
+            let by0 = world_to_grid(bmin_y, origin_y, pad_grid_cell, pad_grid_rows)
+            let by1 = world_to_grid(bmax_y, origin_y, pad_grid_cell, pad_grid_rows)
+            for by in by0..=by1 {
+                for bx in bx0..=bx1 {
+                    pad_buckets[by * pad_grid_cols + bx].push(pid)
+                }
+            }
+        }
+    }
+
     let st = RouterState {
         algo
         phase: if conns.len() > 0 { .Idle } else { .Done }
@@ -721,6 +1076,7 @@ fn init_router_with_max_cells(b: Board, algo: Algo, max_cells: u64) -> RouterSta
         rows
         layers
         blocked: move blocked
+        via_blocked: move via_blocked
         pad_net: move pad_net
         chord_edge_mask: move chord_edge_mask
         chord_edge_net: move chord_edge_net
@@ -781,6 +1137,33 @@ fn init_router_with_max_cells(b: Board, algo: Algo, max_cells: u64) -> RouterSta
         total_wirelength_mm: 0.0
         overuse_cells: 0
         routed_count: 0
+        default_nc
+        net_classes: move net_classes
+        min_clearance: b.rules.min_clearance
+        min_hole_clearance: min_hole_clr
+        min_hole_to_hole: b.rules.min_hole_to_hole
+        edge_clearance
+        edge_lines: move router_edge_lines
+        edge_circles: move router_edge_circles
+        keepouts: move router_keepouts
+        npth_holes: move router_npth
+        max_track_r
+        max_via_r
+        max_via_drill
+        max_net_clr
+        max_pad_clr
+        has_wide_nets
+        wide_occ: if has_wide_nets { Vec.filled(total, 0u32) } else { [] }
+        active_track_r: default_tr
+        active_via_r: default_vr
+        active_via_drill: default_vd
+        active_clr: default_clr
+        active_is_wider: false
+        router_pads: move router_pads
+        pad_grid_cols
+        pad_grid_rows
+        pad_grid_cell
+        pad_buckets: move pad_buckets
     }
     // If a board has only zone-covered nets (0 non-zone signal connections), run the copper pour
     // immediately so planes populate and any required stitching vias are queued right away.
@@ -799,6 +1182,15 @@ fn net_cell_key(idx: u64, net_id: u64) -> NetCellKey {
     NetCellKey { idx, net_id }
 }
 
+priv fn net_is_wide_track(st: RouterState, net_id: u64) -> bool {
+    if !st.has_wide_nets { return false }
+    if st.net_classes.lookup(net_id) is .Some(nc) {
+        nc.track_width > st.default_nc.track_width + 1e-6 || nc.clearance > st.default_nc.clearance + 1e-6
+    } else {
+        false
+    }
+}
+
 fn add_cell_occ(mut st: RouterState, idx: u64, net_id: u64) {
     let k = net_cell_key(idx, net_id)
     let cur = st.cell_net_refs.lookup(k) ?? 0
@@ -807,6 +1199,9 @@ fn add_cell_occ(mut st: RouterState, idx: u64, net_id: u64) {
         let prev_occ = st.occupancy[idx]
         st.occupancy[idx] = prev_occ + 1
         st.owner_xor[idx] = st.owner_xor[idx] ^ net_id
+        if st.has_wide_nets && net_is_wide_track(st, net_id) {
+            st.wide_occ[idx] = st.wide_occ[idx] + 1
+        }
         if prev_occ == 1 {
             st.overuse_cells += 1
             let xy = idx % (st.cols * st.rows)
@@ -828,6 +1223,9 @@ fn remove_cell_occ(mut st: RouterState, idx: u64, net_id: u64) {
         if prev_occ > 0 {
             st.occupancy[idx] = prev_occ - 1
             st.owner_xor[idx] = st.owner_xor[idx] ^ net_id
+            if st.has_wide_nets && st.wide_occ[idx] > 0 && net_is_wide_track(st, net_id) {
+                st.wide_occ[idx] = st.wide_occ[idx] - 1
+            }
             if prev_occ == 2 {
                 st.overuse_cells -= 1
             }
@@ -1021,6 +1419,16 @@ fn begin_queue_item(mut st: RouterState, qpos: u64) {
     clear_search(mut st)
     let c = st.conns[ci]
     st.active_net_id = c.net_id
+    let anc = st.net_class(c.net_id)
+    st.active_track_r = anc.track_width * 0.5
+    st.active_via_r = anc.via_diameter * 0.5
+    st.active_via_drill = anc.via_drill
+    st.active_clr = if anc.clearance > st.min_clearance { anc.clearance } else { st.min_clearance }
+    st.active_is_wider = st.has_wide_nets && (
+        st.active_track_r > st.default_nc.track_width * 0.5 + 1e-6
+            || st.active_via_r > st.default_nc.via_diameter * 0.5 + 1e-6
+            || st.active_clr > st.default_nc.clearance + 1e-6
+    )
     st.active_dst_x = c.dst.x
     st.active_dst_y = c.dst.y
     st.active_dst_mask = c.dst_mask
@@ -1041,6 +1449,9 @@ fn begin_queue_item(mut st: RouterState, qpos: u64) {
     let h_weight = if st.algo == .PathFinder { 1.05 } else { 1.0 }
     for l in 0..st.layers {
         if mask_has_layer(c.src_mask, l) && !st.pour.layer_is_foreign_power_plane(l, c.net_id) {
+            if st.has_wide_nets && cell_violates_wide_copper(st, l, c.src.x, c.src.y, false) {
+                continue
+            }
             let sidx = cell_idx(st.cols, st.rows, l, c.src.x, c.src.y)
             st.g_score[sidx] = 0.0
             st.parent[sidx] = sidx
@@ -1066,35 +1477,23 @@ fn begin_queue_item(mut st: RouterState, qpos: u64) {
             let pgx = world_to_grid(p.x, st.origin_x, st.pitch, st.cols)
             let pgy = world_to_grid(p.y, st.origin_y, st.pitch, st.rows)
             if pgx != c.src.x || pgy != c.src.y { continue }
-            let x0 = world_to_grid(p.x - p.w * 0.5, st.origin_x, st.pitch, st.cols)
-            let x1 = world_to_grid(p.x + p.w * 0.5, st.origin_x, st.pitch, st.cols)
-            let y0 = world_to_grid(p.y - p.h * 0.5, st.origin_y, st.pitch, st.rows)
-            let y1 = world_to_grid(p.y + p.h * 0.5, st.origin_y, st.pitch, st.rows)
+            let pb = pad_bounds(p)
+            let x0 = world_to_grid(pb.min_x, st.origin_x, st.pitch, st.cols)
+            let x1 = world_to_grid(pb.max_x, st.origin_x, st.pitch, st.cols)
+            let y0 = world_to_grid(pb.min_y, st.origin_y, st.pitch, st.rows)
+            let y1 = world_to_grid(pb.max_y, st.origin_y, st.pitch, st.rows)
             for gy in y0..=y1 {
                 let wy = st.cell_world_y(gy)
                 for gx in x0..=x1 {
                     let wx = st.cell_world_x(gx)
-                    let pad_tmp = Pad {
-                        fp_ref: ""
-                        number: ""
-                        x: p.x
-                        y: p.y
-                        w: p.w
-                        h: p.h
-                        shape: p.shape
-                        drill_w: 0.0
-                        drill_h: 0.0
-                        net_id: p.net_id
-                        is_thru: p.is_thru
-                        layer_mask: p.layer_mask
-                    }
-                    if dist_pt_to_pad(wx, wy, pad_tmp) > 1e-6 { continue }
+                    if dist_pt_to_pad_copper(wx, wy, p) > 1e-6 { continue }
                     for l in 0..st.layers {
                         if !mask_has_layer(c.src_mask, l) { continue }
                         let sidx = cell_idx(st.cols, st.rows, l, gx, gy)
                         if st.open_gen[sidx] == gen || st.blocked[sidx] != 0 { continue }
                         if st.pad_net[sidx] != c.net_id { continue }
                         if cell_near_foreign_via(st, gx, gy) || cell_near_foreign_diag(st, l, gx, gy) { continue }
+                        if st.has_wide_nets && cell_violates_wide_copper(st, l, gx, gy, false) { continue }
                         st.g_score[sidx] = 0.0
                         st.parent[sidx] = sidx
                         st.open_gen[sidx] = gen
@@ -1386,12 +1785,54 @@ fn finish_iteration(mut st: RouterState) {
                 }
             }
         }
-        // Targeted rip-up: only re-route connections touching an overused cell (or unrouted)
+        // Targeted rip-up: only re-route connections touching an overused cell (or unrouted).
+        // When overuse_cells == 0 but some connection is unrouted, it is halo-blocked by a
+        // non-overused foreign track/via near its src/dst pad: rip up those nearby blockers,
+        // bump their history, and route the unrouted connection(s) FIRST.
         st.reroute_queue.clear()
-        let full_pass = (st.pf_iter % 15) == 0
-        for ci in 0..st.conns.len() {
-            if full_pass || route_has_conflict(st, ci) {
+        if st.overuse_cells == 0 && st.routed_count < st.conns.len() {
+            let blocker_nets: Set<u64> = Set.new()
+            let rad: u64 = 2
+            for ci in 0..st.conns.len() {
+                if st.routes[ci].cells.len() >= 2 { continue }
                 st.reroute_queue.push(ci)
+                let c = st.conns[ci]
+                let endpoints: [(u64, u64); 2] = [(c.src.x, c.src.y), (c.dst.x, c.dst.y)]
+                for ei in 0..2 {
+                    let (ex, ey) = endpoints[ei]
+                    let x0 = if ex > rad { ex - rad } else { 0 }
+                    let x1 = if ex + rad < st.cols { ex + rad } else { st.cols - 1 }
+                    let y0 = if ey > rad { ey - rad } else { 0 }
+                    let y1 = if ey + rad < st.rows { ey + rad } else { st.rows - 1 }
+                    for ny in y0..=y1 {
+                        for nx in x0..=x1 {
+                            let xy = ny * st.cols + nx
+                            if st.via_occ[xy] == 1 && st.via_xor[xy] != c.net_id {
+                                let _ = blocker_nets.insert(st.via_xor[xy])
+                            }
+                            for l in 0..st.layers {
+                                let nidx = cell_idx(st.cols, st.rows, l, nx, ny)
+                                if st.occupancy[nidx] == 1 && st.owner_xor[nidx] != c.net_id {
+                                    let _ = blocker_nets.insert(st.owner_xor[nidx])
+                                    st.history[nidx] = st.history[nidx] + hist_inc * 2.0
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for ci in 0..st.conns.len() {
+                if st.routes[ci].cells.len() >= 2 && blocker_nets.contains(st.conns[ci].net_id) {
+                    uncommit_route(mut st, ci)
+                    st.reroute_queue.push(ci)
+                }
+            }
+        } else {
+            let full_pass = (st.pf_iter % 15) == 0
+            for ci in 0..st.conns.len() {
+                if full_pass || route_has_conflict(st, ci) {
+                    st.reroute_queue.push(ci)
+                }
             }
         }
         st.pf_iter += 1
@@ -1479,15 +1920,608 @@ fn cell_near_foreign_diag(st: RouterState, layer: u64, x: u64, y: u64) -> bool {
     false
 }
 
+priv fn eff_pairwise_clearance(st: RouterState, c1: f64, c2: f64) -> f64 {
+    let clr = if c1 > c2 { c1 } else { c2 }
+    if st.min_clearance > clr { st.min_clearance } else { clr }
+}
+
+priv fn foreign_track_info(st: RouterState, nidx: u64, net_id: u64) -> (bool, f64, f64) {
+    let occ = st.occupancy[nidx]
+    if occ == 0 {
+        return (false, 0.0, 0.0)
+    }
+    if occ == 1 {
+        let fnet = st.owner_xor[nidx]
+        if fnet == net_id {
+            return (false, 0.0, 0.0)
+        }
+        if !st.has_wide_nets || st.wide_occ[nidx] == 0 {
+            return (true, st.default_nc.track_width * 0.5, st.default_nc.clearance)
+        }
+        let nc = st.net_class(fnet)
+        return (true, nc.track_width * 0.5, nc.clearance)
+    }
+    if !st.has_wide_nets || st.wide_occ[nidx] == 0 {
+        return (true, st.default_nc.track_width * 0.5, st.default_nc.clearance)
+    }
+    (true, st.max_track_r, st.max_net_clr)
+}
+
+priv fn foreign_via_info(st: RouterState, nx: u64, ny: u64, net_id: u64) -> (bool, bool, f64, f64, f64) {
+    let nxy = ny * st.cols + nx
+    let occ = st.via_occ[nxy]
+    if occ == 0 {
+        return (false, false, 0.0, 0.0, 0.0)
+    }
+    if occ == 1 {
+        let fnet = st.via_xor[nxy]
+        let nc = st.net_class(fnet)
+        return (true, fnet != net_id, nc.via_diameter * 0.5, nc.via_drill, nc.clearance)
+    }
+    (true, true, st.max_via_r, st.max_via_drill, st.max_net_clr)
+}
+
+priv fn foreign_diag_info(st: RouterState, layer: u64, mx: u64, my: u64, is_fwd: bool, net_id: u64) -> (bool, f64, f64) {
+    let sq = cell_idx(st.cols, st.rows, layer, mx, my)
+    let occ = if is_fwd { st.diag_fwd_occ[sq] } else { st.diag_bwd_occ[sq] }
+    if occ == 0 {
+        return (false, 0.0, 0.0)
+    }
+    if occ == 1 {
+        let fnet = if is_fwd { st.diag_fwd_xor[sq] } else { st.diag_bwd_xor[sq] }
+        if fnet == net_id {
+            return (false, 0.0, 0.0)
+        }
+        let nc = st.net_class(fnet)
+        return (true, nc.track_width * 0.5, nc.clearance)
+    }
+    (true, st.max_track_r, st.max_net_clr)
+}
+
+priv fn point_violates_foreign_pads(st: RouterState, wx: f64, wy: f64, layer_mask: u32, net_id: u64, copper_r: f64, drill_r: f64, net_clr: f64) -> bool {
+    if st.pad_buckets.len() == 0 {
+        return false
+    }
+    let search_r = geom_max(copper_r, drill_r) + geom_max(net_clr, st.max_pad_clr) + st.min_hole_to_hole + 0.005
+    let bx0 = world_to_grid(wx - search_r, st.origin_x, st.pad_grid_cell, st.pad_grid_cols)
+    let bx1 = world_to_grid(wx + search_r, st.origin_x, st.pad_grid_cell, st.pad_grid_cols)
+    let by0 = world_to_grid(wy - search_r, st.origin_y, st.pad_grid_cell, st.pad_grid_rows)
+    let by1 = world_to_grid(wy + search_r, st.origin_y, st.pad_grid_cell, st.pad_grid_rows)
+    for by in by0..=by1 {
+        for bx in bx0..=bx1 {
+            for pid in st.pad_buckets[by * st.pad_grid_cols + bx] {
+                let .Some(p) = st.router_pads.get_view(pid) else { continue }
+                // min_hole_to_hole between routed via drill and ANY PTH drill (including same-net)
+                if drill_r > 0.0 && st.min_hole_to_hole > 0.0 && pad_has_drill(p) {
+                    let hreq = drill_r + st.min_hole_to_hole + 0.002
+                    if dist_pt_to_capsule(wx, wy, pad_drill_capsule(p)) < hreq {
+                        return true
+                    }
+                }
+                if p.net_id == net_id { continue }
+                if (p.layer_mask & layer_mask) == 0u32 { continue }
+                let pad_ov = p.clearance_override ?? 0.0
+                let eff_clr = geom_max(eff_pairwise_clearance(st, net_clr, st.net_class(p.net_id).clearance), pad_ov)
+                let req = copper_r + eff_clr + 0.002
+                let via_hole_req = if drill_r > 0.0 && (st.min_hole_clearance > 0.0 || pad_ov > 0.0) {
+                    drill_r + geom_max(st.min_hole_clearance, pad_ov) + 0.002
+                } else {
+                    0.0
+                }
+                let final_req = geom_max(req, via_hole_req)
+                if dist_pt_to_pad(wx, wy, p) < final_req {
+                    return true
+                }
+                if pad_has_drill(p) && (st.min_hole_clearance > 0.0 || pad_ov > 0.0) {
+                    let pth_req = copper_r + geom_max(st.min_hole_clearance, pad_ov) + 0.002
+                    if dist_pt_to_capsule(wx, wy, pad_drill_capsule(p)) < pth_req {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn seg_violates_foreign_pads(st: RouterState, wx1: f64, wy1: f64, wx2: f64, wy2: f64, layer_mask: u32, net_id: u64, copper_r: f64, net_clr: f64) -> bool {
+    if st.pad_buckets.len() == 0 {
+        return false
+    }
+    let search_r = copper_r + geom_max(net_clr, st.max_pad_clr) + 0.005
+    let min_x = if wx1 < wx2 { wx1 } else { wx2 }
+    let max_x = if wx1 > wx2 { wx1 } else { wx2 }
+    let min_y = if wy1 < wy2 { wy1 } else { wy2 }
+    let max_y = if wy1 > wy2 { wy1 } else { wy2 }
+    let bx0 = world_to_grid(min_x - search_r, st.origin_x, st.pad_grid_cell, st.pad_grid_cols)
+    let bx1 = world_to_grid(max_x + search_r, st.origin_x, st.pad_grid_cell, st.pad_grid_cols)
+    let by0 = world_to_grid(min_y - search_r, st.origin_y, st.pad_grid_cell, st.pad_grid_rows)
+    let by1 = world_to_grid(max_y + search_r, st.origin_y, st.pad_grid_cell, st.pad_grid_rows)
+    for by in by0..=by1 {
+        for bx in bx0..=bx1 {
+            for pid in st.pad_buckets[by * st.pad_grid_cols + bx] {
+                let .Some(p) = st.router_pads.get_view(pid) else { continue }
+                if p.net_id == net_id { continue }
+                if (p.layer_mask & layer_mask) == 0u32 { continue }
+                let pad_ov = p.clearance_override ?? 0.0
+                let eff_clr = geom_max(eff_pairwise_clearance(st, net_clr, st.net_class(p.net_id).clearance), pad_ov)
+                let req = copper_r + eff_clr + 0.002
+                if dist_seg_to_pad(wx1, wy1, wx2, wy2, p) < req {
+                    return true
+                }
+                if pad_has_drill(p) && (st.min_hole_clearance > 0.0 || pad_ov > 0.0) {
+                    let pth_req = copper_r + geom_max(st.min_hole_clearance, pad_ov) + 0.002
+                    if dist_seg_to_capsule(wx1, wy1, wx2, wy2, pad_drill_capsule(p)) < pth_req {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn point_violates_npth(st: RouterState, wx: f64, wy: f64, copper_r: f64, drill_r: f64) -> bool {
+    for nh in st.npth_holes {
+        let cu_req = copper_r + nh.clearance + 0.002
+        let h2h_req = if drill_r > 0.0 && st.min_hole_to_hole > 0.0 {
+            drill_r + st.min_hole_to_hole + 0.002
+        } else {
+            0.0
+        }
+        let req = geom_max(cu_req, h2h_req)
+        let cb = capsule_bounds(nh.cap)
+        if wx < cb.min_x - req || wx > cb.max_x + req || wy < cb.min_y - req || wy > cb.max_y + req {
+            continue
+        }
+        if dist_pt_to_capsule(wx, wy, nh.cap) < req {
+            return true
+        }
+    }
+    false
+}
+
+priv fn seg_violates_npth(st: RouterState, wx1: f64, wy1: f64, wx2: f64, wy2: f64, track_r: f64) -> bool {
+    let min_x = if wx1 < wx2 { wx1 } else { wx2 }
+    let max_x = if wx1 > wx2 { wx1 } else { wx2 }
+    let min_y = if wy1 < wy2 { wy1 } else { wy2 }
+    let max_y = if wy1 > wy2 { wy1 } else { wy2 }
+    for nh in st.npth_holes {
+        let req = track_r + nh.clearance + 0.002
+        let cb = capsule_bounds(nh.cap)
+        if max_x < cb.min_x - req || min_x > cb.max_x + req || max_y < cb.min_y - req || min_y > cb.max_y + req {
+            continue
+        }
+        if dist_seg_to_capsule(wx1, wy1, wx2, wy2, nh.cap) < req {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cell_violates_wide_copper(st: RouterState, layer: u64, x: u64, y: u64, check_pads: bool) -> bool {
+    let wx = st.cell_world_x(x)
+    let wy = st.cell_world_y(y)
+    let a_tr = st.active_track_r
+    let a_clr = st.active_clr
+    let max_c = if a_clr > st.max_net_clr { a_clr } else { st.max_net_clr }
+
+    // 1. Foreign tracks & diagonals within radial clearance halo
+    let max_t_dist = a_tr + st.max_track_r + max_c + 0.002
+    let rad_t = std.f64.floor(max_t_dist / st.pitch).to_u64()
+    if rad_t >= 1 {
+        let x0 = if x > rad_t { x - rad_t } else { 0 }
+        let x1 = if x + rad_t < st.cols { x + rad_t } else { st.cols - 1 }
+        let y0 = if y > rad_t { y - rad_t } else { 0 }
+        let y1 = if y + rad_t < st.rows { y + rad_t } else { st.rows - 1 }
+        let any_wide_near = st.active_is_wider
+        for ny in y0..=y1 {
+            let dy = (ny.to_i64() - y.to_i64()).to_f64() * st.pitch
+            for nx in x0..=x1 {
+                if nx == x && ny == y { continue }
+                let nidx = cell_idx(st.cols, st.rows, layer, nx, ny)
+                if !st.active_is_wider && st.wide_occ[nidx] == 0 { continue }
+                if st.wide_occ[nidx] > 0 { any_wide_near = true }
+                let (is_f, f_tr, f_clr) = foreign_track_info(st, nidx, st.active_net_id)
+                if is_f {
+                    let clr = if a_clr > f_clr { a_clr } else { f_clr }
+                    let eff_clr = if st.min_clearance > clr { st.min_clearance } else { clr }
+                    let req = a_tr + f_tr + eff_clr + 0.002
+                    let dx = (nx.to_i64() - x.to_i64()).to_f64() * st.pitch
+                    if dx * dx + dy * dy < req * req {
+                        return true
+                    }
+                }
+            }
+        }
+        // Check foreign diagonals only when active net or a nearby cell is wide
+        if any_wide_near && st.cols >= 2 && st.rows >= 2 {
+            let d_x1 = if x1 + 1 < st.cols { x1 } else { st.cols - 2 }
+            let d_y1 = if y1 + 1 < st.rows { y1 } else { st.rows - 2 }
+            for my in y0..=d_y1 {
+                let py0 = st.cell_world_y(my)
+                let py1 = py0 + st.pitch
+                for mx in x0..=d_x1 {
+                    let sq = cell_idx(st.cols, st.rows, layer, mx, my)
+                    if st.diag_fwd_occ[sq] == 0 && st.diag_bwd_occ[sq] == 0 { continue }
+                    let px0 = st.cell_world_x(mx)
+                    let px1 = px0 + st.pitch
+                    let (f1, tr1, c1) = foreign_diag_info(st, layer, mx, my, true, st.active_net_id)
+                    if f1 {
+                        let clr = if a_clr > c1 { a_clr } else { c1 }
+                        let eff_clr = if st.min_clearance > clr { st.min_clearance } else { clr }
+                        let req = a_tr + tr1 + eff_clr + 0.002
+                        if dist_pt_to_seg(wx, wy, px0, py0, px1, py1) < req {
+                            return true
+                        }
+                    }
+                    let (f2, tr2, c2) = foreign_diag_info(st, layer, mx, my, false, st.active_net_id)
+                    if f2 {
+                        let clr = if a_clr > c2 { a_clr } else { c2 }
+                        let eff_clr = if st.min_clearance > clr { st.min_clearance } else { clr }
+                        let req = a_tr + tr2 + eff_clr + 0.002
+                        if dist_pt_to_seg(wx, wy, px0, py1, px1, py0) < req {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Foreign vias within radial clearance halo (copper + via drill min_hole_clearance)
+    let max_v_dist = geom_max(
+        a_tr + st.max_via_r + max_c + 0.002,
+        if st.min_hole_clearance > 0.0 { a_tr + st.max_via_drill * 0.5 + st.min_hole_clearance + 0.002 } else { 0.0 },
+    )
+    if max_v_dist > st.pitch * 1.41421356 {
+        let rad_v = std.f64.floor(max_v_dist / st.pitch).to_u64()
+        let x0 = if x > rad_v { x - rad_v } else { 0 }
+        let x1 = if x + rad_v < st.cols { x + rad_v } else { st.cols - 1 }
+        let y0 = if y > rad_v { y - rad_v } else { 0 }
+        let y1 = if y + rad_v < st.rows { y + rad_v } else { st.rows - 1 }
+        for ny in y0..=y1 {
+            let dy = (ny.to_i64() - y.to_i64()).to_f64() * st.pitch
+            for nx in x0..=x1 {
+                let (_, is_f, f_vr, f_vd, f_clr) = foreign_via_info(st, nx, ny, st.active_net_id)
+                if is_f {
+                    let clr = if a_clr > f_clr { a_clr } else { f_clr }
+                    let eff_clr = if st.min_clearance > clr { st.min_clearance } else { clr }
+                    let cu_req = a_tr + f_vr + eff_clr + 0.002
+                    let hole_req = if st.min_hole_clearance > 0.0 { a_tr + f_vd * 0.5 + st.min_hole_clearance + 0.002 } else { 0.0 }
+                    let req = geom_max(cu_req, hole_req)
+                    let dx = (nx.to_i64() - x.to_i64()).to_f64() * st.pitch
+                    if dx * dx + dy * dy < req * req {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Foreign pads when active net is wider/stricter than Default
+    if check_pads && st.active_is_wider {
+        let lbit = 1u32 << layer.to_u32()
+        if point_violates_foreign_pads(st, wx, wy, lbit, st.active_net_id, a_tr, 0.0, a_clr) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn step_violates_wide_copper(st: RouterState, layer: u64, x1: u64, y1: u64, x2: u64, y2: u64) -> bool {
+    let wx1 = st.cell_world_x(x1)
+    let wy1 = st.cell_world_y(y1)
+    let wx2 = st.cell_world_x(x2)
+    let wy2 = st.cell_world_y(y2)
+    let a_tr = st.active_track_r
+    let a_clr = st.active_clr
+
+    if st.active_is_wider {
+        let lbit = 1u32 << layer.to_u32()
+        if seg_violates_foreign_pads(st, wx1, wy1, wx2, wy2, lbit, st.active_net_id, a_tr, a_clr) {
+            return true
+        }
+    }
+
+    // On diagonal steps, midpoint passes closer to nearby foreign tracks & vias than endpoints
+    if x1 != x2 && y1 != y2 {
+        let max_c = if a_clr > st.max_net_clr { a_clr } else { st.max_net_clr }
+        let max_v_hole = if st.min_hole_clearance > 0.0 {
+            a_tr + st.max_via_drill * 0.5 + st.min_hole_clearance + 0.002
+        } else {
+            0.0
+        }
+        let max_v_req = geom_max(a_tr + st.max_via_r + max_c + 0.002, max_v_hole)
+        let max_d = geom_max(a_tr + st.max_track_r + max_c + 0.002, max_v_req)
+        let check_vias = max_v_req > st.pitch * 1.41421356
+        let rad = std.f64.floor(max_d / st.pitch).to_u64()
+        if rad >= 1 {
+            let min_x = if x1 < x2 { x1 } else { x2 }
+            let max_x = if x1 > x2 { x1 } else { x2 }
+            let min_y = if y1 < y2 { y1 } else { y2 }
+            let max_y = if y1 > y2 { y1 } else { y2 }
+            let bx0 = if min_x > rad { min_x - rad } else { 0 }
+            let bx1 = if max_x + rad < st.cols { max_x + rad } else { st.cols - 1 }
+            let by0 = if min_y > rad { min_y - rad } else { 0 }
+            let by1 = if max_y + rad < st.rows { max_y + rad } else { st.rows - 1 }
+            for ny in by0..=by1 {
+                let fwy = st.cell_world_y(ny)
+                for nx in bx0..=bx1 {
+                    let nidx = cell_idx(st.cols, st.rows, layer, nx, ny)
+                    if st.active_is_wider || st.wide_occ[nidx] > 0 {
+                        let (is_ft, f_tr, f_tc) = foreign_track_info(st, nidx, st.active_net_id)
+                        if is_ft {
+                            let clr = if a_clr > f_tc { a_clr } else { f_tc }
+                            let eff_clr = if st.min_clearance > clr { st.min_clearance } else { clr }
+                            let req = a_tr + f_tr + eff_clr + 0.002
+                            if dist_pt_to_seg(st.cell_world_x(nx), fwy, wx1, wy1, wx2, wy2) < req {
+                                return true
+                            }
+                        }
+                    }
+                    if check_vias {
+                        let (_, is_fv, f_vr, f_vd, f_vc) = foreign_via_info(st, nx, ny, st.active_net_id)
+                        if is_fv {
+                            let req = via_track_req(st, f_vr, f_vd, f_vc, a_tr, a_clr)
+                            if dist_pt_to_seg(st.cell_world_x(nx), fwy, wx1, wy1, wx2, wy2) < req {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn via_track_req(st: RouterState, vr: f64, vd: f64, v_clr: f64, tr: f64, t_clr: f64) -> f64 {
+    let cu_req = vr + tr + eff_pairwise_clearance(st, v_clr, t_clr) + 0.002
+    let hole_req = if st.min_hole_clearance > 0.0 { vd * 0.5 + tr + st.min_hole_clearance + 0.002 } else { 0.0 }
+    geom_max(cu_req, hole_req)
+}
+
+priv fn via_violates_wide_copper(st: RouterState, x: u64, y: u64, net_id: u64) -> bool {
+    let nc = st.net_class(net_id)
+    let vr = nc.via_diameter * 0.5
+    let vd = nc.via_drill
+    let a_clr = if nc.clearance > st.min_clearance { nc.clearance } else { st.min_clearance }
+    let max_c = if a_clr > st.max_net_clr { a_clr } else { st.max_net_clr }
+    let wx = st.cell_world_x(x)
+    let wy = st.cell_world_y(y)
+
+    // 1. Via vs Via (copper clearance + min_hole_clearance for foreign vias, min_hole_to_hole for all distinct vias)
+    let max_vv_cu = vr + st.max_via_r + max_c + 0.002
+    let max_vv_hclr = if st.min_hole_clearance > 0.0 {
+        geom_max(vd * 0.5 + st.max_via_r, st.max_via_drill * 0.5 + vr) + st.min_hole_clearance + 0.002
+    } else {
+        0.0
+    }
+    let max_vv_hole = if st.min_hole_to_hole > 0.0 { 0.5 * (vd + st.max_via_drill) + st.min_hole_to_hole + 0.002 } else { 0.0 }
+    let max_vv = geom_max(geom_max(max_vv_cu, max_vv_hclr), max_vv_hole)
+    let rad_vv = std.f64.floor(max_vv / st.pitch).to_u64()
+    if rad_vv >= 1 {
+        let x0 = if x > rad_vv { x - rad_vv } else { 0 }
+        let x1 = if x + rad_vv < st.cols { x + rad_vv } else { st.cols - 1 }
+        let y0 = if y > rad_vv { y - rad_vv } else { 0 }
+        let y1 = if y + rad_vv < st.rows { y + rad_vv } else { st.rows - 1 }
+        for ny in y0..=y1 {
+            let dy = (ny.to_i64() - y.to_i64()).to_f64() * st.pitch
+            for nx in x0..=x1 {
+                let (has_v, is_f, f_vr, f_vd, f_clr) = foreign_via_info(st, nx, ny, net_id)
+                if !has_v { continue }
+                let dx = (nx.to_i64() - x.to_i64()).to_f64() * st.pitch
+                let d2 = dx * dx + dy * dy
+                if is_f {
+                    let clr = if a_clr > f_clr { a_clr } else { f_clr }
+                    let eff_clr = if st.min_clearance > clr { st.min_clearance } else { clr }
+                    let cu_req = vr + f_vr + eff_clr + 0.002
+                    let hole_req = if st.min_hole_clearance > 0.0 {
+                        geom_max(vd * 0.5 + f_vr, f_vd * 0.5 + vr) + st.min_hole_clearance + 0.002
+                    } else {
+                        0.0
+                    }
+                    let req = geom_max(cu_req, hole_req)
+                    if d2 < req * req {
+                        return true
+                    }
+                }
+                if st.min_hole_to_hole > 0.0 && (nx != x || ny != y) {
+                    let hreq = 0.5 * (vd + f_vd) + st.min_hole_to_hole + 0.002
+                    if d2 < hreq * hreq {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Via vs Foreign Tracks & Foreign Diagonals across all layers (only when dynamic wide halos are active)
+    if st.has_wide_nets {
+    let max_vt = geom_max(
+        vr + st.max_track_r + max_c + 0.002,
+        if st.min_hole_clearance > 0.0 { vd * 0.5 + st.max_track_r + st.min_hole_clearance + 0.002 } else { 0.0 },
+    )
+    let rad_vt = std.f64.floor(max_vt / st.pitch).to_u64()
+    if rad_vt >= 1 {
+        let x0 = if x > rad_vt { x - rad_vt } else { 0 }
+        let x1 = if x + rad_vt < st.cols { x + rad_vt } else { st.cols - 1 }
+        let y0 = if y > rad_vt { y - rad_vt } else { 0 }
+        let y1 = if y + rad_vt < st.rows { y + rad_vt } else { st.rows - 1 }
+        for l in 0..st.layers {
+            for ny in y0..=y1 {
+                let dy = (ny.to_i64() - y.to_i64()).to_f64() * st.pitch
+                for nx in x0..=x1 {
+                    let nidx = cell_idx(st.cols, st.rows, l, nx, ny)
+                    let (is_f, f_tr, f_clr) = foreign_track_info(st, nidx, net_id)
+                    if is_f {
+                        let req = via_track_req(st, vr, vd, a_clr, f_tr, f_clr)
+                        let dx = (nx.to_i64() - x.to_i64()).to_f64() * st.pitch
+                        if dx * dx + dy * dy < req * req {
+                            return true
+                        }
+                    }
+                }
+            }
+            if st.cols >= 2 && st.rows >= 2 {
+                let d_x1 = if x1 + 1 < st.cols { x1 } else { st.cols - 2 }
+                let d_y1 = if y1 + 1 < st.rows { y1 } else { st.rows - 2 }
+                for my in y0..=d_y1 {
+                    let py0 = st.cell_world_y(my)
+                    let py1 = py0 + st.pitch
+                    for mx in x0..=d_x1 {
+                        let px0 = st.cell_world_x(mx)
+                        let px1 = px0 + st.pitch
+                        let (f1, tr1, c1) = foreign_diag_info(st, l, mx, my, true, net_id)
+                        if f1 {
+                            let req = via_track_req(st, vr, vd, a_clr, tr1, c1)
+                            if dist_pt_to_seg(wx, wy, px0, py0, px1, py1) < req {
+                                return true
+                            }
+                        }
+                        let (f2, tr2, c2) = foreign_diag_info(st, l, mx, my, false, net_id)
+                        if f2 {
+                            let req = via_track_req(st, vr, vd, a_clr, tr2, c2)
+                            if dist_pt_to_seg(wx, wy, px0, py1, px1, py0) < req {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    }
+
+    // 3. Via vs Foreign Pads (and PTH min_hole_to_hole) when net's via_r, via_drill, or clearance exceeds Default
+    if vr > st.default_nc.via_diameter * 0.5 + 1e-6 || vd > st.default_nc.via_drill + 1e-6 || a_clr > st.default_nc.clearance + 1e-6 {
+        let all_mask = all_layers_mask(st.layers)
+        if point_violates_foreign_pads(st, wx, wy, all_mask, net_id, vr, vd * 0.5, a_clr) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn point_violates_edge(st: RouterState, wx: f64, wy: f64, copper_r: f64) -> bool {
+    let req_edge = copper_r + st.edge_clearance + 0.002
+    for e in st.edge_lines {
+        let emin_x = if e.x1 < e.x2 { e.x1 } else { e.x2 }
+        let emax_x = if e.x1 > e.x2 { e.x1 } else { e.x2 }
+        if wx < emin_x - req_edge || wx > emax_x + req_edge { continue }
+        let emin_y = if e.y1 < e.y2 { e.y1 } else { e.y2 }
+        let emax_y = if e.y1 > e.y2 { e.y1 } else { e.y2 }
+        if wy < emin_y - req_edge || wy > emax_y + req_edge { continue }
+        if dist_pt_to_seg(wx, wy, e.x1, e.y1, e.x2, e.y2) < req_edge {
+            return true
+        }
+    }
+    for c in st.edge_circles {
+        let margin = c.r + req_edge
+        if wx < c.cx - margin || wx > c.cx + margin || wy < c.cy - margin || wy > c.cy + margin {
+            continue
+        }
+        if dist_pt_to_edge_circle(wx, wy, c) < req_edge {
+            return true
+        }
+    }
+    false
+}
+
+priv fn point_violates_track_keepout(st: RouterState, layer: u64, wx: f64, wy: f64, track_r: f64) -> bool {
+    let req_ko = track_r + 0.002
+    let lbit = 1u32 << layer.to_u32()
+    for ko in st.keepouts {
+        if !ko.blocks_tracks || (ko.layer_mask & lbit) == 0u32 { continue }
+        if wx < ko.bounds.min_x - req_ko || wx > ko.bounds.max_x + req_ko
+            || wy < ko.bounds.min_y - req_ko || wy > ko.bounds.max_y + req_ko
+        {
+            continue
+        }
+        if dist_pt_to_polygon(wx, wy, ko.pts) < req_ko {
+            return true
+        }
+    }
+    false
+}
+
+priv fn point_violates_via_keepout(st: RouterState, wx: f64, wy: f64, via_r: f64) -> bool {
+    let req_ko = via_r + 0.002
+    for ko in st.keepouts {
+        if !ko.blocks_vias { continue }
+        if wx < ko.bounds.min_x - req_ko || wx > ko.bounds.max_x + req_ko
+            || wy < ko.bounds.min_y - req_ko || wy > ko.bounds.max_y + req_ko
+        {
+            continue
+        }
+        if dist_pt_to_polygon(wx, wy, ko.pts) < req_ko {
+            return true
+        }
+    }
+    false
+}
+
+priv fn seg_violates_edge_or_keepout(st: RouterState, layer: u64, wx1: f64, wy1: f64, wx2: f64, wy2: f64, track_r: f64) -> bool {
+    let min_x = if wx1 < wx2 { wx1 } else { wx2 }
+    let max_x = if wx1 > wx2 { wx1 } else { wx2 }
+    let min_y = if wy1 < wy2 { wy1 } else { wy2 }
+    let max_y = if wy1 > wy2 { wy1 } else { wy2 }
+    let req_edge = track_r + st.edge_clearance + 0.002
+    for e in st.edge_lines {
+        let emin_x = if e.x1 < e.x2 { e.x1 } else { e.x2 }
+        let emax_x = if e.x1 > e.x2 { e.x1 } else { e.x2 }
+        if max_x < emin_x - req_edge || min_x > emax_x + req_edge { continue }
+        let emin_y = if e.y1 < e.y2 { e.y1 } else { e.y2 }
+        let emax_y = if e.y1 > e.y2 { e.y1 } else { e.y2 }
+        if max_y < emin_y - req_edge || min_y > emax_y + req_edge { continue }
+        if dist_seg_to_seg(wx1, wy1, wx2, wy2, e.x1, e.y1, e.x2, e.y2) < req_edge {
+            return true
+        }
+    }
+    for c in st.edge_circles {
+        let margin = c.r + req_edge
+        if max_x < c.cx - margin || min_x > c.cx + margin || max_y < c.cy - margin || min_y > c.cy + margin {
+            continue
+        }
+        if dist_seg_to_edge_circle(wx1, wy1, wx2, wy2, c) < req_edge {
+            return true
+        }
+    }
+    let req_ko = track_r + 0.002
+    let lbit = 1u32 << layer.to_u32()
+    for ko in st.keepouts {
+        if !ko.blocks_tracks || (ko.layer_mask & lbit) == 0u32 { continue }
+        if max_x < ko.bounds.min_x - req_ko || min_x > ko.bounds.max_x + req_ko
+            || max_y < ko.bounds.min_y - req_ko || min_y > ko.bounds.max_y + req_ko
+        {
+            continue
+        }
+        if dist_seg_to_polygon(wx1, wy1, wx2, wy2, ko.pts) < req_ko {
+            return true
+        }
+    }
+    if seg_violates_npth(st, wx1, wy1, wx2, wy2, track_r) {
+        return true
+    }
+    false
+}
+
 fn cell_passable(st: RouterState, idx: u64) -> bool {
     let c = idx_to_cell(st.cols, st.rows, idx)
     if st.pour.layer_is_foreign_power_plane(c.layer, st.active_net_id) {
         return false
     }
     if st.active_target_root == 0 && is_exact_dst_cell(st, idx) {
+        if st.has_wide_nets && cell_violates_wide_copper(st, c.layer, c.x, c.y, false) {
+            return false
+        }
         return true
     }
     if st.active_target_root != 0 && is_exact_dst_cell(st, idx) && st.pad_net[idx] == st.active_net_id && st.blocked[idx] == 0 {
+        if st.has_wide_nets && cell_violates_wide_copper(st, c.layer, c.x, c.y, false) {
+            return false
+        }
         return true
     }
     if st.blocked[idx] != 0 {
@@ -1506,6 +2540,19 @@ fn cell_passable(st: RouterState, idx: u64) -> bool {
     }
     if cell_near_foreign_diag(st, c.layer, c.x, c.y) {
         return false
+    }
+    if st.has_wide_nets && cell_violates_wide_copper(st, c.layer, c.x, c.y, true) {
+        return false
+    }
+    if st.active_track_r > st.default_nc.track_width * 0.5 + 1e-6 {
+        let wx = st.cell_world_x(c.x)
+        let wy = st.cell_world_y(c.y)
+        if point_violates_edge(st, wx, wy, st.active_track_r)
+            || point_violates_track_keepout(st, c.layer, wx, wy, st.active_track_r)
+            || point_violates_npth(st, wx, wy, st.active_track_r, 0.0)
+        {
+            return false
+        }
     }
     true
 }
@@ -1534,13 +2581,15 @@ fn diag_crosses_foreign(st: RouterState, layer: u64, x1: u64, y1: u64, x2: u64, 
 
 pub fn can_place_via_for_net(st: RouterState, x: u64, y: u64, net_id: u64) -> bool {
     let xy = y * st.cols + x
+    if st.via_blocked[xy] != 0 {
+        return false
+    }
     let vpn = st.via_pad_net[xy]
     if vpn != 0 && vpn != net_id {
         return false
     }
     for l in 0..st.layers {
         let vidx = cell_idx(st.cols, st.rows, l, x, y)
-        if st.blocked[vidx] != 0 { return false }
         let pn = st.pad_net[vidx]
         if pn != 0 && pn != net_id { return false }
         let occ = st.occupancy[vidx]
@@ -1581,19 +2630,37 @@ pub fn can_place_via_for_net(st: RouterState, x: u64, y: u64, net_id: u64) -> bo
             if occ > 1 || (occ == 1 && st.owner_xor[nidx] != net_id) { return false }
         }
     }
+    if (st.has_wide_nets || st.min_hole_to_hole > 0.0) && via_violates_wide_copper(st, x, y, net_id) {
+        return false
+    }
+    let nc_v = st.net_class(net_id)
+    let vr = nc_v.via_diameter * 0.5
+    let vd = nc_v.via_drill
+    if vr > st.default_nc.via_diameter * 0.5 + 1e-6 || vd > st.default_nc.via_drill + 1e-6 {
+        let wx = st.cell_world_x(x)
+        let wy = st.cell_world_y(y)
+        if point_violates_edge(st, wx, wy, vr)
+            || point_violates_via_keepout(st, wx, wy, vr)
+            || point_violates_npth(st, wx, wy, vr, vd * 0.5)
+        {
+            return false
+        }
+    }
     true
 }
 
 fn can_place_via(st: RouterState, x: u64, y: u64) -> bool {
     let xy = y * st.cols + x
+    if st.via_blocked[xy] != 0 {
+        return false
+    }
     let vpn = st.via_pad_net[xy]
     if vpn != 0 && vpn != st.active_net_id {
         return false
     }
-    // Through-via barrel must clear static obstacles and foreign pads on every layer
+    // Through-via barrel must clear foreign pads on every layer (outline/cutout/edge/via-keepout checked via via_blocked)
     for l in 0..st.layers {
         let vidx = cell_idx(st.cols, st.rows, l, x, y)
-        if st.blocked[vidx] != 0 { return false }
         let pn = st.pad_net[vidx]
         if pn != 0 && pn != st.active_net_id { return false }
         if st.algo != .PathFinder && foreign_occ(st, vidx) > 0 { return false }
@@ -1618,6 +2685,19 @@ fn can_place_via(st: RouterState, x: u64, y: u64) -> bool {
         if x + 1 < st.cols && foreign_occ(st, cell_idx(st.cols, st.rows, l, x + 1, y)) > 0 { return false }
         if y > 0 && foreign_occ(st, cell_idx(st.cols, st.rows, l, x, y - 1)) > 0 { return false }
         if y + 1 < st.rows && foreign_occ(st, cell_idx(st.cols, st.rows, l, x, y + 1)) > 0 { return false }
+    }
+    if (st.has_wide_nets || st.min_hole_to_hole > 0.0) && via_violates_wide_copper(st, x, y, st.active_net_id) {
+        return false
+    }
+    if st.active_via_r > st.default_nc.via_diameter * 0.5 + 1e-6 || st.active_via_drill > st.default_nc.via_drill + 1e-6 {
+        let wx = st.cell_world_x(x)
+        let wy = st.cell_world_y(y)
+        if point_violates_edge(st, wx, wy, st.active_via_r)
+            || point_violates_via_keepout(st, wx, wy, st.active_via_r)
+            || point_violates_npth(st, wx, wy, st.active_via_r, st.active_via_drill * 0.5)
+        {
+            return false
+        }
     }
     true
 }
@@ -1695,6 +2775,22 @@ fn expand_neighbors(mut st: RouterState, cur_idx: u64, cur_g: f64) {
         }
         // Prevent same-layer diagonal X-crossings and corner-squeezing with foreign nets/pads
         if d >= 4 && diag_crosses_foreign(st, cur.layer, cur.x, cur.y, nx, ny) {
+            continue
+        }
+        // Prevent wider/stricter net segments from violating foreign pad/track/via clearances
+        if st.has_wide_nets && step_violates_wide_copper(st, cur.layer, cur.x, cur.y, nx, ny) {
+            continue
+        }
+        // Prevent continuous track segments from crossing/grazing Edge.Cuts or Keepout Zones
+        if seg_violates_edge_or_keepout(
+            st,
+            cur.layer,
+            st.cell_world_x(cur.x),
+            st.cell_world_y(cur.y),
+            st.cell_world_x(nx),
+            st.cell_world_y(ny),
+            st.active_track_r,
+        ) {
             continue
         }
 
@@ -1914,8 +3010,12 @@ fn make_bounds_test_board(bounds: Bounds, layers: u64) -> Board {
         power_layer_mask: 0u32
         nets: []
         pads: []
+        npth_holes: []
         edge_lines: []
         edge_circles: []
+        outlines: []
+        cutouts: []
+        warnings: []
         keepouts: []
         zones: []
         ref_tracks: []
@@ -1925,6 +3025,7 @@ fn make_bounds_test_board(bounds: Bounds, layers: u64) -> Board {
         graphic_tris: []
         texts: []
         bounds
+        rules: default_design_rules()
     }
 }
 
@@ -1996,11 +3097,15 @@ test "init_router bounds safety: NaN, Inf, inverted, huge, and extreme aspect ra
         power_layer_mask: 0u32
         nets: [Net { id: 1, name: "N1" }]
         pads: [
-            Pad { fp_ref: "U1", number: "1", x: std.f64.NAN, y: 2.0, w: 1.0, h: 1.0, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 1, is_thru: false, layer_mask: 1 },
-            Pad { fp_ref: "U1", number: "2", x: 2.0, y: 2.0, w: std.f64.INFINITY, h: 1.0, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 1, is_thru: false, layer_mask: 1 }
+            Pad { fp_ref: "U1", number: "1", x: std.f64.NAN, y: 2.0, w: 1.0, h: 1.0, rot_deg: 0.0, shape: .Circle, roundrect_rratio: 0.25, rect_delta_x: 0.0, rect_delta_y: 0.0, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, thermal_bridge_angle: .None, clearance_override: .None, custom: .None },
+            Pad { fp_ref: "U1", number: "2", x: 2.0, y: 2.0, w: std.f64.INFINITY, h: 1.0, rot_deg: 0.0, shape: .Circle, roundrect_rratio: 0.25, rect_delta_x: 0.0, rect_delta_y: 0.0, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, thermal_bridge_angle: .None, clearance_override: .None, custom: .None }
         ]
+        npth_holes: []
         edge_lines: [EdgeLine { x1: 0.0, y1: 0.0, x2: 10.0, y2: 0.0 }]
         edge_circles: [EdgeCircle { cx: 5.0, cy: 5.0, r: std.f64.NAN }]
+        outlines: []
+        cutouts: []
+        warnings: []
         keepouts: [
             Keepout {
                 pts: [Point { x: 1.0, y: 1.0 }, Point { x: std.f64.INFINITY, y: 1.0 }, Point { x: 1.0, y: 3.0 }]
@@ -2008,6 +3113,7 @@ test "init_router bounds safety: NaN, Inf, inverted, huge, and extreme aspect ra
                 tris: []
                 layer_mask: 1
                 blocks_tracks: true
+                blocks_vias: true
                 blocks_pour: true
             }
         ]
@@ -2019,6 +3125,7 @@ test "init_router bounds safety: NaN, Inf, inverted, huge, and extreme aspect ra
         graphic_tris: []
         texts: []
         bounds: Bounds { min_x: 0.0, min_y: 0.0, max_x: 10.0, max_y: 10.0 }
+        rules: default_design_rules()
     }
     let dirty_st = init_router(dirty, .PathFinder)
     assert dirty_st.conns.len() == 0
@@ -2085,12 +3192,16 @@ test "4-layer through-via barrel stamps intermediate layers in same_net_gen" {
             Net { id: 2, name: "OTHER" }
         ]
         pads: [
-            Pad { fp_ref: "P1", number: "1", x: 1.5 * pitch, y: 2.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 1, is_thru: false, layer_mask: 1 },
-            Pad { fp_ref: "P2", number: "1", x: 4.5 * pitch, y: 2.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 1, is_thru: false, layer_mask: 8 },
-            Pad { fp_ref: "P3", number: "1", x: 8.5 * pitch, y: 2.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 1, is_thru: false, layer_mask: 2 }
+            Pad { fp_ref: "P1", number: "1", x: 1.5 * pitch, y: 2.5 * pitch, w: 0.3, h: 0.3, rot_deg: 0.0, shape: .Circle, roundrect_rratio: 0.25, rect_delta_x: 0.0, rect_delta_y: 0.0, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, thermal_bridge_angle: .None, clearance_override: .None, custom: .None },
+            Pad { fp_ref: "P2", number: "1", x: 4.5 * pitch, y: 2.5 * pitch, w: 0.3, h: 0.3, rot_deg: 0.0, shape: .Circle, roundrect_rratio: 0.25, rect_delta_x: 0.0, rect_delta_y: 0.0, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: false, layer_mask: 8, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, thermal_bridge_angle: .None, clearance_override: .None, custom: .None },
+            Pad { fp_ref: "P3", number: "1", x: 8.5 * pitch, y: 2.5 * pitch, w: 0.3, h: 0.3, rot_deg: 0.0, shape: .Circle, roundrect_rratio: 0.25, rect_delta_x: 0.0, rect_delta_y: 0.0, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: false, layer_mask: 2, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, thermal_bridge_angle: .None, clearance_override: .None, custom: .None }
         ]
+        npth_holes: []
         edge_lines: []
         edge_circles: []
+        outlines: []
+        cutouts: []
+        warnings: []
         keepouts: []
         zones: []
         ref_tracks: []
@@ -2100,6 +3211,7 @@ test "4-layer through-via barrel stamps intermediate layers in same_net_gen" {
         graphic_tris: []
         texts: []
         bounds: Bounds { min_x: 0.0, min_y: 0.0, max_x: 10.0 * pitch, max_y: 6.0 * pitch }
+        rules: default_design_rules()
     }
     let st = init_router(b, .PathFinder)
     assert st.layers == 4
@@ -2232,13 +3344,17 @@ test "RouterPhase.Idle lifecycle, step_micro budget=0/N, and step_net transition
             Net { id: 2, name: "N2" }
         ]
         pads: [
-            Pad { fp_ref: "P1", number: "1", x: 1.5 * pitch, y: 1.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 1, is_thru: false, layer_mask: 1 },
-            Pad { fp_ref: "P2", number: "1", x: 6.5 * pitch, y: 6.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 1, is_thru: false, layer_mask: 1 },
-            Pad { fp_ref: "P3", number: "1", x: 1.5 * pitch, y: 6.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 2, is_thru: false, layer_mask: 1 },
-            Pad { fp_ref: "P4", number: "1", x: 6.5 * pitch, y: 1.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 2, is_thru: false, layer_mask: 1 }
+            Pad { fp_ref: "P1", number: "1", x: 1.5 * pitch, y: 1.5 * pitch, w: 0.3, h: 0.3, rot_deg: 0.0, shape: .Circle, roundrect_rratio: 0.25, rect_delta_x: 0.0, rect_delta_y: 0.0, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, thermal_bridge_angle: .None, clearance_override: .None, custom: .None },
+            Pad { fp_ref: "P2", number: "1", x: 6.5 * pitch, y: 6.5 * pitch, w: 0.3, h: 0.3, rot_deg: 0.0, shape: .Circle, roundrect_rratio: 0.25, rect_delta_x: 0.0, rect_delta_y: 0.0, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, thermal_bridge_angle: .None, clearance_override: .None, custom: .None },
+            Pad { fp_ref: "P3", number: "1", x: 1.5 * pitch, y: 6.5 * pitch, w: 0.3, h: 0.3, rot_deg: 0.0, shape: .Circle, roundrect_rratio: 0.25, rect_delta_x: 0.0, rect_delta_y: 0.0, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 2, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, thermal_bridge_angle: .None, clearance_override: .None, custom: .None },
+            Pad { fp_ref: "P4", number: "1", x: 6.5 * pitch, y: 1.5 * pitch, w: 0.3, h: 0.3, rot_deg: 0.0, shape: .Circle, roundrect_rratio: 0.25, rect_delta_x: 0.0, rect_delta_y: 0.0, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 2, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, thermal_bridge_angle: .None, clearance_override: .None, custom: .None }
         ]
+        npth_holes: []
         edge_lines: []
         edge_circles: []
+        outlines: []
+        cutouts: []
+        warnings: []
         keepouts: []
         zones: []
         ref_tracks: []
@@ -2248,6 +3364,7 @@ test "RouterPhase.Idle lifecycle, step_micro budget=0/N, and step_net transition
         graphic_tris: []
         texts: []
         bounds: Bounds { min_x: 0.0, min_y: 0.0, max_x: 8.0 * pitch, max_y: 8.0 * pitch }
+        rules: default_design_rules()
     }
     let pf_a = init_router(conflict_board, .PathFinder)
     step_net(mut pf_a)
@@ -2274,4 +3391,266 @@ test "RouterPhase.Idle lifecycle, step_micro budget=0/N, and step_net transition
     let exp_before_net = pf_c.total_expansions
     step_net(mut pf_c)
     assert pf_c.total_expansions > exp_before_net
+}
+
+priv fn build_n_layer_route_pour_pcb(n: u64) -> str {
+    let hdr = synth_n_layer_header(n, false)
+    """
+$hdr
+  (zone
+    (net "GND")
+    (layer "B.Cu")
+    (connect_pads yes (clearance 0.2))
+    (polygon (pts (xy 0.5 0.5) (xy 19.5 0.5) (xy 19.5 11.5) (xy 0.5 11.5)))
+  )
+  (footprint "U1" (at 3 3)
+    (property "Reference" "U1")
+    (pad "1" smd rect (at 0 0) (size 0.8 0.8) (layers "B.Cu") (net "SIG_BACK"))
+    (pad "2" thru_hole circle (at 0 5) (size 1.0 1.0) (drill 0.5) (layers "*.Cu") (net "GND"))
+  )
+  (footprint "U2" (at 16 3)
+    (property "Reference" "U2")
+    (pad "1" smd rect (at 0 0) (size 0.8 0.8) (layers "B.Cu") (net "SIG_BACK"))
+    (pad "2" thru_hole circle (at 0 5) (size 1.0 1.0) (drill 0.5) (layers "*.Cu") (net "GND"))
+  )
+)
+"""
+}
+
+test "6-layer, 8-layer, and 32-layer stackups route B.Cu, pour B.Cu, and pass full audit" {
+    let counts: [u64; 3] = [6, 8, 32]
+    for n in counts {
+        let src = build_n_layer_route_pour_pcb(n)
+        let b = parse_kicad_pcb("stack_$n", src)?
+        assert b.layer_count() == n
+        let st = init_router(b, .PathFinder)
+        assert st.layers == n
+        assert st.cols * st.rows * st.layers <= MAX_GRID_CELLS
+        run_to_end(mut st)
+        assert st.phase == .Done
+        assert st.overuse_cells == 0
+        assert st.routed_count == st.conns.len()
+        assert st.pour_rects.len() > 0
+        let back_layer = (n - 1).to_u32()
+        let has_back_pour = for pr in st.pour_rects {
+            if pr.layer == back_layer {
+                break true
+            }
+        } else {
+            false
+        }
+        assert has_back_pour
+        assert audit_routed_board_full(b, st) is .None
+    }
+}
+
+test "L-shaped Board Outline, milled slot cutout, and 0.40mm min_copper_edge_clearance route cleanly" {
+    let pcb = """
+(kicad_pcb
+  (version 20260101)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (gr_line (start 0 0) (end 24 0) (layer "Edge.Cuts"))
+  (gr_line (start 24 0) (end 24 12) (layer "Edge.Cuts"))
+  (gr_line (start 24 12) (end 12 12) (layer "Edge.Cuts"))
+  (gr_line (start 12 12) (end 12 24) (layer "Edge.Cuts"))
+  (gr_line (start 12 24) (end 0 24) (layer "Edge.Cuts"))
+  (gr_line (start 0 24) (end 0 0) (layer "Edge.Cuts"))
+  (gr_line (start 14 4) (end 18 4) (layer "Edge.Cuts"))
+  (gr_arc (start 18 4) (mid 19 5) (end 18 6) (layer "Edge.Cuts"))
+  (gr_line (start 18 6) (end 14 6) (layer "Edge.Cuts"))
+  (gr_arc (start 14 6) (mid 13 5) (end 14 4) (layer "Edge.Cuts"))
+  (footprint "J1" (at 4 20)
+    (pad "1" thru_hole circle (at 0 0) (size 1.0 1.0) (drill 0.5) (layers "*.Cu") (net "SIG_L"))
+  )
+  (footprint "J2" (at 21 5)
+    (pad "1" thru_hole circle (at 0 0) (size 1.0 1.0) (drill 0.5) (layers "*.Cu") (net "SIG_L"))
+  )
+)
+"""
+    let pro = """
+{
+  "board": {
+    "design_settings": {
+      "rules": {
+        "min_clearance": 0.15,
+        "min_track_width": 0.15,
+        "min_via_diameter": 0.5,
+        "min_via_annular_width": 0.1,
+        "min_through_hole_diameter": 0.3,
+        "min_copper_edge_clearance": 0.4
+      }
+    }
+  },
+  "net_settings": {
+    "classes": [
+      {"name": "Default", "priority": 2147483647, "clearance": 0.2, "track_width": 0.25, "via_diameter": 0.6, "via_drill": 0.3}
+    ]
+  }
+}
+"""
+    let b = parse_kicad_pcb_with_pro("l_slot_edge", pcb, .Some(pro))?
+    assert b.outlines.len() == 1
+    assert b.cutouts.len() == 1
+    assert b.rules.min_copper_edge_clearance == 0.4
+    let st = init_router(b, .PathFinder)
+    // Concave notch outside L-shape (18, 18) and milled slot interior (16, 5) must be blocked
+    let nx = world_to_grid(18.0, st.origin_x, st.pitch, st.cols)
+    let ny = world_to_grid(18.0, st.origin_y, st.pitch, st.rows)
+    assert st.blocked[cell_idx(st.cols, st.rows, 0, nx, ny)] == 1
+    let sx = world_to_grid(16.0, st.origin_x, st.pitch, st.cols)
+    let sy = world_to_grid(5.0, st.origin_y, st.pitch, st.rows)
+    assert st.blocked[cell_idx(st.cols, st.rows, 0, sx, sy)] == 1
+    run_to_end(mut st)
+    assert st.phase == .Done
+    assert audit_routed_board_full(b, st) is .None
+}
+
+test "via-only Keepout Zone allows tracks and forbids vias across all layers" {
+    let pcb = """
+(kicad_pcb
+  (version 20260101)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (gr_rect (start 0 0) (end 20 12) (layer "Edge.Cuts"))
+  (zone (layer "F.Cu")
+    (keepout (tracks allowed) (vias not_allowed) (copperpour allowed))
+    (polygon (pts (xy 7 2) (xy 13 2) (xy 13 10) (xy 7 10)))
+  )
+  (footprint "U1" (at 3 6)
+    (pad "1" smd rect (at 0 0) (size 1.0 1.0) (layers "F.Cu") (net "SIG_A"))
+  )
+  (footprint "U2" (at 17 6)
+    (pad "1" smd rect (at 0 0) (size 1.0 1.0) (layers "B.Cu") (net "SIG_A"))
+  )
+)
+"""
+    let b = parse_kicad_pcb("via_only_ko", pcb)?
+    assert b.keepouts.len() == 1
+    assert !b.keepouts[0].blocks_tracks && b.keepouts[0].blocks_vias && !b.keepouts[0].blocks_pour
+    let st = init_router(b, .PathFinder)
+    let mx = world_to_grid(10.0, st.origin_x, st.pitch, st.cols)
+    let my = world_to_grid(6.0, st.origin_y, st.pitch, st.rows)
+    // Tracks are allowed through (10, 6) on both layers, but vias are blocked at (10, 6)
+    assert st.blocked[cell_idx(st.cols, st.rows, 0, mx, my)] == 0
+    assert st.blocked[cell_idx(st.cols, st.rows, 1, mx, my)] == 0
+    assert st.via_blocked[my * st.cols + mx] == 1
+    assert !can_place_via_for_net(st, mx, my, 1)
+    run_to_end(mut st)
+    assert st.phase == .Done
+    assert st.total_vias >= 1
+    assert audit_routed_board_full(b, st) is .None
+}
+
+test "unclosed Edge.Cuts falls back to Board.bounds AABB while enforcing min_copper_edge_clearance" {
+    let pcb = """
+(kicad_pcb
+  (version 20260101)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (gr_line (start 0 0) (end 20 0) (layer "Edge.Cuts"))
+  (gr_line (start 20 0) (end 20 12) (layer "Edge.Cuts"))
+  (gr_line (start 20 12) (end 0 12) (layer "Edge.Cuts"))
+  (footprint "U1" (at 4 6)
+    (pad "1" thru_hole circle (at 0 0) (size 1.0 1.0) (drill 0.5) (layers "*.Cu") (net "SIG"))
+  )
+  (footprint "U2" (at 16 6)
+    (pad "1" thru_hole circle (at 0 0) (size 1.0 1.0) (drill 0.5) (layers "*.Cu") (net "SIG"))
+  )
+)
+"""
+    let pro = """
+{"board":{"design_settings":{"rules":{"min_copper_edge_clearance":0.4}}}}
+"""
+    let b = parse_kicad_pcb_with_pro("unclosed_edge_clr", pcb, .Some(pro))?
+    assert b.outlines.len() == 0
+    assert b.warnings.len() > 0
+    let st = init_router(b, .PathFinder)
+    // Cell right next to top Edge.Cuts line (y=0) must be blocked by 0.40mm edge clearance
+    let top_x = world_to_grid(10.0, st.origin_x, st.pitch, st.cols)
+    assert st.blocked[cell_idx(st.cols, st.rows, 0, top_x, 0)] == 1
+    run_to_end(mut st)
+    assert st.phase == .Done
+    assert audit_routed_board_full(b, st) is .None
+}
+
+test "depth-2 island parity and track-only keepout allowing through-vias" {
+    let pcb = """
+(kicad_pcb
+  (version 20260101)
+  (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (31 "B.Cu" signal))
+  (gr_rect (start 0 0) (end 30 30) (layer "Edge.Cuts"))
+  (gr_rect (start 4 4) (end 26 26) (layer "Edge.Cuts"))
+  (gr_rect (start 10 10) (end 20 20) (layer "Edge.Cuts"))
+  (zone (layer "F.Cu")
+    (keepout (tracks not_allowed) (vias allowed) (copperpour allowed))
+    (polygon (pts (xy 13 13) (xy 17 13) (xy 17 17) (xy 13 17)))
+  )
+)
+"""
+    let b = parse_kicad_pcb("depth2_and_track_only_ko", pcb)?
+    assert b.outlines.len() == 2
+    assert b.cutouts.len() == 1
+    // (2, 2) in depth-0 outline -> inside; (7, 7) in depth-1 cutout -> outside; (15, 15) in depth-2 island -> inside
+    assert point_inside_board(b, 2.0, 2.0)
+    assert !point_inside_board(b, 7.0, 7.0)
+    assert point_inside_board(b, 15.0, 15.0)
+
+    let st = init_router(b, .PathFinder)
+    let gx = world_to_grid(15.0, st.origin_x, st.pitch, st.cols)
+    let gy = world_to_grid(15.0, st.origin_y, st.pitch, st.rows)
+    // Track-only keepout on F.Cu blocks F.Cu tracks, leaves In1/B.Cu tracks open, and allows through-vias
+    assert st.blocked[cell_idx(st.cols, st.rows, 0, gx, gy)] == 1
+    assert st.blocked[cell_idx(st.cols, st.rows, 1, gx, gy)] == 0
+    assert st.via_blocked[gy * st.cols + gx] == 0
+    assert can_place_via_for_net(st, gx, gy, 1)
+}
+
+test "router enforces NPTH min_hole_clearance, min_hole_to_hole, drill offset, and pad clearance override" {
+    let pcb = """
+(kicad_pcb
+  (version 20260101)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (gr_rect (start 0 0) (end 24 14) (layer "Edge.Cuts"))
+  (footprint "H1" (at 10 7)
+    (pad "" np_thru_hole circle (at 0 0) (size 2.0 2.0) (drill 2.0 (offset 1.0 0.0)) (layers "*.Cu" "*.Mask"))
+  )
+  (footprint "FID1" (at 16 7)
+    (pad "" smd circle (at 0 0) (size 1.0 1.0) (layers "F.Cu") (clearance 0.8))
+  )
+  (footprint "J1" (at 3 7)
+    (pad "1" thru_hole circle (at 0 0) (size 1.2 1.2) (drill 0.8) (layers "*.Cu") (net "SIG"))
+  )
+  (footprint "J2" (at 21 7)
+    (pad "1" thru_hole circle (at 0 0) (size 1.2 1.2) (drill 0.8) (layers "*.Cu") (net "SIG"))
+  )
+)
+"""
+    let pro = """
+{"board":{"design_settings":{"rules":{"min_hole_clearance":0.4,"min_hole_to_hole":0.9}}}}
+"""
+    let b = parse_kicad_pcb_with_pro("router_npth_fid", pcb, .Some(pro))?
+    let st = init_router(b, .PathFinder)
+
+    // 1. NPTH drill is at (11.0, 7.0) radius 1.0 + min_hole_clearance 0.4 + track_r 0.125 = 1.525 -> cell at 12.2 blocked on BOTH layers
+    let nx = world_to_grid(12.2, st.origin_x, st.pitch, st.cols)
+    let ny = world_to_grid(7.0, st.origin_y, st.pitch, st.rows)
+    assert st.blocked[cell_idx(st.cols, st.rows, 0, nx, ny)] == 1
+    assert st.blocked[cell_idx(st.cols, st.rows, 1, nx, ny)] == 1
+
+    // 2. min_hole_to_hole=0.9 between routed via (drill 0.3, r=0.15) and NPTH (r=1.0):
+    //    center dist req = 1.0 + 0.15 + 0.9 = 2.05 -> (12.8, 7.0) (dist 1.8) must block vias even though tracks pass!
+    let vx = world_to_grid(12.8, st.origin_x, st.pitch, st.cols)
+    assert st.via_blocked[ny * st.cols + vx] == 1
+
+    // 3. min_hole_to_hole=0.9 between routed via (drill_r=0.15) and PTH J1 drill at (3.0, 7.0) (drill_r=0.4):
+    //    center dist req = 0.4 + 0.15 + 0.9 = 1.45 -> (4.2, 7.0) (dist 1.2) must block even same-net vias!
+    let pvx = world_to_grid(4.2, st.origin_x, st.pitch, st.cols)
+    assert st.via_blocked[ny * st.cols + pvx] == 1
+
+    // 4. FID1 at (16, 7) has radius 0.5 + clearance override 0.8 + track_r 0.125 = 1.425 -> (17.2, 7.0) blocked on F.Cu
+    let fx = world_to_grid(17.2, st.origin_x, st.pitch, st.cols)
+    assert st.blocked[cell_idx(st.cols, st.rows, 0, fx, ny)] == 1
+
+    // Route and verify clean completion
+    run_to_end(mut st)
+    assert st.phase == .Done
+    assert audit_routed_board_full(b, st) is .None
 }

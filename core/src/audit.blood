@@ -125,6 +125,690 @@ pub fn dist_seg_to_aabb(ax: f64, ay: f64, bx: f64, by: f64, min_x: f64, min_y: f
     d
 }
 
+pub fn dist_pt_to_polygon(px: f64, py: f64, pts: Vec<Point>) -> f64 {
+    let n = pts.len()
+    if n < 3 {
+        return 1e9
+    }
+    if point_in_polygon(pts, px, py) {
+        return 0.0
+    }
+    let best = 1e9
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        let d = dist_pt_to_seg(px, py, a.x, a.y, b.x, b.y)
+        if d < best {
+            best = d
+        }
+    }
+    best
+}
+
+pub fn dist_seg_to_polygon(ax: f64, ay: f64, bx: f64, by: f64, pts: Vec<Point>) -> f64 {
+    let n = pts.len()
+    if n < 3 {
+        return 1e9
+    }
+    if point_in_polygon(pts, ax, ay) || point_in_polygon(pts, bx, by) {
+        return 0.0
+    }
+    let best = 1e9
+    for i in 0..n {
+        let p = pts[i]
+        let q = pts[(i + 1) % n]
+        let d = dist_seg_to_seg(ax, ay, bx, by, p.x, p.y, q.x, q.y)
+        if d == 0.0 {
+            return 0.0
+        }
+        if d < best {
+            best = d
+        }
+    }
+    best
+}
+
+pub fn aabb_intersects_polygon(min_x: f64, min_y: f64, max_x: f64, max_y: f64, pts: Vec<Point>) -> bool {
+    let n = pts.len()
+    if n < 3 {
+        return false
+    }
+    let cx = (min_x + max_x) * 0.5
+    let cy = (min_y + max_y) * 0.5
+    if point_in_polygon(pts, cx, cy) {
+        return true
+    }
+    for i in 0..n {
+        let p = pts[i]
+        let q = pts[(i + 1) % n]
+        if seg_intersects_aabb(p.x, p.y, q.x, q.y, min_x, min_y, max_x, max_y) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn dist_pt_to_edge_circle(px: f64, py: f64, c: EdgeCircle) -> f64 {
+    geom_abs(std.f64.hypot(px - c.cx, py - c.cy) - c.r)
+}
+
+priv fn circle_boundary_gap(d_near: f64, d_far: f64, r: f64) -> f64 {
+    if d_near <= r && d_far >= r {
+        0.0
+    } else if d_near > r {
+        d_near - r
+    } else {
+        r - d_far
+    }
+}
+
+pub fn dist_seg_to_edge_circle(ax: f64, ay: f64, bx: f64, by: f64, c: EdgeCircle) -> f64 {
+    let d_min = dist_pt_to_seg(c.cx, c.cy, ax, ay, bx, by)
+    let da = std.f64.hypot(ax - c.cx, ay - c.cy)
+    let db = std.f64.hypot(bx - c.cx, by - c.cy)
+    circle_boundary_gap(d_min, geom_max(da, db), c.r)
+}
+
+pub fn dist_aabb_to_edge_circle(min_x: f64, min_y: f64, max_x: f64, max_y: f64, c: EdgeCircle) -> f64 {
+    let d_min = dist_pt_to_aabb(c.cx, c.cy, min_x, min_y, max_x, max_y)
+    let max_dx = geom_max(geom_abs(c.cx - min_x), geom_abs(c.cx - max_x))
+    let max_dy = geom_max(geom_abs(c.cy - min_y), geom_abs(c.cy - max_y))
+    circle_boundary_gap(d_min, std.f64.hypot(max_dx, max_dy), c.r)
+}
+
+/// Returns 0 for 0 deg, 1 for 90 deg, 2 for 180 deg, 3 for 270 deg, or -1 for arbitrary angles.
+pub fn pad_rot_quadrant(rot_deg: f64) -> i64 {
+    if !rot_deg.is_finite() {
+        return 0
+    }
+    let d = rot_deg.rem_euclid(360.0)
+    if d < 1e-9 || (360.0 - d) < 1e-9 {
+        0
+    } else if geom_abs(d - 90.0) < 1e-9 {
+        1
+    } else if geom_abs(d - 180.0) < 1e-9 {
+        2
+    } else if geom_abs(d - 270.0) < 1e-9 {
+        3
+    } else {
+        -1
+    }
+}
+
+pub fn world_to_pad_local(wx: f64, wy: f64, px: f64, py: f64, rot_deg: f64) -> (f64, f64) {
+    let dx = wx - px
+    let dy = wy - py
+    let q = pad_rot_quadrant(rot_deg)
+    if q == 0 {
+        (dx, dy)
+    } else if q == 1 {
+        (-dy, dx)
+    } else if q == 2 {
+        (-dx, -dy)
+    } else if q == 3 {
+        (dy, -dx)
+    } else {
+        let (c, s) = cos_sin_deg(-rot_deg)
+        (dx * c + dy * s, -dx * s + dy * c)
+    }
+}
+
+pub fn pad_local_to_world(lx: f64, ly: f64, px: f64, py: f64, rot_deg: f64) -> (f64, f64) {
+    let q = pad_rot_quadrant(rot_deg)
+    if q == 0 {
+        (px + lx, py + ly)
+    } else if q == 1 {
+        (px + ly, py - lx)
+    } else if q == 2 {
+        (px - lx, py - ly)
+    } else if q == 3 {
+        (px - ly, py + lx)
+    } else {
+        let (c, s) = cos_sin_deg(-rot_deg)
+        (px + lx * c - ly * s, py + lx * s + ly * c)
+    }
+}
+
+priv fn point_in_convex_quad(px: f64, py: f64, q0: Point, q1: Point, q2: Point, q3: Point) -> bool {
+    let c0 = geom_orient2d(q0.x, q0.y, q1.x, q1.y, px, py)
+    let c1 = geom_orient2d(q1.x, q1.y, q2.x, q2.y, px, py)
+    let c2 = geom_orient2d(q2.x, q2.y, q3.x, q3.y, px, py)
+    let c3 = geom_orient2d(q3.x, q3.y, q0.x, q0.y, px, py)
+    let all_pos = c0 >= -1e-12 && c1 >= -1e-12 && c2 >= -1e-12 && c3 >= -1e-12
+    let all_neg = c0 <= 1e-12 && c1 <= 1e-12 && c2 <= 1e-12 && c3 <= 1e-12
+    all_pos || all_neg
+}
+
+priv fn dist_quad_to_local_aabb(
+    q0: Point,
+    q1: Point,
+    q2: Point,
+    q3: Point,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+) -> f64 {
+    let cx = (min_x + max_x) * 0.5
+    let cy = (min_y + max_y) * 0.5
+    if point_in_convex_quad(cx, cy, q0, q1, q2, q3) {
+        return 0.0
+    }
+    let d0 = dist_seg_to_aabb(q0.x, q0.y, q1.x, q1.y, min_x, min_y, max_x, max_y)
+    if d0 == 0.0 { return 0.0 }
+    let d1 = dist_seg_to_aabb(q1.x, q1.y, q2.x, q2.y, min_x, min_y, max_x, max_y)
+    if d1 == 0.0 { return 0.0 }
+    let d2 = dist_seg_to_aabb(q2.x, q2.y, q3.x, q3.y, min_x, min_y, max_x, max_y)
+    if d2 == 0.0 { return 0.0 }
+    let d3 = dist_seg_to_aabb(q3.x, q3.y, q0.x, q0.y, min_x, min_y, max_x, max_y)
+    geom_min(geom_min(d0, d1), geom_min(d2, d3))
+}
+
+pub fn trapezoid_local_corners(w: f64, h: f64, dx: f64, dy: f64) -> (Point, Point, Point, Point) {
+    let hw = w * 0.5
+    let hh = h * 0.5
+    let ddx = geom_clamp(dx * 0.5, -hh, hh)
+    let ddy = geom_clamp(dy * 0.5, -hw, hw)
+    (
+        Point { x: -hw + ddy, y: -hh - ddx },
+        Point { x: hw - ddy, y: -hh + ddx },
+        Point { x: hw + ddy, y: hh - ddx },
+        Point { x: -hw - ddy, y: hh + ddx },
+    )
+}
+
+priv fn dist_pt_to_convex_quad(px: f64, py: f64, p0: Point, p1: Point, p2: Point, p3: Point) -> f64 {
+    if point_in_convex_quad(px, py, p0, p1, p2, p3) {
+        return 0.0
+    }
+    let d0 = dist_pt_to_seg(px, py, p0.x, p0.y, p1.x, p1.y)
+    let d1 = dist_pt_to_seg(px, py, p1.x, p1.y, p2.x, p2.y)
+    let d2 = dist_pt_to_seg(px, py, p2.x, p2.y, p3.x, p3.y)
+    let d3 = dist_pt_to_seg(px, py, p3.x, p3.y, p0.x, p0.y)
+    geom_min(geom_min(d0, d1), geom_min(d2, d3))
+}
+
+priv fn dist_seg_to_convex_quad(ax: f64, ay: f64, bx: f64, by: f64, p0: Point, p1: Point, p2: Point, p3: Point) -> f64 {
+    if point_in_convex_quad(ax, ay, p0, p1, p2, p3) || point_in_convex_quad(bx, by, p0, p1, p2, p3) {
+        return 0.0
+    }
+    let d0 = dist_seg_to_seg(ax, ay, bx, by, p0.x, p0.y, p1.x, p1.y)
+    if d0 == 0.0 { return 0.0 }
+    let d1 = dist_seg_to_seg(ax, ay, bx, by, p1.x, p1.y, p2.x, p2.y)
+    if d1 == 0.0 { return 0.0 }
+    let d2 = dist_seg_to_seg(ax, ay, bx, by, p2.x, p2.y, p3.x, p3.y)
+    if d2 == 0.0 { return 0.0 }
+    let d3 = dist_seg_to_seg(ax, ay, bx, by, p3.x, p3.y, p0.x, p0.y)
+    geom_min(geom_min(d0, d1), geom_min(d2, d3))
+}
+
+priv fn dist_convex_quad_to_convex_quad(
+    q0: Point,
+    q1: Point,
+    q2: Point,
+    q3: Point,
+    p0: Point,
+    p1: Point,
+    p2: Point,
+    p3: Point,
+) -> f64 {
+    let pcx = (p0.x + p1.x + p2.x + p3.x) * 0.25
+    let pcy = (p0.y + p1.y + p2.y + p3.y) * 0.25
+    if point_in_convex_quad(pcx, pcy, q0, q1, q2, q3) {
+        return 0.0
+    }
+    let qcx = (q0.x + q1.x + q2.x + q3.x) * 0.25
+    let qcy = (q0.y + q1.y + q2.y + q3.y) * 0.25
+    if point_in_convex_quad(qcx, qcy, p0, p1, p2, p3) {
+        return 0.0
+    }
+    let d0 = dist_seg_to_convex_quad(q0.x, q0.y, q1.x, q1.y, p0, p1, p2, p3)
+    if d0 == 0.0 { return 0.0 }
+    let d1 = dist_seg_to_convex_quad(q1.x, q1.y, q2.x, q2.y, p0, p1, p2, p3)
+    if d1 == 0.0 { return 0.0 }
+    let d2 = dist_seg_to_convex_quad(q2.x, q2.y, q3.x, q3.y, p0, p1, p2, p3)
+    if d2 == 0.0 { return 0.0 }
+    let d3 = dist_seg_to_convex_quad(q3.x, q3.y, q0.x, q0.y, p0, p1, p2, p3)
+    geom_min(geom_min(d0, d1), geom_min(d2, d3))
+}
+
+priv fn dist_quad_to_polygon(
+    q0: Point,
+    q1: Point,
+    q2: Point,
+    q3: Point,
+    pts: Vec<Point>,
+    filled: bool,
+) -> f64 {
+    let n = pts.len()
+    if n < 3 {
+        return 1e9
+    }
+    if filled {
+        if point_in_polygon(pts, q0.x, q0.y)
+            || point_in_polygon(pts, q1.x, q1.y)
+            || point_in_polygon(pts, q2.x, q2.y)
+            || point_in_polygon(pts, q3.x, q3.y)
+            || point_in_convex_quad(pts[0].x, pts[0].y, q0, q1, q2, q3)
+        {
+            return 0.0
+        }
+    }
+    let best = 1e9
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        let d = dist_seg_to_convex_quad(a.x, a.y, b.x, b.y, q0, q1, q2, q3)
+        if d == 0.0 { return 0.0 }
+        if d < best { best = d }
+    }
+    best
+}
+
+priv fn dist_pt_to_custom_prim(lx: f64, ly: f64, pr: CustomPrim) -> f64 {
+    match pr {
+        .Segment { x1, y1, x2, y2, width } => {
+            geom_max(0.0, dist_pt_to_seg(lx, ly, x1, y1, x2, y2) - width * 0.5)
+        }
+        .Circle { cx, cy, r, width, filled } => {
+            let d = std.f64.hypot(lx - cx, ly - cy)
+            if filled {
+                geom_max(0.0, d - (r + width * 0.5))
+            } else {
+                geom_max(0.0, geom_abs(d - r) - width * 0.5)
+            }
+        }
+        .Rect { min_x, min_y, max_x, max_y, width, filled } => {
+            if filled {
+                geom_max(0.0, dist_pt_to_aabb(lx, ly, min_x, min_y, max_x, max_y) - width * 0.5)
+            } else {
+                let d0 = dist_pt_to_seg(lx, ly, min_x, min_y, max_x, min_y)
+                let d1 = dist_pt_to_seg(lx, ly, max_x, min_y, max_x, max_y)
+                let d2 = dist_pt_to_seg(lx, ly, max_x, max_y, min_x, max_y)
+                let d3 = dist_pt_to_seg(lx, ly, min_x, max_y, min_x, min_y)
+                geom_max(0.0, geom_min(geom_min(d0, d1), geom_min(d2, d3)) - width * 0.5)
+            }
+        }
+        .Poly { pts, width, filled, .. } => {
+            if filled && point_in_polygon(pts, lx, ly) {
+                return 0.0
+            }
+            let n = pts.len()
+            let best = 1e9
+            for i in 0..n {
+                let a = pts[i]
+                let b = pts[(i + 1) % n]
+                let d = dist_pt_to_seg(lx, ly, a.x, a.y, b.x, b.y)
+                if d < best { best = d }
+            }
+            geom_max(0.0, best - width * 0.5)
+        }
+    }
+}
+
+priv fn dist_seg_to_custom_prim(ax: f64, ay: f64, bx: f64, by: f64, pr: CustomPrim) -> f64 {
+    match pr {
+        .Segment { x1, y1, x2, y2, width } => {
+            geom_max(0.0, dist_seg_to_seg(ax, ay, bx, by, x1, y1, x2, y2) - width * 0.5)
+        }
+        .Circle { cx, cy, r, width, filled } => {
+            if filled {
+                geom_max(0.0, dist_pt_to_seg(cx, cy, ax, ay, bx, by) - (r + width * 0.5))
+            } else {
+                geom_max(0.0, dist_seg_to_edge_circle(ax, ay, bx, by, EdgeCircle { cx, cy, r }) - width * 0.5)
+            }
+        }
+        .Rect { min_x, min_y, max_x, max_y, width, filled } => {
+            if filled {
+                geom_max(0.0, dist_seg_to_aabb(ax, ay, bx, by, min_x, min_y, max_x, max_y) - width * 0.5)
+            } else {
+                let d0 = dist_seg_to_seg(ax, ay, bx, by, min_x, min_y, max_x, min_y)
+                let d1 = dist_seg_to_seg(ax, ay, bx, by, max_x, min_y, max_x, max_y)
+                let d2 = dist_seg_to_seg(ax, ay, bx, by, max_x, max_y, min_x, max_y)
+                let d3 = dist_seg_to_seg(ax, ay, bx, by, min_x, max_y, min_x, min_y)
+                geom_max(0.0, geom_min(geom_min(d0, d1), geom_min(d2, d3)) - width * 0.5)
+            }
+        }
+        .Poly { pts, width, filled, .. } => {
+            if filled && (point_in_polygon(pts, ax, ay) || point_in_polygon(pts, bx, by)) {
+                return 0.0
+            }
+            let n = pts.len()
+            let best = 1e9
+            for i in 0..n {
+                let a = pts[i]
+                let b = pts[(i + 1) % n]
+                let d = dist_seg_to_seg(ax, ay, bx, by, a.x, a.y, b.x, b.y)
+                if d == 0.0 { return 0.0 }
+                if d < best { best = d }
+            }
+            geom_max(0.0, best - width * 0.5)
+        }
+    }
+}
+
+priv fn dist_quad_to_custom_prim(q0: Point, q1: Point, q2: Point, q3: Point, pr: CustomPrim) -> f64 {
+    match pr {
+        .Segment { x1, y1, x2, y2, width } => {
+            geom_max(0.0, dist_seg_to_convex_quad(x1, y1, x2, y2, q0, q1, q2, q3) - width * 0.5)
+        }
+        .Circle { cx, cy, r, width, filled } => {
+            let d_near = dist_pt_to_convex_quad(cx, cy, q0, q1, q2, q3)
+            if filled {
+                geom_max(0.0, d_near - (r + width * 0.5))
+            } else {
+                let d0 = std.f64.hypot(q0.x - cx, q0.y - cy)
+                let d1 = std.f64.hypot(q1.x - cx, q1.y - cy)
+                let d2 = std.f64.hypot(q2.x - cx, q2.y - cy)
+                let d3 = std.f64.hypot(q3.x - cx, q3.y - cy)
+                let d_far = geom_max(geom_max(d0, d1), geom_max(d2, d3))
+                geom_max(0.0, circle_boundary_gap(d_near, d_far, r) - width * 0.5)
+            }
+        }
+        .Rect { min_x, min_y, max_x, max_y, width, filled } => {
+            if filled {
+                geom_max(0.0, dist_quad_to_local_aabb(q0, q1, q2, q3, min_x, min_y, max_x, max_y) - width * 0.5)
+            } else {
+                let d0 = dist_seg_to_convex_quad(min_x, min_y, max_x, min_y, q0, q1, q2, q3)
+                let d1 = dist_seg_to_convex_quad(max_x, min_y, max_x, max_y, q0, q1, q2, q3)
+                let d2 = dist_seg_to_convex_quad(max_x, max_y, min_x, max_y, q0, q1, q2, q3)
+                let d3 = dist_seg_to_convex_quad(min_x, max_y, min_x, min_y, q0, q1, q2, q3)
+                geom_max(0.0, geom_min(geom_min(d0, d1), geom_min(d2, d3)) - width * 0.5)
+            }
+        }
+        .Poly { pts, width, filled, .. } => {
+            geom_max(0.0, dist_quad_to_polygon(q0, q1, q2, q3, pts, filled) - width * 0.5)
+        }
+    }
+}
+
+priv fn dist_pt_to_custom_copper_local(lx: f64, ly: f64, hw: f64, hh: f64, cp: CustomPad) -> f64 {
+    let best = if hw > 0.0 && hh > 0.0 {
+        match cp.anchor {
+            .Circle => geom_max(0.0, std.f64.hypot(lx, ly) - geom_max(hw, hh))
+            .Rect => dist_pt_to_aabb(lx, ly, -hw, -hh, hw, hh)
+        }
+    } else {
+        1e9
+    }
+    if best == 0.0 { return 0.0 }
+    for pr in cp.prims {
+        let d = dist_pt_to_custom_prim(lx, ly, pr)
+        if d == 0.0 { return 0.0 }
+        if d < best { best = d }
+    }
+    best
+}
+
+priv fn dist_seg_to_custom_copper_local(ax: f64, ay: f64, bx: f64, by: f64, hw: f64, hh: f64, cp: CustomPad) -> f64 {
+    let best = if hw > 0.0 && hh > 0.0 {
+        match cp.anchor {
+            .Circle => geom_max(0.0, dist_pt_to_seg(0.0, 0.0, ax, ay, bx, by) - geom_max(hw, hh))
+            .Rect => dist_seg_to_aabb(ax, ay, bx, by, -hw, -hh, hw, hh)
+        }
+    } else {
+        1e9
+    }
+    if best == 0.0 { return 0.0 }
+    for pr in cp.prims {
+        let d = dist_seg_to_custom_prim(ax, ay, bx, by, pr)
+        if d == 0.0 { return 0.0 }
+        if d < best { best = d }
+    }
+    best
+}
+
+priv fn dist_quad_to_custom_copper_local(q0: Point, q1: Point, q2: Point, q3: Point, hw: f64, hh: f64, cp: CustomPad) -> f64 {
+    let best = if hw > 0.0 && hh > 0.0 {
+        match cp.anchor {
+            .Circle => geom_max(0.0, dist_pt_to_convex_quad(0.0, 0.0, q0, q1, q2, q3) - geom_max(hw, hh))
+            .Rect => dist_quad_to_local_aabb(q0, q1, q2, q3, -hw, -hh, hw, hh)
+        }
+    } else {
+        1e9
+    }
+    if best == 0.0 { return 0.0 }
+    for pr in cp.prims {
+        let d = dist_quad_to_custom_prim(q0, q1, q2, q3, pr)
+        if d == 0.0 { return 0.0 }
+        if d < best { best = d }
+    }
+    best
+}
+
+priv fn rotated_capsule(cx: f64, cy: f64, w: f64, h: f64, rot_deg: f64) -> DrillCapsule {
+    let hw = w * 0.5
+    let hh = h * 0.5
+    if geom_abs(hw - hh) <= 1e-9 {
+        return DrillCapsule { ax: cx, ay: cy, bx: cx, by: cy, r: geom_max(hw, hh) }
+    }
+    let q = pad_rot_quadrant(rot_deg)
+    let (cos_r, sin_r): (f64, f64) = if q == 0 {
+        (1.0, 0.0)
+    } else if q == 1 {
+        (0.0, -1.0)
+    } else if q == 2 {
+        (-1.0, 0.0)
+    } else if q == 3 {
+        (0.0, 1.0)
+    } else {
+        cos_sin_deg(-rot_deg)
+    }
+    if hw > hh {
+        let half_span = hw - hh
+        let dx = half_span * cos_r
+        let dy = half_span * sin_r
+        DrillCapsule { ax: cx - dx, ay: cy - dy, bx: cx + dx, by: cy + dy, r: hh }
+    } else {
+        let half_span = hh - hw
+        let dx = -half_span * sin_r
+        let dy = half_span * cos_r
+        DrillCapsule { ax: cx - dx, ay: cy - dy, bx: cx + dx, by: cy + dy, r: hw }
+    }
+}
+
+pub fn pad_bounds(p: Pad) -> Bounds {
+    let hw = p.w * 0.5
+    let hh = p.h * 0.5
+    match p.shape {
+        .Circle => {
+            let r = geom_max(hw, hh)
+            Bounds { min_x: p.x - r, min_y: p.y - r, max_x: p.x + r, max_y: p.y + r }
+        }
+        .Oval => capsule_bounds(rotated_capsule(p.x, p.y, p.w, p.h, p.rot_deg))
+        .RoundRect => {
+            let q = pad_rot_quadrant(p.rot_deg)
+            if q == 0 || q == 2 {
+                Bounds { min_x: p.x - hw, min_y: p.y - hh, max_x: p.x + hw, max_y: p.y + hh }
+            } else if q == 1 || q == 3 {
+                Bounds { min_x: p.x - hh, min_y: p.y - hw, max_x: p.x + hh, max_y: p.y + hw }
+            } else {
+                let r = geom_min(p.w, p.h) * geom_clamp(p.roundrect_rratio, 0.0, 0.5)
+                let ihw = geom_max(0.0, hw - r)
+                let ihh = geom_max(0.0, hh - r)
+                let (c, s) = cos_sin_deg(-p.rot_deg)
+                let ex = ihw * geom_abs(c) + ihh * geom_abs(s) + r
+                let ey = ihw * geom_abs(s) + ihh * geom_abs(c) + r
+                Bounds { min_x: p.x - ex, min_y: p.y - ey, max_x: p.x + ex, max_y: p.y + ey }
+            }
+        }
+        .Trapezoid => {
+            let (c0, c1, c2, c3) = trapezoid_local_corners(p.w, p.h, p.rect_delta_x, p.rect_delta_y)
+            let (x0, y0) = pad_local_to_world(c0.x, c0.y, p.x, p.y, p.rot_deg)
+            let (x1, y1) = pad_local_to_world(c1.x, c1.y, p.x, p.y, p.rot_deg)
+            let (x2, y2) = pad_local_to_world(c2.x, c2.y, p.x, p.y, p.rot_deg)
+            let (x3, y3) = pad_local_to_world(c3.x, c3.y, p.x, p.y, p.rot_deg)
+            Bounds {
+                min_x: geom_min(geom_min(x0, x1), geom_min(x2, x3))
+                min_y: geom_min(geom_min(y0, y1), geom_min(y2, y3))
+                max_x: geom_max(geom_max(x0, x1), geom_max(x2, x3))
+                max_y: geom_max(geom_max(y0, y1), geom_max(y2, y3))
+            }
+        }
+        .Custom => {
+            match p.custom {
+                .Some(cp) => {
+                    let lb = cp.local_bounds
+                    let (x0, y0) = pad_local_to_world(lb.min_x, lb.min_y, p.x, p.y, p.rot_deg)
+                    let (x1, y1) = pad_local_to_world(lb.max_x, lb.min_y, p.x, p.y, p.rot_deg)
+                    let (x2, y2) = pad_local_to_world(lb.max_x, lb.max_y, p.x, p.y, p.rot_deg)
+                    let (x3, y3) = pad_local_to_world(lb.min_x, lb.max_y, p.x, p.y, p.rot_deg)
+                    Bounds {
+                        min_x: geom_min(geom_min(x0, x1), geom_min(x2, x3))
+                        min_y: geom_min(geom_min(y0, y1), geom_min(y2, y3))
+                        max_x: geom_max(geom_max(x0, x1), geom_max(x2, x3))
+                        max_y: geom_max(geom_max(y0, y1), geom_max(y2, y3))
+                    }
+                }
+                .None => Bounds { min_x: p.x - hw, min_y: p.y - hh, max_x: p.x + hw, max_y: p.y + hh }
+            }
+        }
+        .Rect => {
+            let q = pad_rot_quadrant(p.rot_deg)
+            if q == 0 || q == 2 {
+                Bounds { min_x: p.x - hw, min_y: p.y - hh, max_x: p.x + hw, max_y: p.y + hh }
+            } else if q == 1 || q == 3 {
+                Bounds { min_x: p.x - hh, min_y: p.y - hw, max_x: p.x + hh, max_y: p.y + hw }
+            } else {
+                let (c, s) = cos_sin_deg(-p.rot_deg)
+                let ex = hw * geom_abs(c) + hh * geom_abs(s)
+                let ey = hw * geom_abs(s) + hh * geom_abs(c)
+                Bounds { min_x: p.x - ex, min_y: p.y - ey, max_x: p.x + ex, max_y: p.y + ey }
+            }
+        }
+    }
+}
+
+pub fn dist_pad_to_edge_circle(p: Pad, c: EdgeCircle) -> f64 {
+    let d_near = dist_pt_to_pad(c.cx, c.cy, p)
+    let hw = p.w * 0.5
+    let hh = p.h * 0.5
+    let (lcx, lcy) = world_to_pad_local(c.cx, c.cy, p.x, p.y, p.rot_deg)
+    let d_far = match p.shape {
+        .Circle => std.f64.hypot(lcx, lcy) + geom_max(hw, hh)
+        .Oval => {
+            if hw >= hh {
+                let hs = hw - hh
+                let d1 = std.f64.hypot(lcx + hs, lcy)
+                let d2 = std.f64.hypot(lcx - hs, lcy)
+                geom_max(d1, d2) + hh
+            } else {
+                let hs = hh - hw
+                let d1 = std.f64.hypot(lcx, lcy + hs)
+                let d2 = std.f64.hypot(lcx, lcy - hs)
+                geom_max(d1, d2) + hw
+            }
+        }
+        .RoundRect => {
+            let r = geom_min(p.w, p.h) * geom_clamp(p.roundrect_rratio, 0.0, 0.5)
+            let ihw = geom_max(0.0, hw - r)
+            let ihh = geom_max(0.0, hh - r)
+            let mdx = geom_max(geom_abs(lcx + ihw), geom_abs(lcx - ihw))
+            let mdy = geom_max(geom_abs(lcy + ihh), geom_abs(lcy - ihh))
+            std.f64.hypot(mdx, mdy) + r
+        }
+        .Trapezoid => {
+            let (c0, c1, c2, c3) = trapezoid_local_corners(p.w, p.h, p.rect_delta_x, p.rect_delta_y)
+            let d0 = std.f64.hypot(lcx - c0.x, lcy - c0.y)
+            let d1 = std.f64.hypot(lcx - c1.x, lcy - c1.y)
+            let d2 = std.f64.hypot(lcx - c2.x, lcy - c2.y)
+            let d3 = std.f64.hypot(lcx - c3.x, lcy - c3.y)
+            geom_max(geom_max(d0, d1), geom_max(d2, d3))
+        }
+        .Custom => {
+            match p.custom {
+                .Some(cp) => {
+                    if cp.hull_pts.len() >= 3 {
+                        let far = 0.0
+                        for pt in cp.hull_pts {
+                            let d = std.f64.hypot(lcx - pt.x, lcy - pt.y)
+                            if d > far { far = d }
+                        }
+                        far
+                    } else {
+                        let lb = cp.local_bounds
+                        let mdx = geom_max(geom_abs(lcx - lb.min_x), geom_abs(lcx - lb.max_x))
+                        let mdy = geom_max(geom_abs(lcy - lb.min_y), geom_abs(lcy - lb.max_y))
+                        std.f64.hypot(mdx, mdy)
+                    }
+                }
+                .None => {
+                    let mdx = geom_max(geom_abs(lcx + hw), geom_abs(lcx - hw))
+                    let mdy = geom_max(geom_abs(lcy + hh), geom_abs(lcy - hh))
+                    std.f64.hypot(mdx, mdy)
+                }
+            }
+        }
+        .Rect => {
+            let mdx = geom_max(geom_abs(lcx + hw), geom_abs(lcx - hw))
+            let mdy = geom_max(geom_abs(lcy + hh), geom_abs(lcy - hh))
+            std.f64.hypot(mdx, mdy)
+        }
+    }
+    circle_boundary_gap(d_near, d_far, c.r)
+}
+
+/// Returns 0 if inside board, 1 if outside Board Outline (or AABB fallback), 2 if inside Board Cutout.
+/// Uses nesting-parity counting so depth >= 2 islands inside cutouts are properly treated as inside.
+priv fn classify_point_vs_board(b: Board, px: f64, py: f64) -> u8 {
+    if b.outlines.len() == 0 {
+        let in_aabb = px >= b.bounds.min_x - 1e-6 && px <= b.bounds.max_x + 1e-6
+            && py >= b.bounds.min_y - 1e-6 && py <= b.bounds.max_y + 1e-6
+        return if in_aabb { 0u8 } else { 1u8 }
+    }
+    let in_outlines: u64 = 0
+    for ol in b.outlines {
+        if loop_contains_point(ol, px, py) {
+            in_outlines += 1
+        }
+    }
+    if in_outlines == 0 {
+        return 1u8
+    }
+    let in_cutouts: u64 = 0
+    for cut in b.cutouts {
+        if loop_contains_point(cut, px, py) {
+            in_cutouts += 1
+        }
+    }
+    if in_outlines > in_cutouts { 0u8 } else { 2u8 }
+}
+
+pub fn point_inside_board(b: Board, px: f64, py: f64) -> bool {
+    classify_point_vs_board(b, px, py) == 0u8
+}
+
+priv fn aabb_to_pad_local_quad(
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    p: Pad,
+) -> (Point, Point, Point, Point) {
+    let (x0, y0) = world_to_pad_local(min_x, min_y, p.x, p.y, p.rot_deg)
+    let (x1, y1) = world_to_pad_local(max_x, min_y, p.x, p.y, p.rot_deg)
+    let (x2, y2) = world_to_pad_local(max_x, max_y, p.x, p.y, p.rot_deg)
+    let (x3, y3) = world_to_pad_local(min_x, max_y, p.x, p.y, p.rot_deg)
+    (
+        Point { x: x0, y: y0 },
+        Point { x: x1, y: y1 },
+        Point { x: x2, y: y2 },
+        Point { x: x3, y: y3 },
+    )
+}
+
+pub fn dist_pt_to_pad_copper(px: f64, py: f64, p: Pad) -> f64 {
+    if p.shape == .Custom {
+        let (lx, ly) = world_to_pad_local(px, py, p.x, p.y, p.rot_deg)
+        match p.custom {
+            .Some(cp) => dist_pt_to_custom_copper_local(lx, ly, p.w * 0.5, p.h * 0.5, cp)
+            .None => dist_pt_to_aabb(lx, ly, -p.w * 0.5, -p.h * 0.5, p.w * 0.5, p.h * 0.5)
+        }
+    } else {
+        dist_pt_to_pad(px, py, p)
+    }
+}
+
 pub fn dist_pt_to_pad(px: f64, py: f64, p: Pad) -> f64 {
     let hw = p.w * 0.5
     let hh = p.h * 0.5
@@ -134,67 +818,142 @@ pub fn dist_pt_to_pad(px: f64, py: f64, p: Pad) -> f64 {
             geom_max(0.0, std.f64.hypot(px - p.x, py - p.y) - r)
         }
         .Oval => {
+            let (lx, ly) = world_to_pad_local(px, py, p.x, p.y, p.rot_deg)
             if hw >= hh {
                 let half_span = hw - hh
-                geom_max(0.0, dist_pt_to_seg(px, py, p.x - half_span, p.y, p.x + half_span, p.y) - hh)
+                geom_max(0.0, dist_pt_to_seg(lx, ly, -half_span, 0.0, half_span, 0.0) - hh)
             } else {
                 let half_span = hh - hw
-                geom_max(0.0, dist_pt_to_seg(px, py, p.x, p.y - half_span, p.x, p.y + half_span) - hw)
+                geom_max(0.0, dist_pt_to_seg(lx, ly, 0.0, -half_span, 0.0, half_span) - hw)
             }
         }
         .RoundRect => {
-            let r = geom_min(p.w, p.h) * 0.25
+            let (lx, ly) = world_to_pad_local(px, py, p.x, p.y, p.rot_deg)
+            let r = geom_min(p.w, p.h) * geom_clamp(p.roundrect_rratio, 0.0, 0.5)
             let ihw = geom_max(0.0, hw - r)
             let ihh = geom_max(0.0, hh - r)
-            geom_max(0.0, dist_pt_to_aabb(px, py, p.x - ihw, p.y - ihh, p.x + ihw, p.y + ihh) - r)
+            geom_max(0.0, dist_pt_to_aabb(lx, ly, -ihw, -ihh, ihw, ihh) - r)
+        }
+        .Trapezoid => {
+            let (lx, ly) = world_to_pad_local(px, py, p.x, p.y, p.rot_deg)
+            let (c0, c1, c2, c3) = trapezoid_local_corners(p.w, p.h, p.rect_delta_x, p.rect_delta_y)
+            dist_pt_to_convex_quad(lx, ly, c0, c1, c2, c3)
+        }
+        .Custom => {
+            let (lx, ly) = world_to_pad_local(px, py, p.x, p.y, p.rot_deg)
+            match p.custom {
+                .Some(cp) => {
+                    let d_cu = dist_pt_to_custom_copper_local(lx, ly, hw, hh, cp)
+                    if cp.clearance == .ConvexHull && cp.hull_pts.len() >= 3 {
+                        geom_min(dist_pt_to_polygon(lx, ly, cp.hull_pts), d_cu)
+                    } else {
+                        d_cu
+                    }
+                }
+                .None => dist_pt_to_aabb(lx, ly, -hw, -hh, hw, hh)
+            }
         }
         .Rect => {
-            dist_pt_to_aabb(px, py, p.x - hw, p.y - hh, p.x + hw, p.y + hh)
+            let (lx, ly) = world_to_pad_local(px, py, p.x, p.y, p.rot_deg)
+            dist_pt_to_aabb(lx, ly, -hw, -hh, hw, hh)
         }
     }
 }
 
-pub fn dist_aabb_to_pad_geom(
-    min_x: f64,
-    min_y: f64,
-    max_x: f64,
-    max_y: f64,
-    px: f64,
-    py: f64,
-    pw: f64,
-    ph: f64,
-    shape: PadShape,
-) -> f64 {
-    let hw = pw * 0.5
-    let hh = ph * 0.5
-    match shape {
-        .Circle => {
-            let r = geom_max(hw, hh)
-            geom_max(0.0, dist_pt_to_aabb(px, py, min_x, min_y, max_x, max_y) - r)
+pub fn dist_aabb_to_pad_copper(min_x: f64, min_y: f64, max_x: f64, max_y: f64, p: Pad) -> f64 {
+    if p.shape == .Custom {
+        let (q0, q1, q2, q3) = aabb_to_pad_local_quad(min_x, min_y, max_x, max_y, p)
+        match p.custom {
+            .Some(cp) => dist_quad_to_custom_copper_local(q0, q1, q2, q3, p.w * 0.5, p.h * 0.5, cp)
+            .None => dist_quad_to_local_aabb(q0, q1, q2, q3, -p.w * 0.5, -p.h * 0.5, p.w * 0.5, p.h * 0.5)
         }
-        .Oval => {
-            if hw >= hh {
-                let half_span = hw - hh
-                geom_max(0.0, dist_seg_to_aabb(px - half_span, py, px + half_span, py, min_x, min_y, max_x, max_y) - hh)
-            } else {
-                let half_span = hh - hw
-                geom_max(0.0, dist_seg_to_aabb(px, py - half_span, px, py + half_span, min_x, min_y, max_x, max_y) - hw)
-            }
-        }
-        .RoundRect => {
-            let r = geom_min(pw, ph) * 0.25
-            let ihw = geom_max(0.0, hw - r)
-            let ihh = geom_max(0.0, hh - r)
-            geom_max(0.0, dist_aabb_to_aabb(min_x, min_y, max_x, max_y, px - ihw, py - ihh, px + ihw, py + ihh) - r)
-        }
-        .Rect => {
-            dist_aabb_to_aabb(min_x, min_y, max_x, max_y, px - hw, py - hh, px + hw, py + hh)
-        }
+    } else {
+        dist_aabb_to_pad(min_x, min_y, max_x, max_y, p)
     }
 }
 
 pub fn dist_aabb_to_pad(min_x: f64, min_y: f64, max_x: f64, max_y: f64, p: Pad) -> f64 {
-    dist_aabb_to_pad_geom(min_x, min_y, max_x, max_y, p.x, p.y, p.w, p.h, p.shape)
+    let hw = p.w * 0.5
+    let hh = p.h * 0.5
+    let q = pad_rot_quadrant(p.rot_deg)
+    match p.shape {
+        .Circle => {
+            let r = geom_max(hw, hh)
+            geom_max(0.0, dist_pt_to_aabb(p.x, p.y, min_x, min_y, max_x, max_y) - r)
+        }
+        .Oval => {
+            if q >= 0 {
+                let ehw = if q == 1 || q == 3 { hh } else { hw }
+                let ehh = if q == 1 || q == 3 { hw } else { hh }
+                if ehw >= ehh {
+                    let half_span = ehw - ehh
+                    geom_max(0.0, dist_seg_to_aabb(p.x - half_span, p.y, p.x + half_span, p.y, min_x, min_y, max_x, max_y) - ehh)
+                } else {
+                    let half_span = ehh - ehw
+                    geom_max(0.0, dist_seg_to_aabb(p.x, p.y - half_span, p.x, p.y + half_span, min_x, min_y, max_x, max_y) - ehw)
+                }
+            } else {
+                dist_aabb_to_capsule(min_x, min_y, max_x, max_y, rotated_capsule(p.x, p.y, p.w, p.h, p.rot_deg))
+            }
+        }
+        .RoundRect => {
+            let r = geom_min(p.w, p.h) * geom_clamp(p.roundrect_rratio, 0.0, 0.5)
+            if q >= 0 {
+                let ehw = if q == 1 || q == 3 { hh } else { hw }
+                let ehh = if q == 1 || q == 3 { hw } else { hh }
+                let ihw = geom_max(0.0, ehw - r)
+                let ihh = geom_max(0.0, ehh - r)
+                geom_max(0.0, dist_aabb_to_aabb(min_x, min_y, max_x, max_y, p.x - ihw, p.y - ihh, p.x + ihw, p.y + ihh) - r)
+            } else {
+                let (q0, q1, q2, q3) = aabb_to_pad_local_quad(min_x, min_y, max_x, max_y, p)
+                let ihw = geom_max(0.0, hw - r)
+                let ihh = geom_max(0.0, hh - r)
+                geom_max(0.0, dist_quad_to_local_aabb(q0, q1, q2, q3, -ihw, -ihh, ihw, ihh) - r)
+            }
+        }
+        .Trapezoid => {
+            let (q0, q1, q2, q3) = aabb_to_pad_local_quad(min_x, min_y, max_x, max_y, p)
+            let (c0, c1, c2, c3) = trapezoid_local_corners(p.w, p.h, p.rect_delta_x, p.rect_delta_y)
+            dist_convex_quad_to_convex_quad(q0, q1, q2, q3, c0, c1, c2, c3)
+        }
+        .Custom => {
+            let (q0, q1, q2, q3) = aabb_to_pad_local_quad(min_x, min_y, max_x, max_y, p)
+            match p.custom {
+                .Some(cp) => {
+                    let d_cu = dist_quad_to_custom_copper_local(q0, q1, q2, q3, hw, hh, cp)
+                    if cp.clearance == .ConvexHull && cp.hull_pts.len() >= 3 {
+                        geom_min(dist_quad_to_polygon(q0, q1, q2, q3, cp.hull_pts, true), d_cu)
+                    } else {
+                        d_cu
+                    }
+                }
+                .None => dist_quad_to_local_aabb(q0, q1, q2, q3, -hw, -hh, hw, hh)
+            }
+        }
+        .Rect => {
+            if q >= 0 {
+                let ehw = if q == 1 || q == 3 { hh } else { hw }
+                let ehh = if q == 1 || q == 3 { hw } else { hh }
+                dist_aabb_to_aabb(min_x, min_y, max_x, max_y, p.x - ehw, p.y - ehh, p.x + ehw, p.y + ehh)
+            } else {
+                let (q0, q1, q2, q3) = aabb_to_pad_local_quad(min_x, min_y, max_x, max_y, p)
+                dist_quad_to_local_aabb(q0, q1, q2, q3, -hw, -hh, hw, hh)
+            }
+        }
+    }
+}
+
+pub fn dist_seg_to_pad_copper(ax: f64, ay: f64, bx: f64, by: f64, p: Pad) -> f64 {
+    if p.shape == .Custom {
+        let (lax, lay) = world_to_pad_local(ax, ay, p.x, p.y, p.rot_deg)
+        let (lbx, lby) = world_to_pad_local(bx, by, p.x, p.y, p.rot_deg)
+        match p.custom {
+            .Some(cp) => dist_seg_to_custom_copper_local(lax, lay, lbx, lby, p.w * 0.5, p.h * 0.5, cp)
+            .None => dist_seg_to_aabb(lax, lay, lbx, lby, -p.w * 0.5, -p.h * 0.5, p.w * 0.5, p.h * 0.5)
+        }
+    } else {
+        dist_seg_to_pad(ax, ay, bx, by, p)
+    }
 }
 
 pub fn dist_seg_to_pad(ax: f64, ay: f64, bx: f64, by: f64, p: Pad) -> f64 {
@@ -206,28 +965,110 @@ pub fn dist_seg_to_pad(ax: f64, ay: f64, bx: f64, by: f64, p: Pad) -> f64 {
             geom_max(0.0, dist_pt_to_seg(p.x, p.y, ax, ay, bx, by) - r)
         }
         .Oval => {
+            let (lax, lay) = world_to_pad_local(ax, ay, p.x, p.y, p.rot_deg)
+            let (lbx, lby) = world_to_pad_local(bx, by, p.x, p.y, p.rot_deg)
             if hw >= hh {
                 let half_span = hw - hh
-                geom_max(0.0, dist_seg_to_seg(ax, ay, bx, by, p.x - half_span, p.y, p.x + half_span, p.y) - hh)
+                geom_max(0.0, dist_seg_to_seg(lax, lay, lbx, lby, -half_span, 0.0, half_span, 0.0) - hh)
             } else {
                 let half_span = hh - hw
-                geom_max(0.0, dist_seg_to_seg(ax, ay, bx, by, p.x, p.y - half_span, p.x, p.y + half_span) - hw)
+                geom_max(0.0, dist_seg_to_seg(lax, lay, lbx, lby, 0.0, -half_span, 0.0, half_span) - hw)
             }
         }
         .RoundRect => {
-            let r = geom_min(p.w, p.h) * 0.25
+            let (lax, lay) = world_to_pad_local(ax, ay, p.x, p.y, p.rot_deg)
+            let (lbx, lby) = world_to_pad_local(bx, by, p.x, p.y, p.rot_deg)
+            let r = geom_min(p.w, p.h) * geom_clamp(p.roundrect_rratio, 0.0, 0.5)
             let ihw = geom_max(0.0, hw - r)
             let ihh = geom_max(0.0, hh - r)
-            geom_max(0.0, dist_seg_to_aabb(ax, ay, bx, by, p.x - ihw, p.y - ihh, p.x + ihw, p.y + ihh) - r)
+            geom_max(0.0, dist_seg_to_aabb(lax, lay, lbx, lby, -ihw, -ihh, ihw, ihh) - r)
+        }
+        .Trapezoid => {
+            let (lax, lay) = world_to_pad_local(ax, ay, p.x, p.y, p.rot_deg)
+            let (lbx, lby) = world_to_pad_local(bx, by, p.x, p.y, p.rot_deg)
+            let (c0, c1, c2, c3) = trapezoid_local_corners(p.w, p.h, p.rect_delta_x, p.rect_delta_y)
+            dist_seg_to_convex_quad(lax, lay, lbx, lby, c0, c1, c2, c3)
+        }
+        .Custom => {
+            let (lax, lay) = world_to_pad_local(ax, ay, p.x, p.y, p.rot_deg)
+            let (lbx, lby) = world_to_pad_local(bx, by, p.x, p.y, p.rot_deg)
+            match p.custom {
+                .Some(cp) => {
+                    let d_cu = dist_seg_to_custom_copper_local(lax, lay, lbx, lby, hw, hh, cp)
+                    if cp.clearance == .ConvexHull && cp.hull_pts.len() >= 3 {
+                        geom_min(dist_seg_to_polygon(lax, lay, lbx, lby, cp.hull_pts), d_cu)
+                    } else {
+                        d_cu
+                    }
+                }
+                .None => dist_seg_to_aabb(lax, lay, lbx, lby, -hw, -hh, hw, hh)
+            }
         }
         .Rect => {
-            dist_seg_to_aabb(ax, ay, bx, by, p.x - hw, p.y - hh, p.x + hw, p.y + hh)
+            let (lax, lay) = world_to_pad_local(ax, ay, p.x, p.y, p.rot_deg)
+            let (lbx, lby) = world_to_pad_local(bx, by, p.x, p.y, p.rot_deg)
+            dist_seg_to_aabb(lax, lay, lbx, lby, -hw, -hh, hw, hh)
         }
     }
 }
 
+@derive(Copy, Show)
+pub struct DrillCapsule {
+    pub ax: f64
+    pub ay: f64
+    pub bx: f64
+    pub by: f64
+    pub r: f64
+}
+
+pub fn pad_has_drill(p: Pad) -> bool {
+    p.is_thru
+        && p.drill_w.is_finite()
+        && p.drill_h.is_finite()
+        && p.drill_offset_x.is_finite()
+        && p.drill_offset_y.is_finite()
+        && p.rot_deg.is_finite()
+        && p.drill_w > 0.0
+        && p.drill_h > 0.0
+}
+
+pub fn npth_capsule(h: NpthHole) -> DrillCapsule {
+    let (cx, cy) = h.drill_center()
+    rotated_capsule(cx, cy, h.drill_w, h.drill_h, h.rot_deg)
+}
+
+pub fn pad_drill_capsule(p: Pad) -> DrillCapsule {
+    let (cx, cy) = p.drill_center()
+    rotated_capsule(cx, cy, p.drill_w, p.drill_h, p.rot_deg)
+}
+
+pub fn capsule_bounds(c: DrillCapsule) -> Bounds {
+    Bounds {
+        min_x: geom_min(c.ax, c.bx) - c.r
+        min_y: geom_min(c.ay, c.by) - c.r
+        max_x: geom_max(c.ax, c.bx) + c.r
+        max_y: geom_max(c.ay, c.by) + c.r
+    }
+}
+
+pub fn dist_pt_to_capsule(px: f64, py: f64, c: DrillCapsule) -> f64 {
+    geom_max(0.0, dist_pt_to_seg(px, py, c.ax, c.ay, c.bx, c.by) - c.r)
+}
+
+pub fn dist_seg_to_capsule(ax: f64, ay: f64, bx: f64, by: f64, c: DrillCapsule) -> f64 {
+    geom_max(0.0, dist_seg_to_seg(ax, ay, bx, by, c.ax, c.ay, c.bx, c.by) - c.r)
+}
+
+pub fn dist_aabb_to_capsule(min_x: f64, min_y: f64, max_x: f64, max_y: f64, c: DrillCapsule) -> f64 {
+    geom_max(0.0, dist_seg_to_aabb(c.ax, c.ay, c.bx, c.by, min_x, min_y, max_x, max_y) - c.r)
+}
+
+pub fn dist_capsule_to_pad(c: DrillCapsule, p: Pad) -> f64 {
+    geom_max(0.0, dist_seg_to_pad(c.ax, c.ay, c.bx, c.by, p) - c.r)
+}
+
 pub fn audit_grid_integrity(b: Board, st: RouterState) -> Option<AuditFailure> {
-    let all_mask: u32 = (1u32 << st.layers.to_u32()) - 1
+    let all_mask: u32 = all_layers_mask(st.layers)
     for p in b.pads {
         if p.net_id == 0 || !pad_is_finite(p) { continue }
         let cx = world_to_grid(p.x, st.origin_x, st.pitch, st.cols)
@@ -255,7 +1096,8 @@ pub fn audit_grid_integrity(b: Board, st: RouterState) -> Option<AuditFailure> {
     }
 
     for ko in b.keepouts {
-        if !ko.blocks_tracks || !keepout_is_finite(ko) { continue }
+        if !keepout_is_finite(ko) { continue }
+        if !ko.blocks_tracks && !ko.blocks_vias { continue }
         let x0 = world_to_grid(ko.bounds.min_x, st.origin_x, st.pitch, st.cols)
         let x1 = world_to_grid(ko.bounds.max_x, st.origin_x, st.pitch, st.cols)
         let y0 = world_to_grid(ko.bounds.min_y, st.origin_y, st.pitch, st.rows)
@@ -267,16 +1109,27 @@ pub fn audit_grid_integrity(b: Board, st: RouterState) -> Option<AuditFailure> {
                 let wx = st.cell_world_x(x)
                 if wx < ko.bounds.min_x || wx > ko.bounds.max_x { continue }
                 if point_in_polygon(ko.pts, wx, wy) {
-                    for l in 0..st.layers {
-                        if (ko.layer_mask & (1u32 << l.to_u32())) != 0 {
-                            let idx = cell_idx(st.cols, st.rows, l, x, y)
-                            if st.pad_net[idx] == 0 && st.blocked[idx] == 0 {
-                                return .Some(AuditFailure {
-                                    op: "verify_grid_integrity"
-                                    kind: "grid_keepout_unblocked"
-                                    message: "keepout polygon cell ($x,$y,l=$l) is not blocked"
-                                })
+                    if ko.blocks_tracks {
+                        for l in 0..st.layers {
+                            if (ko.layer_mask & (1u32 << l.to_u32())) != 0 {
+                                let idx = cell_idx(st.cols, st.rows, l, x, y)
+                                if st.pad_net[idx] == 0 && st.blocked[idx] == 0 {
+                                    return .Some(AuditFailure {
+                                        op: "verify_grid_integrity"
+                                        kind: "grid_keepout_unblocked"
+                                        message: "keepout polygon cell ($x,$y,l=$l) is not blocked"
+                                    })
+                                }
                             }
+                        }
+                    }
+                    if ko.blocks_vias {
+                        if st.via_blocked[y * st.cols + x] == 0 {
+                            return .Some(AuditFailure {
+                                op: "verify_grid_integrity"
+                                kind: "grid_via_keepout_unblocked"
+                                message: "via keepout polygon cell ($x,$y) is not via_blocked"
+                            })
                         }
                     }
                 }
@@ -414,17 +1267,17 @@ pub fn audit_committed_routes(st: RouterState, require_all_done: bool) -> Option
                         })
                     }
                     // Through-via barrel must not collide with any foreign net or obstacle on inner layers
+                    if st.via_blocked[a.y * st.cols + a.x] != 0 {
+                        return .Some(AuditFailure {
+                            op: "verify_routed_board"
+                            kind: "via_barrel_collision"
+                            message: "via at (${a.x},${a.y}) hits via_blocked obstacle"
+                        })
+                    }
                     if st.layers > 2 {
                         for l in 0..st.layers {
                             if l != a.layer && l != b.layer {
                                 let vidx = cell_idx(st.cols, st.rows, l, a.x, a.y)
-                                if st.blocked[vidx] != 0 {
-                                    return .Some(AuditFailure {
-                                        op: "verify_routed_board"
-                                        kind: "via_barrel_collision"
-                                        message: "via barrel at (${a.x},${a.y},l=$l) hits keepout"
-                                    })
-                                }
                                 let pn = st.pad_net[vidx]
                                 if pn != 0 && pn != conn.net_id {
                                     return .Some(AuditFailure {
@@ -509,20 +1362,21 @@ pub fn audit_routed_board(st: RouterState) -> Option<AuditFailure> {
 
 @derive(Copy)
 struct CopperSeg {
-    // Always stored with x1 <= x2 so min_x == x1 and max_x == x2 (48 bytes, fits <= 64B Copy limit)
+    // Always stored with x1 <= x2 so min_x == x1 and max_x == x2 (56 bytes, fits <= 64B Copy limit)
     x1: f64
     y1: f64
     x2: f64
     y2: f64
+    width: f64
     layer: u64
     net_id: u64
 }
 
-fn make_copper_seg(ax: f64, ay: f64, bx: f64, by: f64, layer: u64, net_id: u64) -> CopperSeg {
+fn make_copper_seg(ax: f64, ay: f64, bx: f64, by: f64, width: f64, layer: u64, net_id: u64) -> CopperSeg {
     if ax <= bx {
-        CopperSeg { x1: ax, y1: ay, x2: bx, y2: by, layer, net_id }
+        CopperSeg { x1: ax, y1: ay, x2: bx, y2: by, width, layer, net_id }
     } else {
-        CopperSeg { x1: bx, y1: by, x2: ax, y2: ay, layer, net_id }
+        CopperSeg { x1: bx, y1: by, x2: ax, y2: ay, width, layer, net_id }
     }
 }
 
@@ -530,6 +1384,8 @@ fn make_copper_seg(ax: f64, ay: f64, bx: f64, by: f64, layer: u64, net_id: u64) 
 struct CopperVia {
     x: f64
     y: f64
+    size: f64
+    drill: f64
     net_id: u64
 }
 
@@ -574,6 +1430,7 @@ fn materialize_copper(st: RouterState) -> (Vec<CopperSeg>, Vec<CopperVia>) {
     for r in st.routes {
         let n = r.cells.len()
         if n < 2 { continue }
+        let nc = st.net_class(r.net_id)
         let seg_start = idx_to_cell(st.cols, st.rows, r.cells[0])
         let prev = seg_start
         let cur_dx: i64 = 0
@@ -587,12 +1444,14 @@ fn materialize_copper(st: RouterState) -> (Vec<CopperSeg>, Vec<CopperVia>) {
                     let y1 = st.cell_world_y(seg_start.y)
                     let x2 = st.cell_world_x(prev.x)
                     let y2 = st.cell_world_y(prev.y)
-                    segs.push(make_copper_seg(x1, y1, x2, y2, seg_start.layer, r.net_id))
+                    segs.push(make_copper_seg(x1, y1, x2, y2, nc.track_width, seg_start.layer, r.net_id))
                     in_seg = false
                 }
                 vias.push(CopperVia {
                     x: st.cell_world_x(prev.x)
                     y: st.cell_world_y(prev.y)
+                    size: nc.via_diameter
+                    drill: nc.via_drill
                     net_id: r.net_id
                 })
                 seg_start = cur
@@ -610,7 +1469,7 @@ fn materialize_copper(st: RouterState) -> (Vec<CopperSeg>, Vec<CopperVia>) {
                     let y1 = st.cell_world_y(seg_start.y)
                     let x2 = st.cell_world_x(prev.x)
                     let y2 = st.cell_world_y(prev.y)
-                    segs.push(make_copper_seg(x1, y1, x2, y2, seg_start.layer, r.net_id))
+                    segs.push(make_copper_seg(x1, y1, x2, y2, nc.track_width, seg_start.layer, r.net_id))
                     seg_start = prev
                     cur_dx = dx
                     cur_dy = dy
@@ -623,7 +1482,7 @@ fn materialize_copper(st: RouterState) -> (Vec<CopperSeg>, Vec<CopperVia>) {
             let y1 = st.cell_world_y(seg_start.y)
             let x2 = st.cell_world_x(prev.x)
             let y2 = st.cell_world_y(prev.y)
-            segs.push(make_copper_seg(x1, y1, x2, y2, seg_start.layer, r.net_id))
+            segs.push(make_copper_seg(x1, y1, x2, y2, nc.track_width, seg_start.layer, r.net_id))
         }
     }
     segs.sort_by { a, b =>
@@ -694,21 +1553,93 @@ fn build_pour_y_buckets(pours: Vec<PourRect>, layers: u64) -> PourBucketIndex {
     PourBucketIndex { min_y, bin_h, num_bins, layers, buckets: move buckets }
 }
 
+priv fn zone_clearance(st: RouterState, zone_idx: u32) -> f64 {
+    if zone_idx.to_u64() < st.pour.zones.len() { st.pour.zones[zone_idx.to_u64()].clearance } else { 0.0 }
+}
+
 /// Independent physical copper DRC: verifies continuous 2D Euclidean clearance between
 /// every pair of different-net copper primitives (tracks, through-vias, and Board pads)
 /// without trusting router occupancy tables.
 pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> Option<AuditFailure> {
-    let all_mask: u32 = (1u32 << st.layers.to_u32()) - 1
+    let all_mask: u32 = all_layers_mask(st.layers)
     let (segs, vias) = materialize_copper(st)
     let nsegs = segs.len()
     let nvias = vias.len()
     let npads = b.pads.len()
 
     let clr = if min_clearance_mm > 0.0 { min_clearance_mm } else { 0.0 }
+    let hole_clr = if b.rules.min_hole_clearance > 0.0 { b.rules.min_hole_clearance } else { 0.0 }
+    let h2h_clr = if b.rules.min_hole_to_hole > 0.0 { b.rules.min_hole_to_hole } else { 0.0 }
     let eps = 1e-6
 
+    // 0. Board-level constraint floor checks on routed copper
+    let max_tr: f64 = TRACE_RADIUS_MM
+    for i in 0..nsegs {
+        let s = segs[i]
+        if s.width + eps < b.rules.min_track_width {
+            return .Some(AuditFailure {
+                op: "verify_physical_drc"
+                kind: "phys_min_track_width"
+                message: "L${s.layer} track of net ${s.net_id} width=${fmt_mm3(s.width)}mm < min_track_width=${fmt_mm3(b.rules.min_track_width)}mm"
+            })
+        }
+        let r = s.width * 0.5
+        if r > max_tr { max_tr = r }
+    }
+    let max_vr: f64 = VIA_RADIUS_MM
+    let max_vd: f64 = 0.30
+    for i in 0..nvias {
+        let v = vias[i]
+        if v.size + eps < b.rules.min_via_diameter {
+            return .Some(AuditFailure {
+                op: "verify_physical_drc"
+                kind: "phys_min_via_diameter"
+                message: "via of net ${v.net_id} diameter=${fmt_mm3(v.size)}mm < min_via_diameter=${fmt_mm3(b.rules.min_via_diameter)}mm"
+            })
+        }
+        if v.drill + eps < b.rules.min_through_hole_diameter {
+            return .Some(AuditFailure {
+                op: "verify_physical_drc"
+                kind: "phys_min_through_hole_diameter"
+                message: "via of net ${v.net_id} drill=${fmt_mm3(v.drill)}mm < min_through_hole_diameter=${fmt_mm3(b.rules.min_through_hole_diameter)}mm"
+            })
+        }
+        let annular = (v.size - v.drill) * 0.5
+        if annular + eps < b.rules.min_via_annular_width {
+            return .Some(AuditFailure {
+                op: "verify_physical_drc"
+                kind: "phys_min_via_annular_width"
+                message: "via of net ${v.net_id} annular=${fmt_mm3(annular)}mm < min_via_annular_width=${fmt_mm3(b.rules.min_via_annular_width)}mm"
+            })
+        }
+        let r = v.size * 0.5
+        if r > max_vr { max_vr = r }
+        if v.drill > max_vd { max_vd = v.drill }
+    }
+
+    // Compute upper bound on pairwise clearance for sweep-line pruning
+    let max_clr = geom_max(geom_max(clr, hole_clr), geom_max(b.rules.min_clearance, b.rules.default_net_class.clearance))
+    for k in b.rules.net_classes.keys_view() {
+        let nc_c = b.rules.net_class(k).clearance
+        if nc_c > max_clr { max_clr = nc_c }
+    }
+    for pi in 0..npads {
+        if b.pads[pi].clearance_override is .Some(cov) && cov > max_clr {
+            max_clr = cov
+        }
+    }
+    for h in b.npth_holes {
+        if h.clearance_override is .Some(cov) && cov > max_clr {
+            max_clr = cov
+        }
+    }
+    let max_pour_clr = max_clr
+    for z in st.pour.zones {
+        if z.clearance > max_pour_clr { max_pour_clr = z.clearance }
+    }
+
     // 1. Track vs Track (same layer, X-sweep)
-    let tt_margin = 2.0 * TRACE_RADIUS_MM + clr + eps
+    let tt_margin = 2.0 * max_tr + max_clr + eps
     for i in 0..nsegs {
         let a = segs[i]
         let x_limit = a.x2 + tt_margin
@@ -719,7 +1650,8 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
             if c.x1 > x_limit { break }
             if a.layer != c.layer || a.net_id == c.net_id { continue }
             if geom_max(c.y1, c.y2) < amin_y || geom_min(c.y1, c.y2) > amax_y { continue }
-            let gap = dist_seg_to_seg(a.x1, a.y1, a.x2, a.y2, c.x1, c.y1, c.x2, c.y2) - 2.0 * TRACE_RADIUS_MM
+            let req = geom_max(clr, b.rules.pairwise_clearance(a.net_id, c.net_id))
+            let gap = dist_seg_to_seg(a.x1, a.y1, a.x2, a.y2, c.x1, c.y1, c.x2, c.y2) - (a.width + c.width) * 0.5
             if gap <= eps {
                 return .Some(AuditFailure {
                     op: "verify_physical_drc"
@@ -727,27 +1659,42 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                     message: "tracks of net ${a.net_id} and net ${c.net_id} overlap on L${a.layer} (gap=${fmt_mm3(gap)}mm)"
                 })
             }
-            if gap + eps < clr {
+            if gap + eps < req {
                 return .Some(AuditFailure {
                     op: "verify_physical_drc"
                     kind: "phys_track_clearance"
-                    message: "tracks of net ${a.net_id} and net ${c.net_id} on L${a.layer} have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(clr)}mm"
+                    message: "tracks of net ${a.net_id} and net ${c.net_id} on L${a.layer} have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(req)}mm"
                 })
             }
         }
     }
 
-    // 2. Via vs Via (all-layer through-vias, X-sweep)
-    let vv_margin = 2.0 * VIA_RADIUS_MM + clr + eps
+    // 2. Via vs Via (all-layer through-vias, X-sweep + min_hole_to_hole + min_hole_clearance)
+    let vv_margin = geom_max(
+        geom_max(2.0 * max_vr + max_clr, max_vd + h2h_clr),
+        max_vr + max_vd * 0.5 + hole_clr,
+    ) + eps
     for i in 0..nvias {
         let a = vias[i]
         let x_limit = a.x + vv_margin
         for j in (i + 1)..nvias {
             let c = vias[j]
             if c.x > x_limit { break }
-            if a.net_id == c.net_id { continue }
             if geom_abs(c.y - a.y) > vv_margin { continue }
-            let gap = std.f64.hypot(a.x - c.x, a.y - c.y) - 2.0 * VIA_RADIUS_MM
+            let dist = std.f64.hypot(a.x - c.x, a.y - c.y)
+            if h2h_clr > 0.0 && dist > eps {
+                let hole_gap = dist - (a.drill + c.drill) * 0.5
+                if hole_gap + eps < h2h_clr {
+                    return .Some(AuditFailure {
+                        op: "verify_physical_drc"
+                        kind: "phys_min_hole_to_hole"
+                        message: "via drills of net ${a.net_id} and net ${c.net_id} have gap=${fmt_mm3(hole_gap)}mm < min_hole_to_hole=${fmt_mm3(h2h_clr)}mm"
+                    })
+                }
+            }
+            if a.net_id == c.net_id { continue }
+            let req = geom_max(clr, b.rules.pairwise_clearance(a.net_id, c.net_id))
+            let gap = dist - (a.size + c.size) * 0.5
             if gap <= eps {
                 return .Some(AuditFailure {
                     op: "verify_physical_drc"
@@ -755,18 +1702,28 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                     message: "vias of net ${a.net_id} and net ${c.net_id} overlap at (${fmt_mm3(a.x)},${fmt_mm3(a.y)}) (gap=${fmt_mm3(gap)}mm)"
                 })
             }
-            if gap + eps < clr {
+            if gap + eps < req {
                 return .Some(AuditFailure {
                     op: "verify_physical_drc"
                     kind: "phys_via_clearance"
-                    message: "vias of net ${a.net_id} and net ${c.net_id} have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(clr)}mm"
+                    message: "vias of net ${a.net_id} and net ${c.net_id} have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(req)}mm"
                 })
+            }
+            if hole_clr > 0.0 {
+                let hgap = geom_min(dist - (a.drill + c.size) * 0.5, dist - (c.drill + a.size) * 0.5)
+                if hgap + eps < hole_clr {
+                    return .Some(AuditFailure {
+                        op: "verify_physical_drc"
+                        kind: "phys_hole_clearance"
+                        message: "via drill of net ${a.net_id} and via of net ${c.net_id} have hole gap=${fmt_mm3(hgap)}mm < min_hole_clearance=${fmt_mm3(hole_clr)}mm"
+                    })
+                }
             }
         }
     }
 
-    // 3. Via vs Track (through-via spans all copper layers)
-    let vt_margin = VIA_RADIUS_MM + TRACE_RADIUS_MM + clr + eps
+    // 3. Via vs Track (through-via spans all copper layers, copper + via drill min_hole_clearance)
+    let vt_margin = geom_max(max_vr, max_vd * 0.5) + max_tr + max_clr + eps
     for i in 0..nsegs {
         let s = segs[i]
         let lo_x = s.x1 - vt_margin
@@ -779,7 +1736,9 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
             if v.x > hi_x { break }
             if v.net_id == s.net_id { continue }
             if v.y < lo_y || v.y > hi_y { continue }
-            let gap = dist_pt_to_seg(v.x, v.y, s.x1, s.y1, s.x2, s.y2) - VIA_RADIUS_MM - TRACE_RADIUS_MM
+            let req = geom_max(clr, b.rules.pairwise_clearance(v.net_id, s.net_id))
+            let dist = dist_pt_to_seg(v.x, v.y, s.x1, s.y1, s.x2, s.y2)
+            let gap = dist - (v.size + s.width) * 0.5
             if gap <= eps {
                 return .Some(AuditFailure {
                     op: "verify_physical_drc"
@@ -787,33 +1746,48 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                     message: "via of net ${v.net_id} overlaps L${s.layer} track of net ${s.net_id} at (${fmt_mm3(v.x)},${fmt_mm3(v.y)}) (gap=${fmt_mm3(gap)}mm)"
                 })
             }
-            if gap + eps < clr {
+            if gap + eps < req {
                 return .Some(AuditFailure {
                     op: "verify_physical_drc"
                     kind: "phys_via_track_clearance"
-                    message: "via of net ${v.net_id} and L${s.layer} track of net ${s.net_id} have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(clr)}mm"
+                    message: "via of net ${v.net_id} and L${s.layer} track of net ${s.net_id} have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(req)}mm"
                 })
+            }
+            if hole_clr > 0.0 {
+                let hgap = dist - (v.drill + s.width) * 0.5
+                if hgap + eps < hole_clr {
+                    return .Some(AuditFailure {
+                        op: "verify_physical_drc"
+                        kind: "phys_hole_clearance"
+                        message: "via drill of net ${v.net_id} and L${s.layer} track of net ${s.net_id} have hole gap=${fmt_mm3(hgap)}mm < min_hole_clearance=${fmt_mm3(hole_clr)}mm"
+                    })
+                }
             }
         }
     }
 
-    // 4. Track vs Pad (shared copper layer, including unconnected net_id == 0 pads)
-    let tp_margin = TRACE_RADIUS_MM + clr + eps
+    // 4. Track vs Pad (shared copper layer + pad clearance override + PTH drill min_hole_clearance)
+    let tp_margin = max_tr + max_clr + eps
     for pi in 0..npads {
         let p = b.pads[pi]
         if !pad_is_finite(p) { continue }
         let pmask = if p.is_thru { all_mask } else { p.layer_mask & all_mask }
         if pmask == 0 { continue }
-        let rpad = geom_max(p.w, p.h) * 0.5 + tp_margin
-        let hi_x = p.x + rpad
+        let pad_ov = p.clearance_override ?? 0.0
+        let pb = pad_bounds(p)
+        let lo_x = pb.min_x - tp_margin
+        let hi_x = pb.max_x + tp_margin
+        let lo_y = pb.min_y - tp_margin
+        let hi_y = pb.max_y + tp_margin
         for i in 0..nsegs {
             let s = segs[i]
             if s.x1 > hi_x { break }
-            if s.x2 < p.x - rpad { continue }
+            if s.x2 < lo_x { continue }
             if s.net_id == p.net_id { continue }
             if (pmask & (1u32 << s.layer.to_u32())) == 0 { continue }
-            if geom_max(s.y1, s.y2) < p.y - rpad || geom_min(s.y1, s.y2) > p.y + rpad { continue }
-            let gap = dist_seg_to_pad(s.x1, s.y1, s.x2, s.y2, p) - TRACE_RADIUS_MM
+            if geom_max(s.y1, s.y2) < lo_y || geom_min(s.y1, s.y2) > hi_y { continue }
+            let req = geom_max(geom_max(clr, b.rules.pairwise_clearance(s.net_id, p.net_id)), pad_ov)
+            let gap = dist_seg_to_pad(s.x1, s.y1, s.x2, s.y2, p) - s.width * 0.5
             if gap <= eps {
                 return .Some(AuditFailure {
                     op: "verify_physical_drc"
@@ -821,31 +1795,60 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                     message: "L${s.layer} track of net ${s.net_id} overlaps pad ${p.fp_ref}.${p.number} (net ${p.net_id}) (gap=${fmt_mm3(gap)}mm)"
                 })
             }
-            if gap + eps < clr {
+            if gap + eps < req {
                 return .Some(AuditFailure {
                     op: "verify_physical_drc"
                     kind: "phys_track_pad_clearance"
-                    message: "L${s.layer} track of net ${s.net_id} and pad ${p.fp_ref}.${p.number} (net ${p.net_id}) have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(clr)}mm"
+                    message: "L${s.layer} track of net ${s.net_id} and pad ${p.fp_ref}.${p.number} (net ${p.net_id}) have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(req)}mm"
                 })
+            }
+        }
+        // PTH drill wall vs different-net tracks on ALL copper layers
+        if pad_has_drill(p) {
+            let pth_hclr = geom_max(hole_clr, pad_ov)
+            if pth_hclr > 0.0 {
+                let dc = pad_drill_capsule(p)
+                let cb = capsule_bounds(dc)
+                let dm = max_tr + pth_hclr + eps
+                for i in 0..nsegs {
+                    let s = segs[i]
+                    if s.x1 > cb.max_x + dm { break }
+                    if s.x2 < cb.min_x - dm { continue }
+                    if s.net_id == p.net_id { continue }
+                    if geom_max(s.y1, s.y2) < cb.min_y - dm || geom_min(s.y1, s.y2) > cb.max_y + dm { continue }
+                    let hgap = dist_seg_to_capsule(s.x1, s.y1, s.x2, s.y2, dc) - s.width * 0.5
+                    if hgap + eps < pth_hclr {
+                        return .Some(AuditFailure {
+                            op: "verify_physical_drc"
+                            kind: "phys_hole_clearance"
+                            message: "L${s.layer} track of net ${s.net_id} and PTH drill of pad ${p.fp_ref}.${p.number} have gap=${fmt_mm3(hgap)}mm < ${fmt_mm3(pth_hclr)}mm"
+                        })
+                    }
+                }
             }
         }
     }
 
-    // 5. Via vs Pad (through-via spans all copper layers, including net_id == 0 pads)
-    let vp_margin = VIA_RADIUS_MM + clr + eps
+    // 5. Via vs Pad (copper + pad clearance override + via drill min_hole_clearance + PTH drill min_hole_clearance & min_hole_to_hole)
+    let vp_margin = geom_max(max_vr, max_vd * 0.5) + max_clr + eps
     for pi in 0..npads {
         let p = b.pads[pi]
         if !pad_is_finite(p) { continue }
-        let rpad = geom_max(p.w, p.h) * 0.5 + vp_margin
-        let lo_x = p.x - rpad
-        let hi_x = p.x + rpad
+        let pad_ov = p.clearance_override ?? 0.0
+        let pb = pad_bounds(p)
+        let lo_x = pb.min_x - vp_margin
+        let hi_x = pb.max_x + vp_margin
+        let lo_y = pb.min_y - vp_margin
+        let hi_y = pb.max_y + vp_margin
         for j in 0..nvias {
             let v = vias[j]
             if v.x < lo_x { continue }
             if v.x > hi_x { break }
             if v.net_id == p.net_id { continue }
-            if geom_abs(v.y - p.y) > rpad { continue }
-            let gap = dist_pt_to_pad(v.x, v.y, p) - VIA_RADIUS_MM
+            if v.y < lo_y || v.y > hi_y { continue }
+            let req = geom_max(geom_max(clr, b.rules.pairwise_clearance(v.net_id, p.net_id)), pad_ov)
+            let d_pad = dist_pt_to_pad(v.x, v.y, p)
+            let gap = d_pad - v.size * 0.5
             if gap <= eps {
                 return .Some(AuditFailure {
                     op: "verify_physical_drc"
@@ -853,12 +1856,57 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                     message: "via of net ${v.net_id} overlaps pad ${p.fp_ref}.${p.number} (net ${p.net_id}) at (${fmt_mm3(v.x)},${fmt_mm3(v.y)}) (gap=${fmt_mm3(gap)}mm)"
                 })
             }
-            if gap + eps < clr {
+            if gap + eps < req {
                 return .Some(AuditFailure {
                     op: "verify_physical_drc"
                     kind: "phys_via_pad_clearance"
-                    message: "via of net ${v.net_id} and pad ${p.fp_ref}.${p.number} (net ${p.net_id}) have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(clr)}mm"
+                    message: "via of net ${v.net_id} and pad ${p.fp_ref}.${p.number} (net ${p.net_id}) have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(req)}mm"
                 })
+            }
+            let vh_clr = geom_max(hole_clr, pad_ov)
+            if vh_clr > 0.0 {
+                let hgap = d_pad - v.drill * 0.5
+                if hgap + eps < vh_clr {
+                    return .Some(AuditFailure {
+                        op: "verify_physical_drc"
+                        kind: "phys_hole_clearance"
+                        message: "via drill of net ${v.net_id} and pad ${p.fp_ref}.${p.number} have gap=${fmt_mm3(hgap)}mm < ${fmt_mm3(vh_clr)}mm"
+                    })
+                }
+            }
+        }
+        // PTH drill wall vs routed vias (min_hole_to_hole for ALL vias, min_hole_clearance for different-net vias)
+        if pad_has_drill(p) {
+            let dc = pad_drill_capsule(p)
+            let cb = capsule_bounds(dc)
+            let pth_hclr = geom_max(hole_clr, pad_ov)
+            let dm = geom_max(max_vr + pth_hclr, max_vd * 0.5 + h2h_clr) + eps
+            for j in 0..nvias {
+                let v = vias[j]
+                if v.x < cb.min_x - dm { continue }
+                if v.x > cb.max_x + dm { break }
+                if v.y < cb.min_y - dm || v.y > cb.max_y + dm { continue }
+                let d_drill = dist_pt_to_capsule(v.x, v.y, dc)
+                if h2h_clr > 0.0 {
+                    let h2h_gap = d_drill - v.drill * 0.5
+                    if h2h_gap + eps < h2h_clr {
+                        return .Some(AuditFailure {
+                            op: "verify_physical_drc"
+                            kind: "phys_min_hole_to_hole"
+                            message: "via drill of net ${v.net_id} and PTH drill of pad ${p.fp_ref}.${p.number} have gap=${fmt_mm3(h2h_gap)}mm < min_hole_to_hole=${fmt_mm3(h2h_clr)}mm"
+                        })
+                    }
+                }
+                if v.net_id != p.net_id && pth_hclr > 0.0 {
+                    let hgap = d_drill - v.size * 0.5
+                    if hgap + eps < pth_hclr {
+                        return .Some(AuditFailure {
+                            op: "verify_physical_drc"
+                            kind: "phys_hole_clearance"
+                            message: "via of net ${v.net_id} and PTH drill of pad ${p.fp_ref}.${p.number} have gap=${fmt_mm3(hgap)}mm < ${fmt_mm3(pth_hclr)}mm"
+                        })
+                    }
+                }
             }
         }
     }
@@ -866,11 +1914,12 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
     // 6. Pour vs Pour (same layer, different net, Y-bucket + X-sweep)
     let npours = st.pour_rects.len()
     let pour_idx = build_pour_y_buckets(st.pour_rects, st.layers)
-    let pp_margin = clr + eps
+    let pp_margin = max_pour_clr + eps
     for i in 0..npours {
         let a = st.pour_rects[i]
         let al = a.layer.to_u64()
         if al >= pour_idx.layers || pour_idx.num_bins == 0 { continue }
+        let za_clr = zone_clearance(st, a.zone_idx)
         let x_limit = a.max_x + pp_margin
         let lo_y = a.min_y - pp_margin
         let hi_y = a.max_y + pp_margin
@@ -884,6 +1933,8 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                 if c.min_x > x_limit { break }
                 if a.net_id == c.net_id { continue }
                 if c.max_y < lo_y || c.min_y > hi_y { continue }
+                let zc_clr = zone_clearance(st, c.zone_idx)
+                let req = geom_max(geom_max(clr, geom_max(za_clr, zc_clr)), b.rules.pairwise_clearance(a.net_id, c.net_id))
                 let gap = dist_aabb_to_aabb(a.min_x, a.min_y, a.max_x, a.max_y, c.min_x, c.min_y, c.max_x, c.max_y)
                 if gap <= eps {
                     return .Some(AuditFailure {
@@ -892,11 +1943,11 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                         message: "copper pours of net ${a.net_id} and net ${c.net_id} overlap on L${a.layer} (gap=${fmt_mm3(gap)}mm)"
                     })
                 }
-                if gap + eps < clr {
+                if gap + eps < req {
                     return .Some(AuditFailure {
                         op: "verify_physical_drc"
                         kind: "phys_pour_clearance"
-                        message: "copper pours of net ${a.net_id} and net ${c.net_id} on L${a.layer} have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(clr)}mm"
+                        message: "copper pours of net ${a.net_id} and net ${c.net_id} on L${a.layer} have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(req)}mm"
                     })
                 }
             }
@@ -904,7 +1955,7 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
     }
 
     // 7. Pour vs Track (same layer, different net, Y-bucket + X-sweep)
-    let pt_margin = TRACE_RADIUS_MM + clr + eps
+    let pt_margin = max_tr + max_pour_clr + eps
     if npours > 0 && pour_idx.num_bins > 0 {
         for i in 0..nsegs {
             let s = segs[i]
@@ -923,7 +1974,9 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                     if r.max_x < lo_x { continue }
                     if r.net_id == s.net_id { continue }
                     if r.max_y < lo_y || r.min_y > hi_y { continue }
-                    let gap = dist_seg_to_aabb(s.x1, s.y1, s.x2, s.y2, r.min_x, r.min_y, r.max_x, r.max_y) - TRACE_RADIUS_MM
+                    let zr_clr = zone_clearance(st, r.zone_idx)
+                    let req = geom_max(geom_max(clr, zr_clr), b.rules.pairwise_clearance(r.net_id, s.net_id))
+                    let gap = dist_seg_to_aabb(s.x1, s.y1, s.x2, s.y2, r.min_x, r.min_y, r.max_x, r.max_y) - s.width * 0.5
                     if gap <= eps {
                         return .Some(AuditFailure {
                             op: "verify_physical_drc"
@@ -931,11 +1984,11 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                             message: "L${s.layer} track of net ${s.net_id} overlaps copper pour of net ${r.net_id} (gap=${fmt_mm3(gap)}mm)"
                         })
                     }
-                    if gap + eps < clr {
+                    if gap + eps < req {
                         return .Some(AuditFailure {
                             op: "verify_physical_drc"
                             kind: "phys_pour_track_clearance"
-                            message: "L${s.layer} track of net ${s.net_id} and copper pour of net ${r.net_id} have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(clr)}mm"
+                            message: "L${s.layer} track of net ${s.net_id} and copper pour of net ${r.net_id} have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(req)}mm"
                         })
                     }
                 }
@@ -944,7 +1997,7 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
     }
 
     // 8. Pour vs Via (through-via spans all copper layers, different net)
-    let pv_margin = VIA_RADIUS_MM + clr + eps
+    let pv_margin = max_vr + max_pour_clr + eps
     if npours > 0 && pour_idx.num_bins > 0 {
         for j in 0..nvias {
             let v = vias[j]
@@ -963,7 +2016,10 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                         if r.max_x < lo_x { continue }
                         if v.net_id == r.net_id { continue }
                         if r.max_y < lo_y || r.min_y > hi_y { continue }
-                        let gap = dist_pt_to_aabb(v.x, v.y, r.min_x, r.min_y, r.max_x, r.max_y) - VIA_RADIUS_MM
+                        let zr_clr = zone_clearance(st, r.zone_idx)
+                        let req = geom_max(geom_max(clr, zr_clr), b.rules.pairwise_clearance(r.net_id, v.net_id))
+                        let d_aabb = dist_pt_to_aabb(v.x, v.y, r.min_x, r.min_y, r.max_x, r.max_y)
+                        let gap = d_aabb - v.size * 0.5
                         if gap <= eps {
                             return .Some(AuditFailure {
                                 op: "verify_physical_drc"
@@ -971,11 +2027,18 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                                 message: "via of net ${v.net_id} overlaps L${r.layer} copper pour of net ${r.net_id} (gap=${fmt_mm3(gap)}mm)"
                             })
                         }
-                        if gap + eps < clr {
+                        if gap + eps < req {
                             return .Some(AuditFailure {
                                 op: "verify_physical_drc"
                                 kind: "phys_pour_via_clearance"
-                                message: "via of net ${v.net_id} and L${r.layer} copper pour of net ${r.net_id} have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(clr)}mm"
+                                message: "via of net ${v.net_id} and L${r.layer} copper pour of net ${r.net_id} have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(req)}mm"
+                            })
+                        }
+                        if hole_clr > 0.0 && (d_aabb - v.drill * 0.5) + eps < hole_clr {
+                            return .Some(AuditFailure {
+                                op: "verify_physical_drc"
+                                kind: "phys_pour_hole_clearance"
+                                message: "via drill of net ${v.net_id} and L${r.layer} copper pour of net ${r.net_id} have hole gap=${fmt_mm3(d_aabb - v.drill * 0.5)}mm < ${fmt_mm3(hole_clr)}mm"
                             })
                         }
                     }
@@ -984,19 +2047,20 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
         }
     }
 
-    // 9. Pour vs Pad (shared copper layer, including unconnected net_id == 0 pads)
-    let ppad_margin = clr + eps
+    // 9. Pour vs Pad (shared copper layer + pad clearance override + PTH drill min_hole_clearance)
+    let ppad_margin = max_pour_clr + eps
     if npours > 0 && pour_idx.num_bins > 0 {
         for pi in 0..npads {
             let p = b.pads[pi]
             if !pad_is_finite(p) { continue }
             let pmask = if p.is_thru { all_mask } else { p.layer_mask & all_mask }
             if pmask == 0 { continue }
-            let rpad = geom_max(p.w, p.h) * 0.5 + ppad_margin
-            let lo_x = p.x - rpad
-            let hi_x = p.x + rpad
-            let lo_y = p.y - rpad
-            let hi_y = p.y + rpad
+            let pad_ov = p.clearance_override ?? 0.0
+            let pb = pad_bounds(p)
+            let lo_x = pb.min_x - ppad_margin
+            let hi_x = pb.max_x + ppad_margin
+            let lo_y = pb.min_y - ppad_margin
+            let hi_y = pb.max_y + ppad_margin
             let b0 = pour_y_bin(lo_y, pour_idx.min_y, pour_idx.bin_h, pour_idx.num_bins)
             let b1 = pour_y_bin(hi_y, pour_idx.min_y, pour_idx.bin_h, pour_idx.num_bins)
             for l in 0..pour_idx.layers {
@@ -1009,6 +2073,8 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                         if r.max_x < lo_x { continue }
                         if r.net_id == p.net_id { continue }
                         if r.max_y < lo_y || r.min_y > hi_y { continue }
+                        let zr_clr = zone_clearance(st, r.zone_idx)
+                        let req = geom_max(geom_max(geom_max(clr, zr_clr), b.rules.pairwise_clearance(r.net_id, p.net_id)), pad_ov)
                         let gap = dist_aabb_to_pad(r.min_x, r.min_y, r.max_x, r.max_y, p)
                         if gap <= eps {
                             return .Some(AuditFailure {
@@ -1017,15 +2083,462 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                                 message: "L${r.layer} copper pour of net ${r.net_id} overlaps pad ${p.fp_ref}.${p.number} (net ${p.net_id}) (gap=${fmt_mm3(gap)}mm)"
                             })
                         }
-                        if gap + eps < clr {
+                        if gap + eps < req {
                             return .Some(AuditFailure {
                                 op: "verify_physical_drc"
                                 kind: "phys_pour_pad_clearance"
-                                message: "L${r.layer} copper pour of net ${r.net_id} and pad ${p.fp_ref}.${p.number} (net ${p.net_id}) have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(clr)}mm"
+                                message: "L${r.layer} copper pour of net ${r.net_id} and pad ${p.fp_ref}.${p.number} (net ${p.net_id}) have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(req)}mm"
                             })
                         }
                     }
                 }
+            }
+            if pad_has_drill(p) {
+                let pth_hclr = geom_max(hole_clr, pad_ov)
+                if pth_hclr > 0.0 {
+                    let dc = pad_drill_capsule(p)
+                    let cb = capsule_bounds(dc)
+                    let hlo_x = cb.min_x - pth_hclr - eps
+                    let hhi_x = cb.max_x + pth_hclr + eps
+                    let hlo_y = cb.min_y - pth_hclr - eps
+                    let hhi_y = cb.max_y + pth_hclr + eps
+                    let hb0 = pour_y_bin(hlo_y, pour_idx.min_y, pour_idx.bin_h, pour_idx.num_bins)
+                    let hb1 = pour_y_bin(hhi_y, pour_idx.min_y, pour_idx.bin_h, pour_idx.num_bins)
+                    for l in 0..pour_idx.layers {
+                        let l_off = l * pour_idx.num_bins
+                        for bi in hb0..=hb1 {
+                            for j in pour_idx.buckets[l_off + bi] {
+                                let r = st.pour_rects[j]
+                                if r.min_x > hhi_x { break }
+                                if r.max_x < hlo_x { continue }
+                                if r.net_id == p.net_id { continue }
+                                if r.max_y < hlo_y || r.min_y > hhi_y { continue }
+                                let hgap = dist_aabb_to_capsule(r.min_x, r.min_y, r.max_x, r.max_y, dc)
+                                if hgap + eps < pth_hclr {
+                                    return .Some(AuditFailure {
+                                        op: "verify_physical_drc"
+                                        kind: "phys_pour_hole_clearance"
+                                        message: "L${r.layer} copper pour of net ${r.net_id} and PTH drill of pad ${p.fp_ref}.${p.number} have gap=${fmt_mm3(hgap)}mm < ${fmt_mm3(pth_hclr)}mm"
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 10. Board Outline & Board Cutout containment + Copper-to-Edge Clearance (stroke width = 0)
+    let edge_clr = if b.rules.min_copper_edge_clearance > 0.0 { b.rules.min_copper_edge_clearance } else { 0.0 }
+
+    // 10a. Routed tracks vs outlines, cutouts, and Edge.Cuts centerlines
+    for i in 0..nsegs {
+        let s = segs[i]
+        let sr = s.width * 0.5
+        let smx = (s.x1 + s.x2) * 0.5
+        let smy = (s.y1 + s.y2) * 0.5
+        let c1 = classify_point_vs_board(b, s.x1, s.y1)
+        let c2 = classify_point_vs_board(b, s.x2, s.y2)
+        let c3 = classify_point_vs_board(b, smx, smy)
+        if c1 == 2u8 || c2 == 2u8 || c3 == 2u8 {
+            return .Some(AuditFailure {
+                op: "verify_physical_drc"
+                kind: "phys_cutout_intrusion"
+                message: "L${s.layer} track of net ${s.net_id} enters a Board Cutout"
+            })
+        }
+        if c1 == 1u8 || c2 == 1u8 || c3 == 1u8 {
+            return .Some(AuditFailure {
+                op: "verify_physical_drc"
+                kind: "phys_outside_board"
+                message: "L${s.layer} track of net ${s.net_id} extends outside Board Outline"
+            })
+        }
+        let req_edge = sr + edge_clr
+        let smin_y = geom_min(s.y1, s.y2)
+        let smax_y = geom_max(s.y1, s.y2)
+        for e in b.edge_lines {
+            if !e.x1.is_finite() || !e.y1.is_finite() || !e.x2.is_finite() || !e.y2.is_finite() { continue }
+            let emin_x = geom_min(e.x1, e.x2)
+            let emax_x = geom_max(e.x1, e.x2)
+            if s.x2 < emin_x - req_edge - eps || s.x1 > emax_x + req_edge + eps { continue }
+            let emin_y = geom_min(e.y1, e.y2)
+            let emax_y = geom_max(e.y1, e.y2)
+            if smax_y < emin_y - req_edge - eps || smin_y > emax_y + req_edge + eps { continue }
+            let gap = dist_seg_to_seg(s.x1, s.y1, s.x2, s.y2, e.x1, e.y1, e.x2, e.y2) - sr
+            if gap + eps < edge_clr {
+                return .Some(AuditFailure {
+                    op: "verify_physical_drc"
+                    kind: "phys_edge_clearance"
+                    message: "L${s.layer} track of net ${s.net_id} violates Edge.Cuts clearance (gap=${fmt_mm3(gap)}mm < ${fmt_mm3(edge_clr)}mm)"
+                })
+            }
+        }
+        for c in b.edge_circles {
+            if !c.cx.is_finite() || !c.cy.is_finite() || !c.r.is_finite() || c.r < 0.0 { continue }
+            let margin = c.r + req_edge + eps
+            if s.x2 < c.cx - margin || s.x1 > c.cx + margin || smax_y < c.cy - margin || smin_y > c.cy + margin { continue }
+            let gap = dist_seg_to_edge_circle(s.x1, s.y1, s.x2, s.y2, c) - sr
+            if gap + eps < edge_clr {
+                return .Some(AuditFailure {
+                    op: "verify_physical_drc"
+                    kind: "phys_edge_clearance"
+                    message: "L${s.layer} track of net ${s.net_id} violates circular Edge.Cuts clearance (gap=${fmt_mm3(gap)}mm < ${fmt_mm3(edge_clr)}mm)"
+                })
+            }
+        }
+    }
+
+    // 10b. Routed vias vs outlines, cutouts, and Edge.Cuts centerlines
+    for j in 0..nvias {
+        let v = vias[j]
+        let vr = v.size * 0.5
+        let vc = classify_point_vs_board(b, v.x, v.y)
+        if vc == 2u8 {
+            return .Some(AuditFailure {
+                op: "verify_physical_drc"
+                kind: "phys_cutout_intrusion"
+                message: "via of net ${v.net_id} at (${fmt_mm3(v.x)},${fmt_mm3(v.y)}) is inside a Board Cutout"
+            })
+        }
+        if vc == 1u8 {
+            return .Some(AuditFailure {
+                op: "verify_physical_drc"
+                kind: "phys_outside_board"
+                message: "via of net ${v.net_id} at (${fmt_mm3(v.x)},${fmt_mm3(v.y)}) is outside Board Outline"
+            })
+        }
+        let req_edge = vr + edge_clr
+        for e in b.edge_lines {
+            if !e.x1.is_finite() || !e.y1.is_finite() || !e.x2.is_finite() || !e.y2.is_finite() { continue }
+            let emin_x = geom_min(e.x1, e.x2)
+            let emax_x = geom_max(e.x1, e.x2)
+            if v.x < emin_x - req_edge - eps || v.x > emax_x + req_edge + eps { continue }
+            let emin_y = geom_min(e.y1, e.y2)
+            let emax_y = geom_max(e.y1, e.y2)
+            if v.y < emin_y - req_edge - eps || v.y > emax_y + req_edge + eps { continue }
+            let gap = dist_pt_to_seg(v.x, v.y, e.x1, e.y1, e.x2, e.y2) - vr
+            if gap + eps < edge_clr {
+                return .Some(AuditFailure {
+                    op: "verify_physical_drc"
+                    kind: "phys_edge_clearance"
+                    message: "via of net ${v.net_id} at (${fmt_mm3(v.x)},${fmt_mm3(v.y)}) violates Edge.Cuts clearance (gap=${fmt_mm3(gap)}mm < ${fmt_mm3(edge_clr)}mm)"
+                })
+            }
+        }
+        for c in b.edge_circles {
+            if !c.cx.is_finite() || !c.cy.is_finite() || !c.r.is_finite() || c.r < 0.0 { continue }
+            let margin = c.r + req_edge + eps
+            if v.x < c.cx - margin || v.x > c.cx + margin || v.y < c.cy - margin || v.y > c.cy + margin { continue }
+            let gap = dist_pt_to_edge_circle(v.x, v.y, c) - vr
+            if gap + eps < edge_clr {
+                return .Some(AuditFailure {
+                    op: "verify_physical_drc"
+                    kind: "phys_edge_clearance"
+                    message: "via of net ${v.net_id} at (${fmt_mm3(v.x)},${fmt_mm3(v.y)}) violates circular Edge.Cuts clearance (gap=${fmt_mm3(gap)}mm < ${fmt_mm3(edge_clr)}mm)"
+                })
+            }
+        }
+    }
+
+    // 10c. Copper pours vs outlines, cutouts, and Edge.Cuts centerlines
+    for i in 0..npours {
+        let r = st.pour_rects[i]
+        let cx = (r.min_x + r.max_x) * 0.5
+        let cy = (r.min_y + r.max_y) * 0.5
+        let pc = classify_point_vs_board(b, cx, cy)
+        if pc == 2u8 {
+            return .Some(AuditFailure {
+                op: "verify_physical_drc"
+                kind: "phys_cutout_intrusion"
+                message: "L${r.layer} copper pour of net ${r.net_id} enters a Board Cutout"
+            })
+        }
+        if pc == 1u8 {
+            return .Some(AuditFailure {
+                op: "verify_physical_drc"
+                kind: "phys_outside_board"
+                message: "L${r.layer} copper pour of net ${r.net_id} extends outside Board Outline"
+            })
+        }
+        let has_interior = r.max_x - r.min_x > 2.0 * eps && r.max_y - r.min_y > 2.0 * eps
+        for e in b.edge_lines {
+            if !e.x1.is_finite() || !e.y1.is_finite() || !e.x2.is_finite() || !e.y2.is_finite() { continue }
+            let emin_x = geom_min(e.x1, e.x2)
+            let emax_x = geom_max(e.x1, e.x2)
+            if r.max_x < emin_x - edge_clr - eps || r.min_x > emax_x + edge_clr + eps { continue }
+            let emin_y = geom_min(e.y1, e.y2)
+            let emax_y = geom_max(e.y1, e.y2)
+            if r.max_y < emin_y - edge_clr - eps || r.min_y > emax_y + edge_clr + eps { continue }
+            if edge_clr > 0.0 {
+                let gap = dist_seg_to_aabb(e.x1, e.y1, e.x2, e.y2, r.min_x, r.min_y, r.max_x, r.max_y)
+                if gap + eps < edge_clr {
+                    return .Some(AuditFailure {
+                        op: "verify_physical_drc"
+                        kind: "phys_pour_edge_clearance"
+                        message: "L${r.layer} copper pour of net ${r.net_id} violates Edge.Cuts clearance (gap=${fmt_mm3(gap)}mm < ${fmt_mm3(edge_clr)}mm)"
+                    })
+                }
+            } else if has_interior {
+                if dist_seg_to_aabb(e.x1, e.y1, e.x2, e.y2, r.min_x + eps, r.min_y + eps, r.max_x - eps, r.max_y - eps) <= 0.0 {
+                    return .Some(AuditFailure {
+                        op: "verify_physical_drc"
+                        kind: "phys_pour_edge_clearance"
+                        message: "L${r.layer} copper pour of net ${r.net_id} crosses Edge.Cuts boundary"
+                    })
+                }
+            }
+        }
+        for c in b.edge_circles {
+            if !c.cx.is_finite() || !c.cy.is_finite() || !c.r.is_finite() || c.r < 0.0 { continue }
+            let margin = c.r + edge_clr + eps
+            if r.max_x < c.cx - margin || r.min_x > c.cx + margin || r.max_y < c.cy - margin || r.min_y > c.cy + margin { continue }
+            if edge_clr > 0.0 {
+                let gap = dist_aabb_to_edge_circle(r.min_x, r.min_y, r.max_x, r.max_y, c)
+                if gap + eps < edge_clr {
+                    return .Some(AuditFailure {
+                        op: "verify_physical_drc"
+                        kind: "phys_pour_edge_clearance"
+                        message: "L${r.layer} copper pour of net ${r.net_id} violates circular Edge.Cuts clearance (gap=${fmt_mm3(gap)}mm < ${fmt_mm3(edge_clr)}mm)"
+                    })
+                }
+            } else if has_interior {
+                if dist_aabb_to_edge_circle(r.min_x + eps, r.min_y + eps, r.max_x - eps, r.max_y - eps, c) <= 0.0 {
+                    return .Some(AuditFailure {
+                        op: "verify_physical_drc"
+                        kind: "phys_pour_edge_clearance"
+                        message: "L${r.layer} copper pour of net ${r.net_id} crosses circular Edge.Cuts boundary"
+                    })
+                }
+            }
+        }
+    }
+
+    // 10d. Fixed footprint pads vs outlines, cutouts, and Edge.Cuts centerlines (exempting castellated & edge_connect/CONN)
+    for pi in 0..npads {
+        let p = b.pads[pi]
+        if p.edge_exempt || !pad_is_finite(p) { continue }
+        let pmask = if p.is_thru { all_mask } else { p.layer_mask & all_mask }
+        if pmask == 0u32 { continue }
+        let pad_c = classify_point_vs_board(b, p.x, p.y)
+        if pad_c == 2u8 {
+            return .Some(AuditFailure {
+                op: "verify_physical_drc"
+                kind: "phys_cutout_intrusion"
+                message: "pad ${p.fp_ref}.${p.number} is inside a Board Cutout"
+            })
+        }
+        if pad_c == 1u8 {
+            return .Some(AuditFailure {
+                op: "verify_physical_drc"
+                kind: "phys_outside_board"
+                message: "pad ${p.fp_ref}.${p.number} is outside Board Outline"
+            })
+        }
+        if edge_clr > 0.0 {
+            let pb = pad_bounds(p)
+            let pad_em = edge_clr + eps
+            for e in b.edge_lines {
+                if !e.x1.is_finite() || !e.y1.is_finite() || !e.x2.is_finite() || !e.y2.is_finite() { continue }
+                let emin_x = geom_min(e.x1, e.x2)
+                let emax_x = geom_max(e.x1, e.x2)
+                if pb.max_x + pad_em < emin_x || pb.min_x - pad_em > emax_x { continue }
+                let emin_y = geom_min(e.y1, e.y2)
+                let emax_y = geom_max(e.y1, e.y2)
+                if pb.max_y + pad_em < emin_y || pb.min_y - pad_em > emax_y { continue }
+                let gap = dist_seg_to_pad(e.x1, e.y1, e.x2, e.y2, p)
+                if gap + eps < edge_clr {
+                    return .Some(AuditFailure {
+                        op: "verify_physical_drc"
+                        kind: "phys_pad_edge_clearance"
+                        message: "pad ${p.fp_ref}.${p.number} violates Edge.Cuts clearance (gap=${fmt_mm3(gap)}mm < ${fmt_mm3(edge_clr)}mm)"
+                    })
+                }
+            }
+            for c in b.edge_circles {
+                if !c.cx.is_finite() || !c.cy.is_finite() || !c.r.is_finite() || c.r < 0.0 { continue }
+                let margin = c.r + pad_em
+                if pb.max_x < c.cx - margin || pb.min_x > c.cx + margin || pb.max_y < c.cy - margin || pb.min_y > c.cy + margin { continue }
+                let gap = dist_pad_to_edge_circle(p, c)
+                if gap + eps < edge_clr {
+                    return .Some(AuditFailure {
+                        op: "verify_physical_drc"
+                        kind: "phys_pad_edge_clearance"
+                        message: "pad ${p.fp_ref}.${p.number} violates circular Edge.Cuts clearance (gap=${fmt_mm3(gap)}mm < ${fmt_mm3(edge_clr)}mm)"
+                    })
+                }
+            }
+        }
+    }
+
+    // 11. Keepout Zone exact copper-body collision (clearance = 0):
+    //     tracks inflated by width/2, vias inflated by size/2 (all layers), pours at exact boundary.
+    for ko in b.keepouts {
+        if !keepout_is_finite(ko) { continue }
+        if ko.blocks_tracks {
+            let kt_margin = max_tr + eps
+            for i in 0..nsegs {
+                let s = segs[i]
+                if s.x1 > ko.bounds.max_x + kt_margin { break }
+                if s.x2 < ko.bounds.min_x - kt_margin { continue }
+                if (ko.layer_mask & (1u32 << s.layer.to_u32())) == 0u32 { continue }
+                if geom_max(s.y1, s.y2) < ko.bounds.min_y - kt_margin || geom_min(s.y1, s.y2) > ko.bounds.max_y + kt_margin { continue }
+                let sr = s.width * 0.5
+                let d = dist_seg_to_polygon(s.x1, s.y1, s.x2, s.y2, ko.pts)
+                if d + eps < sr {
+                    return .Some(AuditFailure {
+                        op: "verify_physical_drc"
+                        kind: "phys_keepout_track"
+                        message: "L${s.layer} track of net ${s.net_id} protrudes into a blocks_tracks Keepout Zone (dist=${fmt_mm3(d)}mm < r=${fmt_mm3(sr)}mm)"
+                    })
+                }
+            }
+        }
+        if ko.blocks_vias {
+            let kv_margin = max_vr + eps
+            for j in 0..nvias {
+                let v = vias[j]
+                if v.x > ko.bounds.max_x + kv_margin { break }
+                if v.x < ko.bounds.min_x - kv_margin { continue }
+                if v.y < ko.bounds.min_y - kv_margin || v.y > ko.bounds.max_y + kv_margin { continue }
+                let vr = v.size * 0.5
+                let d = dist_pt_to_polygon(v.x, v.y, ko.pts)
+                if d + eps < vr {
+                    return .Some(AuditFailure {
+                        op: "verify_physical_drc"
+                        kind: "phys_keepout_via"
+                        message: "via of net ${v.net_id} at (${fmt_mm3(v.x)},${fmt_mm3(v.y)}) violates blocks_vias Keepout Zone (dist=${fmt_mm3(d)}mm < r=${fmt_mm3(vr)}mm)"
+                    })
+                }
+            }
+        }
+        if ko.blocks_pour && npours > 0 && pour_idx.num_bins > 0 {
+            let b0 = pour_y_bin(ko.bounds.min_y - eps, pour_idx.min_y, pour_idx.bin_h, pour_idx.num_bins)
+            let b1 = pour_y_bin(ko.bounds.max_y + eps, pour_idx.min_y, pour_idx.bin_h, pour_idx.num_bins)
+            for l in 0..pour_idx.layers {
+                if (ko.layer_mask & (1u32 << l.to_u32())) == 0u32 { continue }
+                let l_off = l * pour_idx.num_bins
+                for bi in b0..=b1 {
+                    for j in pour_idx.buckets[l_off + bi] {
+                        let r = st.pour_rects[j]
+                        if r.min_x > ko.bounds.max_x + eps { break }
+                        if r.max_x < ko.bounds.min_x - eps { continue }
+                        if r.max_y < ko.bounds.min_y - eps || r.min_y > ko.bounds.max_y + eps { continue }
+                        if r.max_x - r.min_x > 2.0 * eps && r.max_y - r.min_y > 2.0 * eps {
+                            if aabb_intersects_polygon(r.min_x + eps, r.min_y + eps, r.max_x - eps, r.max_y - eps, ko.pts) {
+                                return .Some(AuditFailure {
+                                    op: "verify_physical_drc"
+                                    kind: "phys_keepout_pour"
+                                    message: "L${r.layer} copper pour of net ${r.net_id} intrudes into a blocks_pour Keepout Zone"
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 12. NPTH drill walls against ALL copper (tracks, vias, pours, pads) on every copper layer
+    //     regardless of net, plus min_hole_to_hole against routed vias.
+    for h in b.npth_holes {
+        if !npth_is_finite(h) { continue }
+        let dc = npth_capsule(h)
+        let cb = capsule_bounds(dc)
+        let npth_clr = geom_max(hole_clr, h.clearance_override ?? 0.0)
+
+        // 12a. NPTH vs Tracks (all layers, all nets)
+        let nt_m = max_tr + npth_clr + eps
+        for i in 0..nsegs {
+            let s = segs[i]
+            if s.x1 > cb.max_x + nt_m { break }
+            if s.x2 < cb.min_x - nt_m { continue }
+            if geom_max(s.y1, s.y2) < cb.min_y - nt_m || geom_min(s.y1, s.y2) > cb.max_y + nt_m { continue }
+            let gap = dist_seg_to_capsule(s.x1, s.y1, s.x2, s.y2, dc) - s.width * 0.5
+            if gap + eps < npth_clr {
+                return .Some(AuditFailure {
+                    op: "verify_physical_drc"
+                    kind: "phys_npth_clearance"
+                    message: "L${s.layer} track of net ${s.net_id} violates NPTH hole clearance (gap=${fmt_mm3(gap)}mm < ${fmt_mm3(npth_clr)}mm)"
+                })
+            }
+        }
+
+        // 12b. NPTH vs Vias (all layers, all nets: npth_clr and min_hole_to_hole)
+        let nv_m = geom_max(max_vr + npth_clr, max_vd * 0.5 + h2h_clr) + eps
+        for j in 0..nvias {
+            let v = vias[j]
+            if v.x < cb.min_x - nv_m { continue }
+            if v.x > cb.max_x + nv_m { break }
+            if v.y < cb.min_y - nv_m || v.y > cb.max_y + nv_m { continue }
+            let d = dist_pt_to_capsule(v.x, v.y, dc)
+            if h2h_clr > 0.0 {
+                let h2h_gap = d - v.drill * 0.5
+                if h2h_gap + eps < h2h_clr {
+                    return .Some(AuditFailure {
+                        op: "verify_physical_drc"
+                        kind: "phys_min_hole_to_hole"
+                        message: "via drill of net ${v.net_id} violates min_hole_to_hole against NPTH (gap=${fmt_mm3(h2h_gap)}mm < ${fmt_mm3(h2h_clr)}mm)"
+                    })
+                }
+            }
+            let gap = d - v.size * 0.5
+            if gap + eps < npth_clr {
+                return .Some(AuditFailure {
+                    op: "verify_physical_drc"
+                    kind: "phys_npth_clearance"
+                    message: "via of net ${v.net_id} violates NPTH hole clearance (gap=${fmt_mm3(gap)}mm < ${fmt_mm3(npth_clr)}mm)"
+                })
+            }
+        }
+
+        // 12c. NPTH vs Pours (all layers, all nets)
+        if npours > 0 && pour_idx.num_bins > 0 {
+            let lo_x = cb.min_x - npth_clr - eps
+            let hi_x = cb.max_x + npth_clr + eps
+            let lo_y = cb.min_y - npth_clr - eps
+            let hi_y = cb.max_y + npth_clr + eps
+            let b0 = pour_y_bin(lo_y, pour_idx.min_y, pour_idx.bin_h, pour_idx.num_bins)
+            let b1 = pour_y_bin(hi_y, pour_idx.min_y, pour_idx.bin_h, pour_idx.num_bins)
+            for l in 0..pour_idx.layers {
+                let l_off = l * pour_idx.num_bins
+                for bi in b0..=b1 {
+                    for j in pour_idx.buckets[l_off + bi] {
+                        let r = st.pour_rects[j]
+                        if r.min_x > hi_x { break }
+                        if r.max_x < lo_x { continue }
+                        if r.max_y < lo_y || r.min_y > hi_y { continue }
+                        let gap = dist_aabb_to_capsule(r.min_x, r.min_y, r.max_x, r.max_y, dc)
+                        if gap + eps < npth_clr {
+                            return .Some(AuditFailure {
+                                op: "verify_physical_drc"
+                                kind: "phys_npth_pour_clearance"
+                                message: "L${r.layer} copper pour of net ${r.net_id} violates NPTH hole clearance (gap=${fmt_mm3(gap)}mm < ${fmt_mm3(npth_clr)}mm)"
+                            })
+                        }
+                    }
+                }
+            }
+        }
+
+        // 12d. NPTH vs Board Pads (all layers, all nets)
+        for pi in 0..npads {
+            let p = b.pads[pi]
+            if !pad_is_finite(p) { continue }
+            let req = geom_max(npth_clr, p.clearance_override ?? 0.0)
+            let pb = pad_bounds(p)
+            let pm = req + eps
+            if pb.max_x < cb.min_x - pm || pb.min_x > cb.max_x + pm || pb.max_y < cb.min_y - pm || pb.min_y > cb.max_y + pm {
+                continue
+            }
+            let gap = dist_capsule_to_pad(dc, p)
+            if gap + eps < req {
+                return .Some(AuditFailure {
+                    op: "verify_physical_drc"
+                    kind: "phys_npth_pad_clearance"
+                    message: "pad ${p.fp_ref}.${p.number} violates NPTH hole clearance (gap=${fmt_mm3(gap)}mm < ${fmt_mm3(req)}mm)"
+                })
             }
         }
     }
@@ -1041,7 +2554,7 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
 ///   2. Completeness (no opens, when require_all_done is true): every non-zero net's pads
 ///      all lie in the exact same connected component.
 pub fn audit_lvs_connectivity(b: Board, st: RouterState, require_all_done: bool) -> Option<AuditFailure> {
-    let all_mask: u32 = (1u32 << st.layers.to_u32()) - 1
+    let all_mask: u32 = all_layers_mask(st.layers)
     let (segs, vias) = materialize_copper(st)
     let npads = b.pads.len()
     let nsegs = segs.len()
@@ -1053,9 +2566,19 @@ pub fn audit_lvs_connectivity(b: Board, st: RouterState, require_all_done: bool)
     for i in 0..ntot { uf.push(i) }
 
     let touch_eps = 1e-6
+    let max_tr: f64 = TRACE_RADIUS_MM
+    for s in segs {
+        let r = s.width * 0.5
+        if r > max_tr { max_tr = r }
+    }
+    let max_vr: f64 = VIA_RADIUS_MM
+    for v in vias {
+        let r = v.size * 0.5
+        if r > max_vr { max_vr = r }
+    }
 
     // Track–Track touching on same layer
-    let tt_m = 2.0 * TRACE_RADIUS_MM + touch_eps
+    let tt_m = 2.0 * max_tr + touch_eps
     for i in 0..nsegs {
         let a = segs[i]
         let x_limit = a.x2 + tt_m
@@ -1066,14 +2589,14 @@ pub fn audit_lvs_connectivity(b: Board, st: RouterState, require_all_done: bool)
             if c.x1 > x_limit { break }
             if a.layer != c.layer { continue }
             if geom_max(c.y1, c.y2) < amin_y || geom_min(c.y1, c.y2) > amax_y { continue }
-            if dist_seg_to_seg(a.x1, a.y1, a.x2, a.y2, c.x1, c.y1, c.x2, c.y2) <= tt_m {
+            if dist_seg_to_seg(a.x1, a.y1, a.x2, a.y2, c.x1, c.y1, c.x2, c.y2) <= (a.width + c.width) * 0.5 + touch_eps {
                 uf_union(mut uf, npads + i, npads + j)
             }
         }
     }
 
     // Via–Via touching
-    let vv_m = 2.0 * VIA_RADIUS_MM + touch_eps
+    let vv_m = 2.0 * max_vr + touch_eps
     for i in 0..nvias {
         let a = vias[i]
         let x_limit = a.x + vv_m
@@ -1081,14 +2604,14 @@ pub fn audit_lvs_connectivity(b: Board, st: RouterState, require_all_done: bool)
             let c = vias[j]
             if c.x > x_limit { break }
             if geom_abs(c.y - a.y) > vv_m { continue }
-            if std.f64.hypot(a.x - c.x, a.y - c.y) <= vv_m {
+            if std.f64.hypot(a.x - c.x, a.y - c.y) <= (a.size + c.size) * 0.5 + touch_eps {
                 uf_union(mut uf, npads + nsegs + i, npads + nsegs + j)
             }
         }
     }
 
     // Via–Track touching (through-via touches any layer)
-    let vt_m = VIA_RADIUS_MM + TRACE_RADIUS_MM + touch_eps
+    let vt_m = max_vr + max_tr + touch_eps
     for i in 0..nsegs {
         let s = segs[i]
         let lo_x = s.x1 - vt_m
@@ -1100,41 +2623,45 @@ pub fn audit_lvs_connectivity(b: Board, st: RouterState, require_all_done: bool)
             if v.x < lo_x { continue }
             if v.x > hi_x { break }
             if v.y < lo_y || v.y > hi_y { continue }
-            if dist_pt_to_seg(v.x, v.y, s.x1, s.y1, s.x2, s.y2) <= vt_m {
+            if dist_pt_to_seg(v.x, v.y, s.x1, s.y1, s.x2, s.y2) <= (v.size + s.width) * 0.5 + touch_eps {
                 uf_union(mut uf, npads + nsegs + j, npads + i)
             }
         }
     }
 
     // Track–Pad & Via–Pad touching
-    let tp_m = TRACE_RADIUS_MM + touch_eps
-    let vp_m = VIA_RADIUS_MM + touch_eps
+    let tp_m = max_tr + touch_eps
+    let vp_m = max_vr + touch_eps
     for pi in 0..npads {
         let p = b.pads[pi]
         if !pad_is_finite(p) { continue }
         let pmask = if p.is_thru { all_mask } else { p.layer_mask & all_mask }
         if pmask == 0 { continue }
-        let r_tp = geom_max(p.w, p.h) * 0.5 + tp_m
-        let hi_tp = p.x + r_tp
+        let pb = pad_bounds(p)
+        let hi_tp = pb.max_x + tp_m
+        let lo_tp = pb.min_x - tp_m
+        let lo_tpy = pb.min_y - tp_m
+        let hi_tpy = pb.max_y + tp_m
         for i in 0..nsegs {
             let s = segs[i]
             if s.x1 > hi_tp { break }
-            if s.x2 < p.x - r_tp { continue }
+            if s.x2 < lo_tp { continue }
             if (pmask & (1u32 << s.layer.to_u32())) == 0 { continue }
-            if geom_max(s.y1, s.y2) < p.y - r_tp || geom_min(s.y1, s.y2) > p.y + r_tp { continue }
-            if dist_seg_to_pad(s.x1, s.y1, s.x2, s.y2, p) <= tp_m {
+            if geom_max(s.y1, s.y2) < lo_tpy || geom_min(s.y1, s.y2) > hi_tpy { continue }
+            if dist_seg_to_pad_copper(s.x1, s.y1, s.x2, s.y2, p) <= s.width * 0.5 + touch_eps {
                 uf_union(mut uf, pi, npads + i)
             }
         }
-        let r_vp = geom_max(p.w, p.h) * 0.5 + vp_m
-        let lo_vp = p.x - r_vp
-        let hi_vp = p.x + r_vp
+        let lo_vp = pb.min_x - vp_m
+        let hi_vp = pb.max_x + vp_m
+        let lo_vpy = pb.min_y - vp_m
+        let hi_vpy = pb.max_y + vp_m
         for j in 0..nvias {
             let v = vias[j]
             if v.x < lo_vp { continue }
             if v.x > hi_vp { break }
-            if geom_abs(v.y - p.y) > r_vp { continue }
-            if dist_pt_to_pad(v.x, v.y, p) <= vp_m {
+            if v.y < lo_vpy || v.y > hi_vpy { continue }
+            if dist_pt_to_pad_copper(v.x, v.y, p) <= v.size * 0.5 + touch_eps {
                 uf_union(mut uf, pi, npads + nsegs + j)
             }
         }
@@ -1170,10 +2697,11 @@ pub fn audit_lvs_connectivity(b: Board, st: RouterState, require_all_done: bool)
             for i in 0..nsegs {
                 let s = segs[i]
                 if s.layer >= pour_idx.layers { continue }
-                let lo_x = s.x1 - tp_m
-                let hi_x = s.x2 + tp_m
-                let lo_y = geom_min(s.y1, s.y2) - tp_m
-                let hi_y = geom_max(s.y1, s.y2) + tp_m
+                let sm = s.width * 0.5 + touch_eps
+                let lo_x = s.x1 - sm
+                let hi_x = s.x2 + sm
+                let lo_y = geom_min(s.y1, s.y2) - sm
+                let hi_y = geom_max(s.y1, s.y2) + sm
                 let b0 = pour_y_bin(lo_y, pour_idx.min_y, pour_idx.bin_h, pour_idx.num_bins)
                 let b1 = pour_y_bin(hi_y, pour_idx.min_y, pour_idx.bin_h, pour_idx.num_bins)
                 let l_off = s.layer * pour_idx.num_bins
@@ -1183,7 +2711,7 @@ pub fn audit_lvs_connectivity(b: Board, st: RouterState, require_all_done: bool)
                         if r.min_x > hi_x { break }
                         if r.max_x < lo_x { continue }
                         if r.max_y < lo_y || r.min_y > hi_y { continue }
-                        if dist_seg_to_aabb(s.x1, s.y1, s.x2, s.y2, r.min_x, r.min_y, r.max_x, r.max_y) <= tp_m {
+                        if dist_seg_to_aabb(s.x1, s.y1, s.x2, s.y2, r.min_x, r.min_y, r.max_x, r.max_y) <= sm {
                             uf_union(mut uf, npads + i, pour_base + j)
                         }
                     }
@@ -1192,10 +2720,11 @@ pub fn audit_lvs_connectivity(b: Board, st: RouterState, require_all_done: bool)
 
             for j in 0..nvias {
                 let v = vias[j]
-                let lo_x = v.x - vp_m
-                let hi_x = v.x + vp_m
-                let lo_y = v.y - vp_m
-                let hi_y = v.y + vp_m
+                let vm = v.size * 0.5 + touch_eps
+                let lo_x = v.x - vm
+                let hi_x = v.x + vm
+                let lo_y = v.y - vm
+                let hi_y = v.y + vm
                 let b0 = pour_y_bin(lo_y, pour_idx.min_y, pour_idx.bin_h, pour_idx.num_bins)
                 let b1 = pour_y_bin(hi_y, pour_idx.min_y, pour_idx.bin_h, pour_idx.num_bins)
                 for l in 0..pour_idx.layers {
@@ -1206,7 +2735,7 @@ pub fn audit_lvs_connectivity(b: Board, st: RouterState, require_all_done: bool)
                             if r.min_x > hi_x { break }
                             if r.max_x < lo_x { continue }
                             if r.max_y < lo_y || r.min_y > hi_y { continue }
-                            if dist_pt_to_aabb(v.x, v.y, r.min_x, r.min_y, r.max_x, r.max_y) <= vp_m {
+                            if dist_pt_to_aabb(v.x, v.y, r.min_x, r.min_y, r.max_x, r.max_y) <= vm {
                                 uf_union(mut uf, npads + nsegs + j, pour_base + i)
                             }
                         }
@@ -1219,11 +2748,11 @@ pub fn audit_lvs_connectivity(b: Board, st: RouterState, require_all_done: bool)
                 if !pad_is_finite(p) { continue }
                 let pmask = if p.is_thru { all_mask } else { p.layer_mask & all_mask }
                 if pmask == 0 { continue }
-                let rpad = geom_max(p.w, p.h) * 0.5 + touch_eps
-                let lo_x = p.x - rpad
-                let hi_x = p.x + rpad
-                let lo_y = p.y - rpad
-                let hi_y = p.y + rpad
+                let pb = pad_bounds(p)
+                let lo_x = pb.min_x - touch_eps
+                let hi_x = pb.max_x + touch_eps
+                let lo_y = pb.min_y - touch_eps
+                let hi_y = pb.max_y + touch_eps
                 let b0 = pour_y_bin(lo_y, pour_idx.min_y, pour_idx.bin_h, pour_idx.num_bins)
                 let b1 = pour_y_bin(hi_y, pour_idx.min_y, pour_idx.bin_h, pour_idx.num_bins)
                 for l in 0..pour_idx.layers {
@@ -1235,7 +2764,7 @@ pub fn audit_lvs_connectivity(b: Board, st: RouterState, require_all_done: bool)
                             if r.min_x > hi_x { break }
                             if r.max_x < lo_x { continue }
                             if r.max_y < lo_y || r.min_y > hi_y { continue }
-                            if dist_aabb_to_pad(r.min_x, r.min_y, r.max_x, r.max_y, p) <= touch_eps {
+                            if dist_aabb_to_pad_copper(r.min_x, r.min_y, r.max_x, r.max_y, p) <= touch_eps {
                                 uf_union(mut uf, pi, pour_base + j)
                             }
                         }
@@ -1311,7 +2840,7 @@ pub fn audit_routed_board_full(b: Board, st: RouterState) -> Option<AuditFailure
     if audit_routed_board(st) is .Some(f) {
         return .Some(move f)
     }
-    if audit_physical_drc(b, st, MIN_CLEARANCE_MM) is .Some(f) {
+    if audit_physical_drc(b, st, b.rules.min_clearance) is .Some(f) {
         return .Some(move f)
     }
     audit_lvs_connectivity(b, st, true)

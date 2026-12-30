@@ -561,7 +561,7 @@ test "pad geometry counts and consistent clockwise winding across all triangle e
 
     // push_round_rect: 3 non-overlapping rects (6 tris) + 4 quarter-discs (16 tris) = 22 tris
     let rr: Vec<ui.engine.TriInst> = []
-    push_round_rect(mut rr, 50.0, 40.0, 24.0, 16.0, col)
+    push_round_rect(mut rr, 50.0, 40.0, 24.0, 16.0, 0.25, col)
     assert rr.len() == 22
     for t in rr {
         assert tri_signed_area2(t) > 0.0
@@ -642,15 +642,19 @@ test "sparse heatmap_cells matches full-grid history and occupancy after multi-i
             Net { id: 3, name: "N3" }
         ]
         pads: [
-            Pad { fp_ref: "P1", number: "1", x: 1.5 * pitch, y: 1.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 1, is_thru: false, layer_mask: 1 },
-            Pad { fp_ref: "P2", number: "1", x: 8.5 * pitch, y: 8.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 1, is_thru: false, layer_mask: 1 },
-            Pad { fp_ref: "P3", number: "1", x: 1.5 * pitch, y: 8.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 2, is_thru: false, layer_mask: 1 },
-            Pad { fp_ref: "P4", number: "1", x: 8.5 * pitch, y: 1.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 2, is_thru: false, layer_mask: 1 },
-            Pad { fp_ref: "P5", number: "1", x: 1.5 * pitch, y: 5.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 3, is_thru: false, layer_mask: 1 },
-            Pad { fp_ref: "P6", number: "1", x: 8.5 * pitch, y: 5.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 3, is_thru: false, layer_mask: 1 }
+            Pad { fp_ref: "P1", number: "1", x: 1.5 * pitch, y: 1.5 * pitch, w: 0.3, h: 0.3, rot_deg: 0.0, shape: .Circle, roundrect_rratio: 0.25, rect_delta_x: 0.0, rect_delta_y: 0.0, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, thermal_bridge_angle: .None, clearance_override: .None, custom: .None },
+            Pad { fp_ref: "P2", number: "1", x: 8.5 * pitch, y: 8.5 * pitch, w: 0.3, h: 0.3, rot_deg: 0.0, shape: .Circle, roundrect_rratio: 0.25, rect_delta_x: 0.0, rect_delta_y: 0.0, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, thermal_bridge_angle: .None, clearance_override: .None, custom: .None },
+            Pad { fp_ref: "P3", number: "1", x: 1.5 * pitch, y: 8.5 * pitch, w: 0.3, h: 0.3, rot_deg: 0.0, shape: .Circle, roundrect_rratio: 0.25, rect_delta_x: 0.0, rect_delta_y: 0.0, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 2, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, thermal_bridge_angle: .None, clearance_override: .None, custom: .None },
+            Pad { fp_ref: "P4", number: "1", x: 8.5 * pitch, y: 1.5 * pitch, w: 0.3, h: 0.3, rot_deg: 0.0, shape: .Circle, roundrect_rratio: 0.25, rect_delta_x: 0.0, rect_delta_y: 0.0, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 2, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, thermal_bridge_angle: .None, clearance_override: .None, custom: .None },
+            Pad { fp_ref: "P5", number: "1", x: 1.5 * pitch, y: 5.5 * pitch, w: 0.3, h: 0.3, rot_deg: 0.0, shape: .Circle, roundrect_rratio: 0.25, rect_delta_x: 0.0, rect_delta_y: 0.0, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 3, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, thermal_bridge_angle: .None, clearance_override: .None, custom: .None },
+            Pad { fp_ref: "P6", number: "1", x: 8.5 * pitch, y: 5.5 * pitch, w: 0.3, h: 0.3, rot_deg: 0.0, shape: .Circle, roundrect_rratio: 0.25, rect_delta_x: 0.0, rect_delta_y: 0.0, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 3, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, thermal_bridge_angle: .None, clearance_override: .None, custom: .None }
         ]
+        npth_holes: []
         edge_lines: []
         edge_circles: []
+        outlines: []
+        cutouts: []
+        warnings: []
         keepouts: []
         zones: []
         ref_tracks: []
@@ -660,6 +664,7 @@ test "sparse heatmap_cells matches full-grid history and occupancy after multi-i
         graphic_tris: []
         texts: []
         bounds: Bounds { min_x: 0.0, min_y: 0.0, max_x: 10.0 * pitch, max_y: 10.0 * pitch }
+        rules: default_design_rules()
     }
     let app = init_app()
     app.auto_play_on_load = false
@@ -1138,4 +1143,244 @@ test "copper plane fills render zone outlines before pour, poured copper after s
 
     // Sidebar with Planes toggle lints cleanly at desktop, floor, and narrow viewports
     assert_viewport_lints_clean(move app, 1280.0, 820.0)
+}
+
+priv fn color_eq(a: ui.Color, b: ui.Color) -> bool {
+    abs_f32(a.r - b.r) < 0.002
+        && abs_f32(a.g - b.g) < 0.002
+        && abs_f32(a.b - b.b) < 0.002
+        && abs_f32(a.a - b.a) < 0.002
+}
+
+priv fn has_tri_with_color(tris: Vec<ui.engine.TriInst>, col: ui.Color) -> bool {
+    let ref_ink = ui.engine.tri_inst(0.0, 0.0, 1.0, 0.0, 0.0, 1.0, col, col, col, 1.0, ui.engine.NO_CLIP, 0u32).ink_a
+    for t in tris {
+        if std.simd.boolx4.all(t.ink_a == ref_ink) {
+            return true
+        }
+    }
+    false
+}
+
+test "role-aware layer_color keeps F.Cu red, B.Cu blue, and cycles 8 distinct inner colors" {
+    let b32 = parse_kicad_pcb("palette_32l", "${synth_n_layer_header(32, false)} )")?
+    let red = ui.Color.srgb(235, 77, 96, 1.0)
+    let blue = ui.Color.srgb(74, 144, 226, 1.0)
+
+    assert color_eq(layer_color(b32, 0, 1.0), red)
+    assert color_eq(layer_color(b32, 31, 1.0), blue)
+
+    // In1.Cu..In8.Cu (indices 1..=8) are 8 distinct colors, none equal to red or blue
+    for i in 1..=8 {
+        let ci = layer_color(b32, i, 1.0)
+        assert !color_eq(ci, red)
+        assert !color_eq(ci, blue)
+        for j in (i + 1)..=8 {
+            assert !color_eq(ci, layer_color(b32, j, 1.0))
+        }
+    }
+    // Period 8 cycling: In1.Cu == In9.Cu, In2.Cu == In10.Cu
+    assert color_eq(layer_color(b32, 1, 1.0), layer_color(b32, 9, 1.0))
+    assert color_eq(layer_color(b32, 2, 1.0), layer_color(b32, 10, 1.0))
+
+    // On a 6-layer board, B.Cu at index 5 is still blue
+    let b6 = parse_kicad_pcb("palette_6l", "${synth_n_layer_header(6, false)} )")?
+    assert color_eq(layer_color(b6, 0, 1.0), red)
+    assert color_eq(layer_color(b6, 5, 1.0), blue)
+}
+
+test "SMD pads inherit active visible layer_color including F&B.Cu, B.Cu, and inner layers" {
+    let hdr6 = synth_n_layer_header(6, false)
+    let src = """
+$hdr6
+  (footprint "U1" (at 6 6)
+    (property "Reference" "U1")
+    (pad "1" smd rect (at 0 0) (size 2.0 2.0) (layers "F&B.Cu") (net "EDGE"))
+    (pad "2" smd rect (at 5 0) (size 2.0 2.0) (layers "In1.Cu") (net "INNER"))
+    (pad "3" smd rect (at 10 0) (size 2.0 2.0) (layers "B.Cu") (net "BACK"))
+  )
+)
+"""
+    let app = loaded_paused_app(src, .PathFinder)
+    let cmds = ui.Cmds.new<Msg>()
+    let f_col = layer_color(app.board, 0, 0.92)
+    let in1_col = layer_color(app.board, 1, 0.92)
+    let b_col = layer_color(app.board, 5, 0.92)
+
+    // Front preset: only F&B.Cu pad is visible and colored with F.Cu red
+    handle_msg(mut app, Msg.SetLayerPreset(.Front), mut cmds)
+    let tris_front = build_board_tris(app, 800.0, 600.0)
+    assert has_tri_with_color(tris_front, f_col)
+    assert !has_tri_with_color(tris_front, in1_col)
+    assert !has_tri_with_color(tris_front, b_col)
+
+    // Back preset: F&B.Cu and B.Cu pads are visible and colored with B.Cu blue
+    handle_msg(mut app, Msg.SetLayerPreset(.Back), mut cmds)
+    let tris_back = build_board_tris(app, 800.0, 600.0)
+    assert !has_tri_with_color(tris_back, f_col)
+    assert !has_tri_with_color(tris_back, in1_col)
+    assert has_tri_with_color(tris_back, b_col)
+
+    // Inner preset: only In1.Cu pad is visible and colored with In1.Cu color
+    handle_msg(mut app, Msg.SetLayerPreset(.Inner), mut cmds)
+    assert app.layer_preset == .Some(.Inner)
+    assert app.layers.copper_mask == 0x1Eu32
+    assert !app.layers.f_silk
+    assert !app.layers.b_silk
+    assert !app.layers.user_dwgs
+    assert !app.layers.user_cmts
+    assert app.layers.edge_cuts
+    assert !app.layers.flip_x
+    let tris_inner = build_board_tris(app, 800.0, 600.0)
+    assert !has_tri_with_color(tris_inner, f_col)
+    assert has_tri_with_color(tris_inner, in1_col)
+    assert !has_tri_with_color(tris_inner, b_col)
+
+    // Switching from Inner on 6-layer board to 2-layer board falls back to All
+    assert apply_board_source(mut app, 0, sample_inline_pcb(), mut cmds)
+    assert app.board.copper_layers.len() == 2
+    assert app.layer_preset == .Some(.All)
+    assert app.layers.copper_mask == 3u32
+}
+
+test "32-layer board masks, Inner preset, and ToggleCopperLayer(31) work without overflow" {
+    let src32 = "${synth_n_layer_header(32, false)} )"
+    let app = loaded_paused_app(src32, .PathFinder)
+    let cmds = ui.Cmds.new<Msg>()
+    assert app.board.all_copper_mask() == 0xFFFF_FFFFu32
+    assert app.board.front_copper_mask() == 1u32
+    assert app.board.back_copper_mask() == (1u32 << 31u32)
+    assert app.board.inner_copper_mask() == 0x7FFF_FFFEu32
+
+    handle_msg(mut app, Msg.SetLayerPreset(.Inner), mut cmds)
+    assert app.layers.copper_mask == 0x7FFF_FFFEu32
+
+    handle_msg(mut app, Msg.SetLayerPreset(.All), mut cmds)
+    assert app.layers.copper_mask == 0xFFFF_FFFFu32
+    handle_msg(mut app, Msg.ToggleCopperLayer(31u32), mut cmds)
+    assert app.layers.copper_mask == 0x7FFF_FFFFu32
+    assert app.layer_preset == .None
+    handle_msg(mut app, Msg.ToggleCopperLayer(31u32), mut cmds)
+    assert app.layers.copper_mask == 0xFFFF_FFFFu32
+}
+
+priv fn count_tris_with_color(tris: Vec<ui.engine.TriInst>, col: ui.Color) -> u64 {
+    let ref_ink = ui.engine.tri_inst(0.0, 0.0, 1.0, 0.0, 0.0, 1.0, col, col, col, 1.0, ui.engine.NO_CLIP, 0u32).ink_a
+    let count: u64 = 0
+    for t in tris {
+        if std.simd.boolx4.all(t.ink_a == ref_ink) {
+            count += 1
+        }
+    }
+    count
+}
+
+test "build_board_tris renders triangulated L-outline substrate, cutout bg, and amber via-only keepout" {
+    let pcb = """
+(kicad_pcb
+  (version 20260101)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (gr_line (start 0 0) (end 20 0) (layer "Edge.Cuts"))
+  (gr_line (start 20 0) (end 20 10) (layer "Edge.Cuts"))
+  (gr_line (start 20 10) (end 10 10) (layer "Edge.Cuts"))
+  (gr_line (start 10 10) (end 10 20) (layer "Edge.Cuts"))
+  (gr_line (start 10 20) (end 0 20) (layer "Edge.Cuts"))
+  (gr_line (start 0 20) (end 0 0) (layer "Edge.Cuts"))
+  (gr_rect (start 3 3) (end 6 6) (layer "Edge.Cuts"))
+  (zone (layer "F.Cu")
+    (keepout (tracks allowed) (vias not_allowed) (copperpour allowed))
+    (polygon (pts (xy 12 2) (xy 16 2) (xy 16 6) (xy 12 6)))
+  )
+  (zone (layer "F.Cu")
+    (keepout (tracks not_allowed) (vias not_allowed) (copperpour not_allowed))
+    (polygon (pts (xy 2 12) (xy 6 12) (xy 6 16) (xy 2 16)))
+  )
+)
+"""
+    let app = loaded_paused_app(pcb, .PathFinder)
+    assert app.board.outlines.len() == 1
+    assert app.board.outlines[0].tris.len() == 4
+    assert app.board.cutouts.len() == 1
+    let tris = build_board_tris(app, 800.0, 600.0)
+    let substrate_col = ui.Color.srgb(24, 34, 30, 1.0)
+    let bg_col = ui.Color.srgb(16, 19, 24, 1.0)
+    let magenta_col = ui.Color.srgb(190, 50, 90, 0.25)
+    let amber_col = ui.Color.srgb(217, 119, 6, 0.22)
+    assert has_tri_with_color(tris, substrate_col)
+    assert has_tri_with_color(tris, bg_col)
+    assert has_tri_with_color(tris, magenta_col)
+    assert has_tri_with_color(tris, amber_col)
+    // Count substrate tris (L-shape = 4) and bg tris (2 canvas + 2 cutout = 4)
+    assert count_tris_with_color(tris, substrate_col) == 4
+    assert count_tris_with_color(tris, bg_col) >= 4
+}
+
+test "build_board_tris renders unplated NPTHs with neutral stroke, no gold copper, even with all copper layers off" {
+    let pcb = """
+(kicad_pcb
+  (version 20260101)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (gr_rect (start 0 0) (end 20 14) (layer "Edge.Cuts"))
+  (footprint "H1" (at 6 7)
+    (pad "" np_thru_hole circle (at 0 0) (size 3.0 3.0) (drill 3.0 (offset 0.5 0.0)) (layers "*.Cu" "*.Mask"))
+  )
+  (footprint "H2" (at 14 7)
+    (pad "" np_thru_hole oval (at 0 0 45) (size 2.0 4.0) (drill oval 2.0 4.0) (layers "*.Cu" "*.Mask"))
+  )
+)
+"""
+    let app = loaded_paused_app(pcb, .PathFinder)
+    assert app.board.npth_holes.len() == 2
+    assert app.board.pads.len() == 0
+    // Turn off ALL copper layers — NPTHs must still render!
+    app.layers.copper_mask = 0u32
+    let tris = build_board_tris(app, 800.0, 600.0)
+    let bg_col = ui.Color.srgb(16, 19, 24, 1.0)
+    let gold_col = ui.Color.srgb(234, 179, 8, 0.95)
+    let npth_stroke = ui.Color.srgb(156, 163, 175, 0.90)
+    assert !has_tri_with_color(tris, gold_col)
+    assert has_tri_with_color(tris, npth_stroke)
+    // Circular NPTH (16 fill + 32 stroke) + Oval NPTH (34 fill + 34 stroke) -> > 2 bg tris and > 30 stroke tris
+    assert count_tris_with_color(tris, bg_col) >= 50
+    assert count_tris_with_color(tris, npth_stroke) >= 60
+}
+
+test "rotated, roundrect_rratio, trapezoid, and custom pads emit positive-winding triangles in normal and flip_x views" {
+    let src = """
+(kicad_pcb
+  (version 20260101)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (gr_rect (start 0 0) (end 40 25) (layer "Edge.Cuts"))
+  (footprint "P" (at 6 12)
+    (pad "1" smd roundrect (at 0 0 35) (size 3.0 1.8) (roundrect_rratio 0.4) (layers "F.Cu") (net "N1"))
+    (pad "1b" smd roundrect (at 0 6 45) (size 2.0 2.0) (roundrect_rratio 0.5) (layers "F.Cu") (net "N1"))
+    (pad "1c" smd roundrect (at 0 -6 0) (size 2.0 2.0) (roundrect_rratio 0.5) (layers "F.Cu") (net "N1"))
+    (pad "2" thru_hole oval (at 7 0 45) (size 3.0 1.6) (drill oval 1.8 0.7) (layers "*.Cu") (net "N1"))
+    (pad "3" smd trapezoid (at 14 0 30) (size 3.0 1.6) (rect_delta 0.6 0.2) (layers "F.Cu") (net "N2"))
+    (pad "3b" smd trapezoid (at 14 6 0) (size 3.0 1.6) (rect_delta 1.6 0.0) (layers "F.Cu") (net "N2"))
+    (pad "4" smd custom (at 22 0 45) (size 1.0 1.0) (layers "F.Cu") (net "N2")
+      (options (clearance outline) (anchor circle))
+      (primitives
+        (gr_line (start 0 0) (end 2 0) (width 0.4))
+        (gr_arc (start 2 0) (mid 3 1) (end 2 2) (width 0.4))
+        (gr_circle (center 0 2) (end 0.5 2) (width 0.2) (fill no))
+        (gr_rect (start -1.5 -0.5) (end -0.5 0.5) (width 0.2) (fill yes))
+        (gr_poly (pts (xy -0.5 1.0) (xy 1.0 1.0) (xy 0.5 2.5)) (width 0.1) (fill yes))
+      )
+    )
+  )
+)
+"""
+    let app = loaded_paused_app(src, .PathFinder)
+    let tris = build_board_tris(app, 800.0, 600.0)
+    assert tris.len() > 100
+    for t in tris {
+        assert tri_signed_area2(t) > 0.0
+    }
+    app.layers.flip_x = true
+    let tris_flip = build_board_tris(app, 800.0, 600.0)
+    assert tris_flip.len() == tris.len()
+    for t in tris_flip {
+        assert tri_signed_area2(t) > 0.0
+    }
 }
