@@ -162,7 +162,7 @@ pub fn build_pour_context(
     if b.zones.len() == 0 || layers == 0 || cols == 0 || rows == 0 {
         return empty_pour_context()
     }
-    let all_mask: u32 = (1u32 << layers.to_u32()) - 1
+    let all_mask: u32 = all_layers_mask(layers)
 
     let zones: Vec<PourZoneMeta> = []
     let valid_zone_src: Vec<u64> = []

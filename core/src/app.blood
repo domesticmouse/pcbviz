@@ -28,6 +28,7 @@ pub enum LayerPreset {
     All
     Front
     Back
+    Inner
 }
 
 @derive(Copy, Eq, Show)
@@ -79,17 +80,11 @@ pub fn LayerVisibility.is_graphic_visible(lv: LayerVisibility, gl: GraphicLayer)
 }
 
 pub fn Board.all_copper_mask(b: Board) -> u32 {
-    let n = b.layer_count()
-    let clamped = if n > 31 { 31 } else { n }
-    let mask: u32 = 0u32
-    for i in 0..clamped {
-        mask = mask | (1u32 << i.to_u32())
-    }
-    mask
+    all_layers_mask(b.layer_count())
 }
 
 pub fn Board.front_copper_mask(b: Board) -> u32 {
-    let limit = if b.copper_layers.len() > 31 { 31 } else { b.copper_layers.len() }
+    let limit = if b.copper_layers.len() > MAX_COPPER_LAYERS { MAX_COPPER_LAYERS } else { b.copper_layers.len() }
     for i in 0..limit {
         if b.copper_layers[i] == "F.Cu" {
             return 1u32 << i.to_u32()
@@ -99,13 +94,18 @@ pub fn Board.front_copper_mask(b: Board) -> u32 {
 }
 
 pub fn Board.back_copper_mask(b: Board) -> u32 {
-    let limit = if b.copper_layers.len() > 31 { 31 } else { b.copper_layers.len() }
+    let limit = if b.copper_layers.len() > MAX_COPPER_LAYERS { MAX_COPPER_LAYERS } else { b.copper_layers.len() }
     for i in 0..limit {
         if b.copper_layers[i] == "B.Cu" {
             return 1u32 << i.to_u32()
         }
     }
     if limit > 0 { 1u32 << (limit - 1).to_u32() } else { 2u32 }
+}
+
+pub fn Board.inner_copper_mask(b: Board) -> u32 {
+    let outer = b.front_copper_mask() | b.back_copper_mask()
+    b.all_copper_mask() & (0xFFFF_FFFFu32 ^ outer)
 }
 
 @derive(Copy, Eq)
@@ -290,7 +290,12 @@ pub fn apply_board_source(mut s: AppState, idx: u64, src: str, mut cmds: ui.Cmds
     s.pending_board = .None
     s.board = move loaded
     if s.layer_preset is .Some(preset) {
-        apply_layer_preset(mut s, preset)
+        let eff_preset = if preset == .Inner && s.board.copper_layers.len() <= 2 {
+            LayerPreset.All
+        } else {
+            preset
+        }
+        apply_layer_preset(mut s, eff_preset)
     }
     s.router = init_router(s.board, algo)
     s.zoom = 1.0
@@ -362,6 +367,19 @@ fn apply_layer_preset(mut s: AppState, preset: LayerPreset) {
             user_cmts: false
             edge_cuts: true
             flip_x: true
+        }
+        .Inner => LayerVisibility {
+            copper_mask: s.board.inner_copper_mask()
+            f_silk: false
+            b_silk: false
+            f_fab: false
+            b_fab: false
+            f_crtyd: false
+            b_crtyd: false
+            user_dwgs: false
+            user_cmts: false
+            edge_cuts: true
+            flip_x: false
         }
     }
     s.layer_preset = .Some(preset)
@@ -468,15 +486,43 @@ fn draw_graphic_layer(
     }
 }
 
-fn layer_color(layer: u64, alpha: f32) -> ui.Color {
+fn inner_layer_palette_color(inner_idx: u64, alpha: f32) -> ui.Color {
+    match inner_idx % 8 {
+        0 => ui.Color.srgb(46, 204, 113, alpha)   // Green
+        1 => ui.Color.srgb(241, 196, 15, alpha)   // Amber/Gold
+        2 => ui.Color.srgb(20, 184, 166, alpha)   // Teal
+        3 => ui.Color.srgb(168, 85, 247, alpha)   // Violet
+        4 => ui.Color.srgb(249, 115, 22, alpha)   // Orange
+        5 => ui.Color.srgb(236, 72, 153, alpha)   // Magenta
+        6 => ui.Color.srgb(163, 230, 53, alpha)   // Lime
+        _ => ui.Color.srgb(56, 189, 248, alpha)   // Sky
+    }
+}
+
+fn layer_color(board: Board, layer: u64, alpha: f32) -> ui.Color {
+    if layer < board.copper_layers.len() {
+        let name = board.copper_layers[layer]
+        if name == "F.Cu" {
+            return ui.Color.srgb(235, 77, 96, alpha)
+        }
+        if name == "B.Cu" {
+            return ui.Color.srgb(74, 144, 226, alpha)
+        }
+        let inner_idx: u64 = 0
+        for i in 0..layer {
+            let prev = board.copper_layers[i]
+            if prev != "F.Cu" && prev != "B.Cu" {
+                inner_idx += 1
+            }
+        }
+        return inner_layer_palette_color(inner_idx, alpha)
+    }
     if layer == 0 {
         ui.Color.srgb(235, 77, 96, alpha)
     } else if layer == 1 {
         ui.Color.srgb(74, 144, 226, alpha)
-    } else if layer == 2 {
-        ui.Color.srgb(46, 204, 113, alpha)
     } else {
-        ui.Color.srgb(241, 196, 15, alpha)
+        inner_layer_palette_color(layer - 2, alpha)
     }
 }
 
@@ -736,20 +782,21 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
                 if !s.layers.is_copper_visible(l) {
                     continue
                 }
-                let col = layer_color(l, pour_alpha)
+                let col = layer_color(s.board, l, pour_alpha)
                 push_world_tri(mut out, pr.min_x, pr.min_y, pr.max_x, pr.min_y, pr.max_x, pr.max_y, ox, oy, cx_world, scale, flip_x, col)
                 push_world_tri(mut out, pr.min_x, pr.min_y, pr.max_x, pr.max_y, pr.min_x, pr.max_y, ox, oy, cx_world, scale, flip_x, col)
             }
         } else {
+            let n_cu = if s.board.layer_count() > MAX_COPPER_LAYERS { MAX_COPPER_LAYERS } else { s.board.layer_count() }
             for z in s.board.zones {
                 let n = z.pts.len()
                 if n < 3 { continue }
-                for l in 0..s.board.layer_count() {
+                for l in 0..n_cu {
                     let lbit = 1u32 << l.to_u32()
                     if (z.layer_mask & lbit) == 0u32 || !s.layers.is_copper_visible(l) {
                         continue
                     }
-                    let ocol = layer_color(l, 0.45)
+                    let ocol = layer_color(s.board, l, 0.45)
                     for i in 0..n {
                         let a = z.pts[i]
                         let b = z.pts[(i + 1) % n]
@@ -856,7 +903,7 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
             if !s.layers.is_copper_visible(tr.layer.to_u64()) {
                 continue
             }
-            let col = layer_color(tr.layer.to_u64(), 0.28)
+            let col = layer_color(s.board, tr.layer.to_u64(), 0.28)
             let w = tr.width.to_f32() * scale
             let sw = if w < 0.9 { 0.9 } else { w }
             push_line(
@@ -924,7 +971,7 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
                     let sy = oy + s.router.cell_world_y(seg_start.y).to_f32() * scale
                     let ex = world_to_screen_x(s.router.cell_world_x(prev.x), ox, cx_world, scale, flip_x)
                     let ey = oy + s.router.cell_world_y(prev.y).to_f32() * scale
-                    let col = layer_color(seg_start.layer, 0.94)
+                    let col = layer_color(s.board, seg_start.layer, 0.94)
                     push_line(mut out, sx, sy, ex, ey, trace_w, col)
                 }
                 in_seg = false
@@ -944,7 +991,7 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
                         let sy = oy + s.router.cell_world_y(seg_start.y).to_f32() * scale
                         let ex = world_to_screen_x(s.router.cell_world_x(prev.x), ox, cx_world, scale, flip_x)
                         let ey = oy + s.router.cell_world_y(prev.y).to_f32() * scale
-                        let col = layer_color(seg_start.layer, 0.94)
+                        let col = layer_color(s.board, seg_start.layer, 0.94)
                         push_line(mut out, sx, sy, ex, ey, trace_w, col)
                         if joint_r >= 0.8 {
                             push_disc(mut out, ex, ey, joint_r, col)
@@ -962,7 +1009,7 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
             let sy = oy + s.router.cell_world_y(seg_start.y).to_f32() * scale
             let ex = world_to_screen_x(s.router.cell_world_x(prev.x), ox, cx_world, scale, flip_x)
             let ey = oy + s.router.cell_world_y(prev.y).to_f32() * scale
-            let col = layer_color(seg_start.layer, 0.94)
+            let col = layer_color(s.board, seg_start.layer, 0.94)
             push_line(mut out, sx, sy, ex, ey, trace_w, col)
         }
     }
@@ -1001,10 +1048,10 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
         let rh = if ph < 2.2 { 2.2 } else { ph }
         let col = if p.is_thru {
             ui.Color.srgb(234, 179, 8, 0.95)
-        } else if (p.layer_mask & 1) != 0 {
-            ui.Color.srgb(220, 80, 90, 0.92)
         } else {
-            ui.Color.srgb(80, 145, 230, 0.92)
+            let vis_mask = p.layer_mask & active_cu_mask
+            let first_l = first_layer_in_mask(vis_mask, s.board.layer_count())
+            layer_color(s.board, first_l, 0.92)
         }
         match p.shape {
             .Circle => {
@@ -1133,6 +1180,22 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
         radius: 5.0
         pad: ui.Insets.xy(8.0, 5.0)
     })
+    let cu_active_btn_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(37, 99, 235, 1.0))
+        hover_bg: .Some(ui.Color.srgb(59, 130, 246, 1.0))
+        color: .Some(ui.Color.srgb(255, 255, 255, 1.0))
+        font: ui.Font { size_pt: 11.0 }
+        radius: 5.0
+        pad: ui.Insets.xy(5.0, 4.0)
+    })
+    let cu_btn_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(42, 49, 61, 1.0))
+        hover_bg: .Some(ui.Color.srgb(56, 65, 81, 1.0))
+        color: .Some(ui.Color.srgb(226, 232, 240, 1.0))
+        font: ui.Font { size_pt: 11.0 }
+        radius: 5.0
+        pad: ui.Insets.xy(5.0, 4.0)
+    })
 
     v.row("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         // Left control sidebar
@@ -1236,21 +1299,19 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
                     v.button_styled("lp_all", "All", if s.layer_preset == .Some(.All) { active_btn_st } else { btn_st }, Msg.SetLayerPreset(.All))
                     v.button_styled("lp_front", "Front", if s.layer_preset == .Some(.Front) { active_btn_st } else { btn_st }, Msg.SetLayerPreset(.Front))
                     v.button_styled("lp_back", "Back", if s.layer_preset == .Some(.Back) { active_btn_st } else { btn_st }, Msg.SetLayerPreset(.Back))
-                }
-                v.row("layer_cu_row", ui.Box { gap: 4.0 }) { mut v =>
-                    let n_cu = s.board.copper_layers.len()
-                    let row1_end = if n_cu > 3 { 2 } else { n_cu }
-                    for i in 0..row1_end {
-                        let cname = s.board.copper_layers[i].clone()
-                        let cst = if s.layers.is_copper_visible(i) { active_btn_st } else { btn_st }
-                        v.button_styled("lcu_$i", cname, cst, Msg.ToggleCopperLayer(i.to_u32()))
+                    if s.board.copper_layers.len() > 2 {
+                        v.button_styled("lp_inner", "Inner", if s.layer_preset == .Some(.Inner) { active_btn_st } else { btn_st }, Msg.SetLayerPreset(.Inner))
                     }
                 }
-                if s.board.copper_layers.len() > 3 {
-                    v.row("layer_cu_row2", ui.Box { gap: 4.0 }) { mut v =>
-                        for i in 2..s.board.copper_layers.len() {
+                let n_cu = s.board.copper_layers.len()
+                let n_cu_rows = (n_cu + 3) / 4
+                for r in 0..n_cu_rows {
+                    let start = r * 4
+                    let end = if start + 4 < n_cu { start + 4 } else { n_cu }
+                    v.row("layer_cu_row_$r", ui.Box { gap: 4.0 }) { mut v =>
+                        for i in start..end {
                             let cname = s.board.copper_layers[i].clone()
-                            let cst = if s.layers.is_copper_visible(i) { active_btn_st } else { btn_st }
+                            let cst = if s.layers.is_copper_visible(i) { cu_active_btn_st } else { cu_btn_st }
                             v.button_styled("lcu_$i", cname, cst, Msg.ToggleCopperLayer(i.to_u32()))
                         }
                     }
@@ -1383,7 +1444,7 @@ pub fn handle_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         Msg.TogglePlanes => s.show_planes = !s.show_planes
         Msg.SetLayerPreset(preset) => apply_layer_preset(mut s, preset)
         Msg.ToggleCopperLayer(layer_idx) => {
-            if layer_idx < 31u32 {
+            if layer_idx < 32u32 {
                 let bit = 1u32 << layer_idx
                 s.layers.copper_mask = s.layers.copper_mask ^ bit
                 s.layer_preset = .None

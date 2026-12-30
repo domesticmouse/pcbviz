@@ -1139,3 +1139,122 @@ test "copper plane fills render zone outlines before pour, poured copper after s
     // Sidebar with Planes toggle lints cleanly at desktop, floor, and narrow viewports
     assert_viewport_lints_clean(move app, 1280.0, 820.0)
 }
+
+fn color_eq(a: ui.Color, b: ui.Color) -> bool {
+    abs_f32(a.r - b.r) < 0.002
+        && abs_f32(a.g - b.g) < 0.002
+        && abs_f32(a.b - b.b) < 0.002
+        && abs_f32(a.a - b.a) < 0.002
+}
+
+fn has_tri_with_color(tris: Vec<ui.engine.TriInst>, col: ui.Color) -> bool {
+    let ref_ink = ui.engine.tri_inst(0.0, 0.0, 1.0, 0.0, 0.0, 1.0, col, col, col, 1.0, ui.engine.NO_CLIP, 0u32).ink_a
+    for t in tris {
+        if std.simd.boolx4.all(t.ink_a == ref_ink) {
+            return true
+        }
+    }
+    false
+}
+
+test "role-aware layer_color keeps F.Cu red, B.Cu blue, and cycles 8 distinct inner colors" {
+    let b32 = parse_kicad_pcb("palette_32l", "${synth_n_layer_header(32, false)} )")?
+    let red = ui.Color.srgb(235, 77, 96, 1.0)
+    let blue = ui.Color.srgb(74, 144, 226, 1.0)
+
+    assert color_eq(layer_color(b32, 0, 1.0), red)
+    assert color_eq(layer_color(b32, 31, 1.0), blue)
+
+    // In1.Cu..In8.Cu (indices 1..=8) are 8 distinct colors, none equal to red or blue
+    for i in 1..=8 {
+        let ci = layer_color(b32, i, 1.0)
+        assert !color_eq(ci, red)
+        assert !color_eq(ci, blue)
+        for j in (i + 1)..=8 {
+            assert !color_eq(ci, layer_color(b32, j, 1.0))
+        }
+    }
+    // Period 8 cycling: In1.Cu == In9.Cu, In2.Cu == In10.Cu
+    assert color_eq(layer_color(b32, 1, 1.0), layer_color(b32, 9, 1.0))
+    assert color_eq(layer_color(b32, 2, 1.0), layer_color(b32, 10, 1.0))
+
+    // On a 6-layer board, B.Cu at index 5 is still blue
+    let b6 = parse_kicad_pcb("palette_6l", "${synth_n_layer_header(6, false)} )")?
+    assert color_eq(layer_color(b6, 0, 1.0), red)
+    assert color_eq(layer_color(b6, 5, 1.0), blue)
+}
+
+test "SMD pads inherit active visible layer_color including F&B.Cu, B.Cu, and inner layers" {
+    let hdr6 = synth_n_layer_header(6, false)
+    let src = """
+$hdr6
+  (footprint "U1" (at 6 6)
+    (property "Reference" "U1")
+    (pad "1" smd rect (at 0 0) (size 2.0 2.0) (layers "F&B.Cu") (net "EDGE"))
+    (pad "2" smd rect (at 5 0) (size 2.0 2.0) (layers "In1.Cu") (net "INNER"))
+    (pad "3" smd rect (at 10 0) (size 2.0 2.0) (layers "B.Cu") (net "BACK"))
+  )
+)
+"""
+    let app = loaded_paused_app(src, .PathFinder)
+    let cmds = ui.Cmds.new<Msg>()
+    let f_col = layer_color(app.board, 0, 0.92)
+    let in1_col = layer_color(app.board, 1, 0.92)
+    let b_col = layer_color(app.board, 5, 0.92)
+
+    // Front preset: only F&B.Cu pad is visible and colored with F.Cu red
+    handle_msg(mut app, Msg.SetLayerPreset(.Front), mut cmds)
+    let tris_front = build_board_tris(app, 800.0, 600.0)
+    assert has_tri_with_color(tris_front, f_col)
+    assert !has_tri_with_color(tris_front, in1_col)
+    assert !has_tri_with_color(tris_front, b_col)
+
+    // Back preset: F&B.Cu and B.Cu pads are visible and colored with B.Cu blue
+    handle_msg(mut app, Msg.SetLayerPreset(.Back), mut cmds)
+    let tris_back = build_board_tris(app, 800.0, 600.0)
+    assert !has_tri_with_color(tris_back, f_col)
+    assert !has_tri_with_color(tris_back, in1_col)
+    assert has_tri_with_color(tris_back, b_col)
+
+    // Inner preset: only In1.Cu pad is visible and colored with In1.Cu color
+    handle_msg(mut app, Msg.SetLayerPreset(.Inner), mut cmds)
+    assert app.layer_preset == .Some(.Inner)
+    assert app.layers.copper_mask == 0x1Eu32
+    assert !app.layers.f_silk
+    assert !app.layers.b_silk
+    assert !app.layers.user_dwgs
+    assert !app.layers.user_cmts
+    assert app.layers.edge_cuts
+    assert !app.layers.flip_x
+    let tris_inner = build_board_tris(app, 800.0, 600.0)
+    assert !has_tri_with_color(tris_inner, f_col)
+    assert has_tri_with_color(tris_inner, in1_col)
+    assert !has_tri_with_color(tris_inner, b_col)
+
+    // Switching from Inner on 6-layer board to 2-layer board falls back to All
+    assert apply_board_source(mut app, 0, sample_inline_pcb(), mut cmds)
+    assert app.board.copper_layers.len() == 2
+    assert app.layer_preset == .Some(.All)
+    assert app.layers.copper_mask == 3u32
+}
+
+test "32-layer board masks, Inner preset, and ToggleCopperLayer(31) work without overflow" {
+    let src32 = "${synth_n_layer_header(32, false)} )"
+    let app = loaded_paused_app(src32, .PathFinder)
+    let cmds = ui.Cmds.new<Msg>()
+    assert app.board.all_copper_mask() == 0xFFFF_FFFFu32
+    assert app.board.front_copper_mask() == 1u32
+    assert app.board.back_copper_mask() == (1u32 << 31u32)
+    assert app.board.inner_copper_mask() == 0x7FFF_FFFEu32
+
+    handle_msg(mut app, Msg.SetLayerPreset(.Inner), mut cmds)
+    assert app.layers.copper_mask == 0x7FFF_FFFEu32
+
+    handle_msg(mut app, Msg.SetLayerPreset(.All), mut cmds)
+    assert app.layers.copper_mask == 0xFFFF_FFFFu32
+    handle_msg(mut app, Msg.ToggleCopperLayer(31u32), mut cmds)
+    assert app.layers.copper_mask == 0x7FFF_FFFFu32
+    assert app.layer_preset == .None
+    handle_msg(mut app, Msg.ToggleCopperLayer(31u32), mut cmds)
+    assert app.layers.copper_mask == 0xFFFF_FFFFu32
+}

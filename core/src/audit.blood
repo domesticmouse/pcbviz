@@ -227,7 +227,7 @@ pub fn dist_seg_to_pad(ax: f64, ay: f64, bx: f64, by: f64, p: Pad) -> f64 {
 }
 
 pub fn audit_grid_integrity(b: Board, st: RouterState) -> Option<AuditFailure> {
-    let all_mask: u32 = (1u32 << st.layers.to_u32()) - 1
+    let all_mask: u32 = all_layers_mask(st.layers)
     for p in b.pads {
         if p.net_id == 0 || !pad_is_finite(p) { continue }
         let cx = world_to_grid(p.x, st.origin_x, st.pitch, st.cols)
@@ -698,7 +698,7 @@ fn build_pour_y_buckets(pours: Vec<PourRect>, layers: u64) -> PourBucketIndex {
 /// every pair of different-net copper primitives (tracks, through-vias, and Board pads)
 /// without trusting router occupancy tables.
 pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> Option<AuditFailure> {
-    let all_mask: u32 = (1u32 << st.layers.to_u32()) - 1
+    let all_mask: u32 = all_layers_mask(st.layers)
     let (segs, vias) = materialize_copper(st)
     let nsegs = segs.len()
     let nvias = vias.len()
@@ -1041,7 +1041,7 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
 ///   2. Completeness (no opens, when require_all_done is true): every non-zero net's pads
 ///      all lie in the exact same connected component.
 pub fn audit_lvs_connectivity(b: Board, st: RouterState, require_all_done: bool) -> Option<AuditFailure> {
-    let all_mask: u32 = (1u32 << st.layers.to_u32()) - 1
+    let all_mask: u32 = all_layers_mask(st.layers)
     let (segs, vias) = materialize_copper(st)
     let npads = b.pads.len()
     let nsegs = segs.len()

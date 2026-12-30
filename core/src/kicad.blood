@@ -212,6 +212,18 @@ pub struct Board {
     pub bounds: Bounds
 }
 
+pub const MAX_COPPER_LAYERS: u64 = 32
+
+pub fn all_layers_mask(n: u64) -> u32 {
+    if n == 0 {
+        0u32
+    } else if n >= MAX_COPPER_LAYERS {
+        0xFFFF_FFFFu32
+    } else {
+        (1u32 << n.to_u32()) - 1u32
+    }
+}
+
 pub fn Board.layer_count(b: Board) -> u64 {
     if b.copper_layers.len() > 0 { b.copper_layers.len() } else { 2 }
 }
@@ -601,14 +613,12 @@ fn layer_index(copper_layers: Vec<str>, name: str) -> u32 {
 fn layer_mask_for_name(copper_layers: Vec<str>, name: str) -> u32 {
     if name == "*.Cu" {
         let n = if copper_layers.len() > 0 { copper_layers.len() } else { 2 }
-        if n > 31 { n = 31 }
-        let mask: u32 = 0
-        for i in 0..n {
-            mask = mask | (1u32 << i.to_u32())
-        }
-        return mask
+        return all_layers_mask(n)
     }
-    let limit = if copper_layers.len() > 31 { 31 } else { copper_layers.len() }
+    if name == "F&B.Cu" {
+        return layer_mask_for_name(copper_layers, "F.Cu") | layer_mask_for_name(copper_layers, "B.Cu")
+    }
+    let limit = if copper_layers.len() > MAX_COPPER_LAYERS { MAX_COPPER_LAYERS } else { copper_layers.len() }
     for i in 0..limit {
         if copper_layers[i] == name {
             return 1u32 << i.to_u32()
@@ -1447,7 +1457,10 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
                                 let lkind = atom_at(ldef, 2) ?? ""
                                 if lkind == "signal" || lkind == "power" || lkind == "mixed" {
                                     let idx = copper_layers.len()
-                                    if lkind == "power" && idx < 31 {
+                                    if idx >= MAX_COPPER_LAYERS {
+                                        fail ParseError { message: "too many copper layers (maximum 32)", pos: 0 }
+                                    }
+                                    if lkind == "power" && idx < MAX_COPPER_LAYERS {
                                         power_layer_mask = power_layer_mask | (1u32 << idx.to_u32())
                                     }
                                     copper_layers.push(move lname)
@@ -2591,4 +2604,81 @@ test "copper (arc ...) and graphic gr_arc/fp_arc use shared sagitta-bounded tess
     for gl in b.graphic_lines {
         assert chord_sagitta(gl.x1, gl.y1, gl.x2, gl.y2, 10.0, 10.0, 10.0) <= 0.01
     }
+}
+
+fn synth_n_layer_header(n: u64, last_is_power: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("(kicad_pcb (version 20260101) (layers (0 \"F.Cu\" signal) ")
+    if n > 2 {
+        for i in 1..(n - 1) {
+            out.push_str("(")
+            out.push_u64(i)
+            out.push_str(" \"In")
+            out.push_u64(i)
+            out.push_str(".Cu\" signal) ")
+        }
+    }
+    if n >= 2 {
+        out.push_str("(31 \"B.Cu\" ")
+        out.push_str(if last_is_power { "power" } else { "signal" })
+        out.push_str(")")
+    }
+    out.push_str(") (gr_rect (start 0 0) (end 20 12) (layer \"Edge.Cuts\")) ")
+    out.to_str() catch { std.Malformed { .. } => "(kicad_pcb)" }
+}
+
+test "all_layers_mask is overflow-safe across 0..=64" {
+    assert all_layers_mask(0) == 0u32
+    assert all_layers_mask(1) == 1u32
+    assert all_layers_mask(2) == 3u32
+    assert all_layers_mask(6) == 63u32
+    assert all_layers_mask(31) == 0x7FFF_FFFFu32
+    assert all_layers_mask(32) == 0xFFFF_FFFFu32
+    assert all_layers_mask(64) == 0xFFFF_FFFFu32
+}
+
+test "parse_kicad_pcb supports up to 32 copper layers, bit-31 power mask, and rejects > 32 layers" {
+    // 32 copper layers: F.Cu (bit 0), In1.Cu..In30.Cu (bits 1..30), B.Cu (bit 31, power)
+    let hdr32 = synth_n_layer_header(32, true)
+    let src32 = """
+$hdr32
+  (footprint "J1" (at 4 6)
+    (pad "1" smd rect (at 0 0) (size 1.0 1.0) (layers "B.Cu") (net "SIG"))
+    (pad "2" thru_hole circle (at 4 0) (size 1.0 1.0) (drill 0.5) (layers "*.Cu") (net "SIG"))
+    (pad "3" smd rect (at 8 0) (size 1.0 1.0) (layers "F&B.Cu") (net "EDGE"))
+  )
+)
+"""
+    let b32 = parse_kicad_pcb("board_32l", src32)?
+    assert b32.copper_layers.len() == 32
+    assert b32.layer_count() == 32
+    assert b32.copper_layers[0] == "F.Cu"
+    assert b32.copper_layers[31] == "B.Cu"
+    assert b32.power_layer_mask == (1u32 << 31u32)
+    assert b32.pads.len() == 3
+    assert b32.pads[0].layer_mask == (1u32 << 31u32)
+    assert b32.pads[1].layer_mask == 0xFFFF_FFFFu32
+    assert b32.pads[2].layer_mask == (1u32 | (1u32 << 31u32))
+
+    // 33 copper layers: must fail with ParseError
+    let hdr33 = synth_n_layer_header(33, false)
+    let src33 = "$hdr33 )"
+    let res33 = try parse_kicad_pcb("board_33l", src33)
+    assert res33.is_err()
+}
+
+test "F&B.Cu wildcard maps to front and back copper layers only" {
+    let hdr6 = synth_n_layer_header(6, false)
+    let src6 = """
+$hdr6
+  (footprint "EC1" (at 6 6)
+    (pad "1" smd rect (at 0 0) (size 1.2 1.2) (layers "F&B.Cu") (net "EDGE_SIG"))
+  )
+)
+"""
+    let b6 = parse_kicad_pcb("fb_6l", src6)?
+    assert b6.copper_layers.len() == 6
+    assert b6.pads.len() == 1
+    // F.Cu = bit 0 (1), B.Cu = bit 5 (32) -> mask = 33
+    assert b6.pads[0].layer_mask == (1u32 | (1u32 << 5u32))
 }

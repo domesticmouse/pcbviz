@@ -206,7 +206,8 @@ fn abs_diff_u64(a: u64, b: u64) -> u64 {
 }
 
 fn first_layer_in_mask(mask: u32, layers: u64) -> u64 {
-    for l in 0..layers {
+    let limit = if layers > MAX_COPPER_LAYERS { MAX_COPPER_LAYERS } else { layers }
+    for l in 0..limit {
         if (mask & (1u32 << l.to_u32())) != 0 {
             return l
         }
@@ -215,7 +216,7 @@ fn first_layer_in_mask(mask: u32, layers: u64) -> u64 {
 }
 
 fn mask_has_layer(mask: u32, layer: u64) -> bool {
-    (mask & (1u32 << layer.to_u32())) != 0
+    layer < MAX_COPPER_LAYERS && (mask & (1u32 << layer.to_u32())) != 0
 }
 
 // Octilinear lower-bound distance to any valid target layer (unit orthogonal step = 1.0,
@@ -290,7 +291,7 @@ fn heap_pop(mut heap: Vec<HeapItem>) -> Option<HeapItem> {
 }
 
 fn build_ratsnest(b: Board, pour: PourContext, origin_x: f64, origin_y: f64, pitch: f64, cols: u64, rows: u64, layers: u64) -> Vec<RatConn> {
-    let all_mask: u32 = (1u32 << layers.to_u32()) - 1
+    let all_mask: u32 = all_layers_mask(layers)
     let conns: Vec<RatConn> = []
     for net in b.nets {
         if net.id == 0 || pour.is_zone_net(net.id) {
@@ -462,7 +463,7 @@ pub fn init_router(b: Board, algo: Algo) -> RouterState {
 
 fn init_router_with_max_cells(b: Board, algo: Algo, max_cells: u64) -> RouterState {
     let layers = b.layer_count()
-    if layers > 4 { layers = 4 }
+    if layers > MAX_COPPER_LAYERS { layers = MAX_COPPER_LAYERS }
     let min_cells = 16 * layers
     let cap = if max_cells < min_cells { min_cells } else { max_cells }
     let max_plane = cap / layers
@@ -530,7 +531,7 @@ fn init_router_with_max_cells(b: Board, algo: Algo, max_cells: u64) -> RouterSta
         }
     }
     let total = cols * rows * layers
-    let all_mask: u32 = (1u32 << layers.to_u32()) - 1
+    let all_mask: u32 = all_layers_mask(layers)
 
     let blocked = Vec.filled<u8>(total, 0)
     let pad_net = Vec.filled<u64>(total, 0)
@@ -2274,4 +2275,55 @@ test "RouterPhase.Idle lifecycle, step_micro budget=0/N, and step_net transition
     let exp_before_net = pf_c.total_expansions
     step_net(mut pf_c)
     assert pf_c.total_expansions > exp_before_net
+}
+
+fn build_n_layer_route_pour_pcb(n: u64) -> str {
+    let hdr = synth_n_layer_header(n, false)
+    """
+$hdr
+  (zone
+    (net "GND")
+    (layer "B.Cu")
+    (connect_pads yes (clearance 0.2))
+    (polygon (pts (xy 0.5 0.5) (xy 19.5 0.5) (xy 19.5 11.5) (xy 0.5 11.5)))
+  )
+  (footprint "U1" (at 3 3)
+    (property "Reference" "U1")
+    (pad "1" smd rect (at 0 0) (size 0.8 0.8) (layers "B.Cu") (net "SIG_BACK"))
+    (pad "2" thru_hole circle (at 0 5) (size 1.0 1.0) (drill 0.5) (layers "*.Cu") (net "GND"))
+  )
+  (footprint "U2" (at 16 3)
+    (property "Reference" "U2")
+    (pad "1" smd rect (at 0 0) (size 0.8 0.8) (layers "B.Cu") (net "SIG_BACK"))
+    (pad "2" thru_hole circle (at 0 5) (size 1.0 1.0) (drill 0.5) (layers "*.Cu") (net "GND"))
+  )
+)
+"""
+}
+
+test "6-layer, 8-layer, and 32-layer stackups route B.Cu, pour B.Cu, and pass full audit" {
+    let counts: [u64; 3] = [6, 8, 32]
+    for n in counts {
+        let src = build_n_layer_route_pour_pcb(n)
+        let b = parse_kicad_pcb("stack_$n", src)?
+        assert b.layer_count() == n
+        let st = init_router(b, .PathFinder)
+        assert st.layers == n
+        assert st.cols * st.rows * st.layers <= MAX_GRID_CELLS
+        run_to_end(mut st)
+        assert st.phase == .Done
+        assert st.overuse_cells == 0
+        assert st.routed_count == st.conns.len()
+        assert st.pour_rects.len() > 0
+        let back_layer = (n - 1).to_u32()
+        let has_back_pour = for pr in st.pour_rects {
+            if pr.layer == back_layer {
+                break true
+            }
+        } else {
+            false
+        }
+        assert has_back_pour
+        assert audit_routed_board_full(b, st) is .None
+    }
 }

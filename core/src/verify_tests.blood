@@ -457,7 +457,8 @@ fn slot_occupied(pads: Vec<SynthPadSpec>, gx: u64, gy: u64, min_dist: u64) -> bo
 fn gen_synth_board_spec(mut t: std.Tape, max_nets: u64, allow_smd: bool) -> SynthBoardSpec {
     let cols = t.uint_span(12, 16)
     let rows = t.uint_span(10, 14)
-    let layers: u64 = if t.bool() { 4 } else { 2 }
+    let lpick = t.pick(3)
+    let layers: u64 = if lpick == 0 { 2 } else if lpick == 1 { 4 } else { 6 }
     let num_nets = t.uint_span(2, max_nets)
     let pads: Vec<SynthPadSpec> = []
 
@@ -472,7 +473,7 @@ fn gen_synth_board_spec(mut t: std.Tape, max_nets: u64, allow_smd: bool) -> Synt
             if !slot_occupied(pads, gx, gy, 2) {
                 let is_thru = if allow_smd { t.bool() } else { true }
                 let layer_mask: u32 = if is_thru {
-                    (1u32 << layers.to_u32()) - 1
+                    all_layers_mask(layers)
                 } else {
                     1u32 << t.pick(layers).to_u32()
                 }
@@ -509,13 +510,13 @@ fn gen_synth_board_spec(mut t: std.Tape, max_nets: u64, allow_smd: bool) -> Synt
 fn build_synth_board(spec: SynthBoardSpec) -> Board {
     let pitch = 0.40
     let copper_layers: Vec<str> = []
-    if spec.layers == 4 {
-        copper_layers.push("F.Cu")
-        copper_layers.push("In1.Cu")
-        copper_layers.push("In2.Cu")
-        copper_layers.push("B.Cu")
-    } else {
-        copper_layers.push("F.Cu")
+    copper_layers.push("F.Cu")
+    if spec.layers > 2 {
+        for i in 1..(spec.layers - 1) {
+            copper_layers.push("In$i.Cu")
+        }
+    }
+    if spec.layers >= 2 {
         copper_layers.push("B.Cu")
     }
 
@@ -1196,6 +1197,129 @@ test "fail-first mutation gates: physical DRC and LVS catch copper shorts, clear
     checks.push(verify.breaks(
         "lvs_net_open",
         lvs_open_proof,
+        verify.BreakOptions { op: .Some("verify_lvs"), kind: .Some(.Custom("lvs_net_open")) }
+    ))
+
+    verify.assert_all_break(checks)
+}
+
+fn make_clean_routed_6l() -> (Board, RouterState) {
+    let pitch = 0.40
+    let bw = 12.0 * pitch
+    let bh = 10.0 * pitch
+    let bcu_mask: u32 = 1u32 << 5u32
+    let pads: Vec<Pad> = [
+        // Net 1: SMD pads on B.Cu (bit 5) at (2, 3) and (8, 3)
+        Pad { fp_ref: "U1", number: "1", x: 2.5 * pitch, y: 3.5 * pitch, w: 0.32, h: 0.32, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 1, is_thru: false, layer_mask: bcu_mask },
+        Pad { fp_ref: "U2", number: "1", x: 8.5 * pitch, y: 3.5 * pitch, w: 0.32, h: 0.32, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 1, is_thru: false, layer_mask: bcu_mask },
+        // Net 2: SMD pads on B.Cu (bit 5) at (2, 5) and (8, 5)
+        Pad { fp_ref: "U1", number: "2", x: 2.5 * pitch, y: 5.5 * pitch, w: 0.32, h: 0.32, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 2, is_thru: false, layer_mask: bcu_mask },
+        Pad { fp_ref: "U2", number: "2", x: 8.5 * pitch, y: 5.5 * pitch, w: 0.32, h: 0.32, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 2, is_thru: false, layer_mask: bcu_mask }
+    ]
+    let b = Board {
+        name: "mutation_6l"
+        copper_layers: ["F.Cu", "In1.Cu", "In2.Cu", "In3.Cu", "In4.Cu", "B.Cu"]
+        power_layer_mask: 0u32
+        nets: [
+            Net { id: 1, name: "NET_1" },
+            Net { id: 2, name: "NET_2" }
+        ]
+        pads: move pads
+        edge_lines: [
+            EdgeLine { x1: 0.0, y1: 0.0, x2: bw, y2: 0.0 },
+            EdgeLine { x1: bw, y1: 0.0, x2: bw, y2: bh },
+            EdgeLine { x1: bw, y1: bh, x2: 0.0, y2: bh },
+            EdgeLine { x1: 0.0, y1: bh, x2: 0.0, y2: 0.0 }
+        ]
+        edge_circles: []
+        keepouts: []
+        zones: []
+        ref_tracks: []
+        ref_vias: []
+        graphic_lines: []
+        graphic_circles: []
+        graphic_tris: []
+        texts: []
+        bounds: Bounds { min_x: 0.0, min_y: 0.0, max_x: bw, max_y: bh }
+    }
+    let st = init_router(b, .PathFinder)
+    run_to_end(mut st)
+    (move b, move st)
+}
+
+test "fail-first mutation gates: physical DRC and LVS catch 6-layer B.Cu (bit 5) shorts and opens" {
+    let (base_b, base_st) = make_clean_routed_6l()
+    assert base_st.layers == 6
+    assert base_st.phase == .Done
+    assert check_is_pass(check_routed_board_full(base_b, base_st))
+
+    let checks: Vec<verify.BreakVerdict> = []
+
+    // Mutant 1: Net 1 and Net 2 tracks short on B.Cu (layer 5) at (5, 4) -> caught by audit_physical_drc
+    let drc_6l_short = verify.simulate(
+        "mutant_6l_bcu_drc_short",
+        verify.CampaignOptions { seed: 1331, trials: 4, max_steps: 1, name: "mutant_6l_bcu_drc_short" }
+    ) { mut t, mut _reach =>
+        let _ = t.pick(2)
+        let (b, st) = make_clean_routed_6l()
+        let r1: Vec<u64> = [
+            cidx(st, 5, 2, 3), cidx(st, 5, 3, 3), cidx(st, 5, 4, 3),
+            cidx(st, 5, 5, 4), cidx(st, 5, 6, 3), cidx(st, 5, 7, 3), cidx(st, 5, 8, 3)
+        ]
+        let r2: Vec<u64> = [
+            cidx(st, 5, 2, 5), cidx(st, 5, 3, 5), cidx(st, 5, 4, 5),
+            cidx(st, 5, 5, 4), cidx(st, 5, 6, 5), cidx(st, 5, 7, 5), cidx(st, 5, 8, 5)
+        ]
+        set_net_route(mut st, 1, move r1)
+        set_net_route(mut st, 2, move r2)
+        st.overuse_cells = 0
+        check_physical_drc(b, st)
+    }
+    checks.push(verify.breaks(
+        "phys_6l_bcu_track_short",
+        drc_6l_short,
+        verify.BreakOptions { op: .Some("verify_physical_drc"), kind: .Some(.Custom("phys_track_short")) }
+    ))
+
+    // Mutant 2: Net 1 and Net 2 tracks short on B.Cu (layer 5) at (5, 4) -> caught by audit_lvs_connectivity
+    let lvs_6l_short = verify.simulate(
+        "mutant_6l_bcu_lvs_short",
+        verify.CampaignOptions { seed: 1332, trials: 4, max_steps: 1, name: "mutant_6l_bcu_lvs_short" }
+    ) { mut t, mut _reach =>
+        let _ = t.pick(2)
+        let (b, st) = make_clean_routed_6l()
+        let r1: Vec<u64> = [
+            cidx(st, 5, 2, 3), cidx(st, 5, 3, 3), cidx(st, 5, 4, 3),
+            cidx(st, 5, 5, 4), cidx(st, 5, 6, 3), cidx(st, 5, 7, 3), cidx(st, 5, 8, 3)
+        ]
+        let r2: Vec<u64> = [
+            cidx(st, 5, 2, 5), cidx(st, 5, 3, 5), cidx(st, 5, 4, 5),
+            cidx(st, 5, 5, 4), cidx(st, 5, 6, 5), cidx(st, 5, 7, 5), cidx(st, 5, 8, 5)
+        ]
+        set_net_route(mut st, 1, move r1)
+        set_net_route(mut st, 2, move r2)
+        check_lvs_connectivity(b, st, true)
+    }
+    checks.push(verify.breaks(
+        "lvs_6l_bcu_net_short",
+        lvs_6l_short,
+        verify.BreakOptions { op: .Some("verify_lvs"), kind: .Some(.Custom("lvs_net_short")) }
+    ))
+
+    // Mutant 3: Dropped Net 1 route on B.Cu (layer 5) -> caught by audit_lvs_connectivity as open
+    let lvs_6l_open = verify.simulate(
+        "mutant_6l_bcu_lvs_open",
+        verify.CampaignOptions { seed: 1333, trials: 4, max_steps: 1, name: "mutant_6l_bcu_lvs_open" }
+    ) { mut t, mut _reach =>
+        let _ = t.pick(2)
+        let (b, st) = make_clean_routed_6l()
+        let empty: Vec<u64> = []
+        set_net_route(mut st, 1, move empty)
+        check_lvs_connectivity(b, st, true)
+    }
+    checks.push(verify.breaks(
+        "lvs_6l_bcu_net_open",
+        lvs_6l_open,
         verify.BreakOptions { op: .Some("verify_lvs"), kind: .Some(.Custom("lvs_net_open")) }
     ))
 

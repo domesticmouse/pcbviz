@@ -656,12 +656,27 @@ test('mouse drag pans the PCB 1:1 and scroll wheel zooms anchored on the canvas'
     })
     .toBeGreaterThan(initial.w * 1.3)
 
-  // Scroll the sidebar down to reveal the Layers card and verify Front/Back exist without Flip.
+  // Scroll the sidebar down to reveal the Layers card and verify Front/Back exist without Flip
+  // and Inner is absent on 2-layer kick_drum.
   await page.mouse.move(140, 400)
   await page.mouse.wheel(0, 600)
   await expect(accessButton(page, 'Front')).toBeAttached()
   await expect(accessButton(page, 'Back')).toBeAttached()
   await expect(accessButton(page, 'Flip')).toHaveCount(0)
+  await expect(accessButton(page, 'Inner')).toHaveCount(0)
+
+  // Switch to 4-layer combined_unit and verify Inner preset button is visible and interactive.
+  await page.mouse.wheel(0, -600)
+  const combinedOk = page.waitForResponse(
+    res => res.url().endsWith('/fixtures/kicad/combined_unit.kicad_pcb.gz') && res.status() === 200,
+  )
+  await clickAccessButton(page, 'combined_unit')
+  await combinedOk
+  await waitForBoardPixels(page, 100)
+  await page.mouse.wheel(0, 600)
+  await expect(accessButton(page, 'Inner')).toBeAttached()
+  await clickAccessButton(page, 'Inner')
+  await waitForBoardPixels(page, 50)
 
   diag.assertClean()
 })
