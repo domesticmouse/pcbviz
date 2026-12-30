@@ -12,16 +12,25 @@ pub struct PourRect {
     pub net_id: u64
 }
 
-@derive(Copy, Show)
+@derive(Show)
 pub struct PourPad {
     pub x: f64
     pub y: f64
     pub w: f64
     pub h: f64
+    pub rot_deg: f64
+    pub drill_w: f64
+    pub drill_h: f64
+    pub drill_offset_x: f64
+    pub drill_offset_y: f64
     pub net_id: u64
     pub layer_mask: u32
     pub shape: PadShape
     pub is_thru: bool
+    pub zone_connect: Option<ZonePadConnect>
+    pub thermal_gap: Option<f64>
+    pub thermal_bridge_width: Option<f64>
+    pub clearance_override: Option<f64>
 }
 
 pub fn PourPad.to_pad(p: PourPad) -> Pad {
@@ -32,13 +41,20 @@ pub fn PourPad.to_pad(p: PourPad) -> Pad {
         y: p.y
         w: p.w
         h: p.h
+        rot_deg: p.rot_deg
         shape: p.shape
-        drill_w: 0.0
-        drill_h: 0.0
+        drill_w: p.drill_w
+        drill_h: p.drill_h
+        drill_offset_x: p.drill_offset_x
+        drill_offset_y: p.drill_offset_y
         net_id: p.net_id
         is_thru: p.is_thru
         layer_mask: p.layer_mask
         edge_exempt: false
+        zone_connect: p.zone_connect
+        thermal_gap: p.thermal_gap
+        thermal_bridge_width: p.thermal_bridge_width
+        clearance_override: p.clearance_override
     }
 }
 
@@ -62,6 +78,7 @@ pub struct PourContext {
     pub pour_pitch: f64
     pub max_clearance: f64
     pub min_clearance: f64
+    pub min_hole_clearance: f64
     pub default_nc: NetClass
     pub net_classes: Map<u64, NetClass>
     pub zones: Vec<PourZoneMeta>
@@ -98,6 +115,7 @@ pub fn empty_pour_context() -> PourContext {
         pour_pitch: 0.40
         max_clearance: MIN_CLEARANCE_MM
         min_clearance: MIN_CLEARANCE_MM
+        min_hole_clearance: 0.0
         default_nc: legacy_default_net_class()
         net_classes: Map.new()
         zones: []
@@ -197,6 +215,7 @@ pub fn build_pour_context(
     let zone_net_seen: Set<u64> = Set.new()
     let zone_layer_masks: Map<u64, u32> = Map.new()
     let max_clearance = b.rules.min_clearance
+    if b.rules.min_hole_clearance > max_clearance { max_clearance = b.rules.min_hole_clearance }
     let def_nc = b.rules.clamp_net_class(b.rules.default_net_class)
     if def_nc.clearance > max_clearance { max_clearance = def_nc.clearance }
     let pour_net_classes: Map<u64, NetClass> = Map.new()
@@ -244,6 +263,10 @@ pub fn build_pour_context(
 
     // Collect finite pads for fast dynamic pour & connectivity checks
     let pads: Vec<PourPad> = []
+    let max_thermal_gap: f64 = 0.5
+    for z in zones {
+        if z.thermal_gap > max_thermal_gap { max_thermal_gap = z.thermal_gap }
+    }
     for p in b.pads {
         if !pad_is_finite(p) {
             continue
@@ -252,16 +275,37 @@ pub fn build_pour_context(
         if pmask == 0u32 {
             continue
         }
+        if p.clearance_override is .Some(cov) && cov > max_clearance {
+            max_clearance = cov
+        }
+        if p.thermal_gap is .Some(tg) && tg > max_thermal_gap {
+            max_thermal_gap = tg
+        }
         pads.push(PourPad {
             x: p.x
             y: p.y
             w: p.w
             h: p.h
+            rot_deg: p.rot_deg
+            drill_w: p.drill_w
+            drill_h: p.drill_h
+            drill_offset_x: p.drill_offset_x
+            drill_offset_y: p.drill_offset_y
             net_id: p.net_id
             layer_mask: pmask
             shape: p.shape
             is_thru: p.is_thru
+            zone_connect: p.zone_connect
+            thermal_gap: p.thermal_gap
+            thermal_bridge_width: p.thermal_bridge_width
+            clearance_override: p.clearance_override
         })
+    }
+    for h in b.npth_holes {
+        if !npth_is_finite(h) { continue }
+        if h.clearance_override is .Some(cov) && cov > max_clearance {
+            max_clearance = cov
+        }
     }
 
     // Detect dedicated power plane layers (declared "power" in KiCad stackup + covered by a zone
@@ -550,16 +594,17 @@ pub fn build_pour_context(
         }
     }
 
-    // Pass A: Same-net pad thermal relief rings (or .None pad isolation)
+    // Pass A: Same-net pad thermal relief rings (or .None pad isolation) with pad > footprint > zone cascade
     for p in pads {
         if p.net_id == 0 { continue }
         let hw = p.w * 0.5
         let hh = p.h * 0.5
-        let margin = max_clearance + 0.5 + pour_pitch
+        let margin = geom_max(max_clearance, max_thermal_gap) + pour_pitch + 0.01
         let px0 = world_to_grid(p.x - hw - margin, origin_x, pour_pitch, pour_cols)
         let px1 = world_to_grid(p.x + hw + margin, origin_x, pour_pitch, pour_cols)
         let py0 = world_to_grid(p.y - hh - margin, origin_y, pour_pitch, pour_rows)
         let py1 = world_to_grid(p.y + hh + margin, origin_y, pour_pitch, pour_rows)
+        let pad_ov = p.clearance_override ?? 0.0
         for py in py0..=py1 {
             let ry0 = origin_y + py.to_f64() * pour_pitch
             let ry1 = ry0 + pour_pitch
@@ -576,23 +621,27 @@ pub fn build_pour_context(
                     if zi < 0 { continue }
                     let z = zones[zi.to_u64()]
                     if z.net_id != p.net_id { continue }
-                    let conn_mode = match z.pad_connect {
+                    let raw_mode = p.zone_connect ?? z.pad_connect
+                    let conn_mode = match raw_mode {
                         .Solid => ZonePadConnect.Solid
                         .None => ZonePadConnect.None
-                        .ThruHoleOnly => if p.is_thru { ZonePadConnect.Solid } else { ZonePadConnect.Thermal }
+                        .ThruHoleOnly => if p.is_thru { ZonePadConnect.Thermal } else { ZonePadConnect.Solid }
                         .Thermal => ZonePadConnect.Thermal
                     }
+                    let eff_tgap = p.thermal_gap ?? z.thermal_gap
+                    let eff_tbridge = p.thermal_bridge_width ?? z.thermal_bridge_width
                     match conn_mode {
                         .Solid => {}
                         .None => {
-                            if d < z.clearance + 0.002 {
+                            let iso_clr = geom_max(z.clearance, pad_ov)
+                            if d < iso_clr + 0.002 {
                                 static_grid[pidx] = -1
                             }
                         }
                         .Thermal | .ThruHoleOnly => {
-                            if d > 0.0 && d < z.thermal_gap {
-                                let half_spoke = if z.thermal_bridge_width * 0.5 > pour_pitch * 0.75 {
-                                    z.thermal_bridge_width * 0.5
+                            if d > 0.0 && d < eff_tgap {
+                                let half_spoke = if eff_tbridge * 0.5 > pour_pitch * 0.75 {
+                                    eff_tbridge * 0.5
                                 } else {
                                     pour_pitch * 0.75
                                 }
@@ -608,10 +657,12 @@ pub fn build_pour_context(
         }
     }
 
-    // Pass B: Foreign pad clearance (runs strictly after Pass A so foreign clearance ALWAYS wins)
+    // Pass B: Foreign pad clearance + PTH drill min_hole_clearance (runs strictly after Pass A so foreign clearance ALWAYS wins)
+    let hole_clr_floor = if b.rules.min_hole_clearance > 0.0 { b.rules.min_hole_clearance } else { 0.0 }
     for p in pads {
         let hw = p.w * 0.5
         let hh = p.h * 0.5
+        let pad_ov = p.clearance_override ?? 0.0
         let margin = max_clearance + pour_pitch + 0.01
         let px0 = world_to_grid(p.x - hw - margin, origin_x, pour_pitch, pour_cols)
         let px1 = world_to_grid(p.x + hw + margin, origin_x, pour_pitch, pour_cols)
@@ -632,10 +683,67 @@ pub fn build_pour_context(
                     let z = zones[zi.to_u64()]
                     if p.net_id != z.net_id {
                         let pair_clr = b.rules.pairwise_clearance(z.net_id, p.net_id)
-                        let req = (if z.clearance > pair_clr { z.clearance } else { pair_clr }) + 0.002
+                        let req = geom_max(geom_max(z.clearance, pair_clr), pad_ov) + 0.002
                         if d < req {
                             static_grid[pidx] = -1
                         }
+                    }
+                }
+            }
+        }
+        // PTH drill wall clearance across all copper layers against foreign pours
+        let p_full = p.to_pad()
+        if pad_has_drill(p_full) {
+            let hole_req = geom_max(hole_clr_floor, pad_ov) + 0.002
+            if hole_req > 0.002 {
+                let dc = pad_drill_capsule(p_full)
+                let cb = capsule_bounds(dc)
+                let hmargin = hole_req + pour_pitch
+                let hx0 = world_to_grid(cb.min_x - hmargin, origin_x, pour_pitch, pour_cols)
+                let hx1 = world_to_grid(cb.max_x + hmargin, origin_x, pour_pitch, pour_cols)
+                let hy0 = world_to_grid(cb.min_y - hmargin, origin_y, pour_pitch, pour_rows)
+                let hy1 = world_to_grid(cb.max_y + hmargin, origin_y, pour_pitch, pour_rows)
+                for py in hy0..=hy1 {
+                    let ry0 = origin_y + py.to_f64() * pour_pitch
+                    let ry1 = ry0 + pour_pitch
+                    for px in hx0..=hx1 {
+                        let rx0 = origin_x + px.to_f64() * pour_pitch
+                        let rx1 = rx0 + pour_pitch
+                        if dist_aabb_to_capsule(rx0, ry0, rx1, ry1, dc) < hole_req {
+                            for l in 0..layers {
+                                let pidx = pour_cell_idx(pour_cols, pour_rows, l, px, py)
+                                let zi = static_grid[pidx]
+                                if zi >= 0 && zones[zi.to_u64()].net_id != p.net_id {
+                                    static_grid[pidx] = -1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass C: NPTH drill walls against ALL pours on ALL copper layers regardless of net
+    for h in b.npth_holes {
+        if !npth_is_finite(h) { continue }
+        let dc = npth_capsule(h)
+        let cb = capsule_bounds(dc)
+        let npth_req = geom_max(hole_clr_floor, h.clearance_override ?? 0.0) + 0.002
+        let hmargin = npth_req + pour_pitch
+        let hx0 = world_to_grid(cb.min_x - hmargin, origin_x, pour_pitch, pour_cols)
+        let hx1 = world_to_grid(cb.max_x + hmargin, origin_x, pour_pitch, pour_cols)
+        let hy0 = world_to_grid(cb.min_y - hmargin, origin_y, pour_pitch, pour_rows)
+        let hy1 = world_to_grid(cb.max_y + hmargin, origin_y, pour_pitch, pour_rows)
+        for py in hy0..=hy1 {
+            let ry0 = origin_y + py.to_f64() * pour_pitch
+            let ry1 = ry0 + pour_pitch
+            for px in hx0..=hx1 {
+                let rx0 = origin_x + px.to_f64() * pour_pitch
+                let rx1 = rx0 + pour_pitch
+                if dist_aabb_to_capsule(rx0, ry0, rx1, ry1, dc) < npth_req {
+                    for l in 0..layers {
+                        static_grid[pour_cell_idx(pour_cols, pour_rows, l, px, py)] = -1
                     }
                 }
             }
@@ -650,6 +758,7 @@ pub fn build_pour_context(
         pour_pitch
         max_clearance
         min_clearance: b.rules.min_clearance
+        min_hole_clearance: hole_clr_floor
         default_nc: def_nc
         net_classes: move pour_net_classes
         zones: move zones
@@ -841,10 +950,12 @@ pub fn compute_dynamic_pour(
         }
     }
 
-    // 2. Carve foreign routed through-vias across all copper layers
+    // 2. Carve foreign routed through-vias across all copper layers (copper + hole-wall clearance)
     for v in vias {
         let v_r = v.size * 0.5
-        let via_margin = v_r + ctx.max_clearance + pp + 0.01
+        let vd_r = v.drill * 0.5
+        let via_hole_req = if ctx.min_hole_clearance > 0.0 { vd_r + ctx.min_hole_clearance + 0.002 } else { 0.0 }
+        let via_margin = geom_max(v_r + ctx.max_clearance, via_hole_req) + pp + 0.01
         let px0 = world_to_grid(v.x - via_margin, origin_x, pp, pcols)
         let px1 = world_to_grid(v.x + via_margin, origin_x, pp, pcols)
         let py0 = world_to_grid(v.y - via_margin, origin_y, pp, prows)
@@ -864,7 +975,8 @@ pub fn compute_dynamic_pour(
                     if z.net_id == v.net_id { continue }
                     let pair_clr = ctx.pairwise_clearance(z.net_id, v.net_id)
                     let eff_clr = if z.clearance > pair_clr { z.clearance } else { pair_clr }
-                    let req = v_r + eff_clr + 0.002
+                    let cu_req = v_r + eff_clr + 0.002
+                    let req = if via_hole_req > cu_req { via_hole_req } else { cu_req }
                     if d < req {
                         work[pidx] = -1
                     }
@@ -1873,4 +1985,139 @@ test "copper pour clips to non-rectangular outline, carves rectangular cutout, e
         assert !(cx > 10.0 && cy > 10.0)
         assert !(cx > 3.0 && cx < 7.0 && cy > 3.0 && cy < 7.0)
     }
+}
+
+test "thru_hole_only gives PTH pads thermal relief and SMD pads solid copper connection" {
+    let src = """
+(kicad_pcb
+  (version 20260101)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (gr_rect (start 0 0) (end 20 12) (layer "Edge.Cuts"))
+  (zone
+    (net "GND")
+    (layer "F.Cu")
+    (connect_pads thru_hole_only (clearance 0.2))
+    (fill yes (thermal_gap 0.6) (thermal_bridge_width 0.2) (island_removal_mode 0))
+    (polygon (pts (xy 0.5 0.5) (xy 19.5 0.5) (xy 19.5 11.5) (xy 0.5 11.5)))
+  )
+  (footprint "J1" (at 6 6)
+    (property "Reference" "J1")
+    (pad "1" thru_hole rect (at 0 0) (size 1.6 1.6) (drill 0.8) (layers "*.Cu") (net "GND"))
+  )
+  (footprint "U1" (at 14 6)
+    (property "Reference" "U1")
+    (pad "1" smd rect (at 0 0) (size 1.6 1.6) (layers "F.Cu") (net "GND"))
+  )
+)
+"""
+    let b = parse_kicad_pcb("thru_hole_only_test", src)?
+    let st = init_router(b, .PathFinder)
+    // Check static_grid diagonal cells at (pad.x + 1.0, pad.y + 1.0):
+    // Distance from 1.6x1.6 rect (half=0.8) to (1.0, 1.0) is hypot(0.2, 0.2) = 0.283 < 0.6 thermal_gap,
+    // and off-axis (1.0 > half_spoke), so Thermal carves it (-1) while Solid keeps it (>= 0).
+    let pth_px = world_to_grid(7.0, st.origin_x, st.pour.pour_pitch, st.pour.pour_cols)
+    let pth_py = world_to_grid(7.0, st.origin_y, st.pour.pour_pitch, st.pour.pour_rows)
+    let pth_diag = st.pour.static_grid[pour_cell_idx(st.pour.pour_cols, st.pour.pour_rows, 0, pth_px, pth_py)]
+    assert pth_diag < 0
+
+    let smd_px = world_to_grid(15.0, st.origin_x, st.pour.pour_pitch, st.pour.pour_cols)
+    let smd_py = world_to_grid(7.0, st.origin_y, st.pour.pour_pitch, st.pour.pour_rows)
+    let smd_diag = st.pour.static_grid[pour_cell_idx(st.pour.pour_cols, st.pour.pour_rows, 0, smd_px, smd_py)]
+    assert smd_diag >= 0
+}
+
+test "pour honors pad > footprint > zone zone_connect, thermal_gap, thermal_bridge_width, and pad clearance overrides" {
+    let src = """
+(kicad_pcb
+  (version 20260101)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (gr_rect (start 0 0) (end 30 14) (layer "Edge.Cuts"))
+  (zone
+    (net "GND")
+    (layer "F.Cu")
+    (connect_pads (clearance 0.2))
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.2) (island_removal_mode 0))
+    (polygon (pts (xy 0.5 0.5) (xy 29.5 0.5) (xy 29.5 13.5) (xy 0.5 13.5)))
+  )
+  (footprint "FP_SOLID" (at 6 7)
+    (zone_connect 2)
+    (pad "1" thru_hole rect (at 0 0) (size 1.6 1.6) (drill 0.8) (layers "*.Cu") (net "GND"))
+    (pad "2" thru_hole rect (at 6 0) (size 1.6 1.6) (drill 0.8) (layers "*.Cu") (net "GND") (zone_connect 0))
+  )
+  (footprint "FP_TGAP" (at 18 7)
+    (thermal_gap 0.9)
+    (pad "1" thru_hole rect (at 0 0) (size 1.6 1.6) (drill 0.8) (layers "*.Cu") (net "GND"))
+  )
+  (footprint "FID1" (at 24 7)
+    (pad "" smd circle (at 0 0) (size 1.0 1.0) (layers "F.Cu") (clearance 0.6))
+  )
+)
+"""
+    let b = parse_kicad_pcb("pour_overrides_test", src)?
+    let st = init_router(b, .PathFinder)
+    let pcols = st.pour.pour_cols
+    let prows = st.pour.pour_rows
+    let pp = st.pour.pour_pitch
+
+    // 1. FP_SOLID pad 1 at (6, 7): inherits footprint (zone_connect 2) -> Solid; diagonal (7.0, 8.0) stays filled
+    let s1x = world_to_grid(7.0, st.origin_x, pp, pcols)
+    let s1y = world_to_grid(8.0, st.origin_y, pp, prows)
+    assert st.pour.static_grid[pour_cell_idx(pcols, prows, 0, s1x, s1y)] >= 0
+
+    // 2. FP_SOLID pad 2 at (12, 7): pad (zone_connect 0) overrides footprint -> None; on-axis spoke (13.0, 7.0) is carved
+    let n2x = world_to_grid(13.0, st.origin_x, pp, pcols)
+    let n2y = world_to_grid(7.0, st.origin_y, pp, prows)
+    assert st.pour.static_grid[pour_cell_idx(pcols, prows, 0, n2x, n2y)] < 0
+
+    // 3. FP_TGAP pad 1 at (18, 7): footprint (thermal_gap 0.9) overrides zone 0.3; diagonal at (19.3, 8.3)
+    //    (dist from 1.6x1.6 rect = hypot(0.5, 0.5) = 0.707 < 0.9) is carved!
+    let tgx = world_to_grid(19.3, st.origin_x, pp, pcols)
+    let tgy = world_to_grid(8.3, st.origin_y, pp, prows)
+    assert st.pour.static_grid[pour_cell_idx(pcols, prows, 0, tgx, tgy)] < 0
+
+    // 4. FID1 at (24, 7): radius 0.5 + clearance 0.6 = 1.1; cell at (25.0, 7.0) (dist 0.5 < 0.6) must be carved!
+    let fx = world_to_grid(25.0, st.origin_x, pp, pcols)
+    let fy = world_to_grid(7.0, st.origin_y, pp, prows)
+    assert st.pour.static_grid[pour_cell_idx(pcols, prows, 0, fx, fy)] < 0
+}
+
+test "pour carves NPTH min_hole_clearance on all copper layers with drill offset" {
+    let pcb = """
+(kicad_pcb
+  (version 20260101)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (gr_rect (start 0 0) (end 20 14) (layer "Edge.Cuts"))
+  (zone
+    (net "GND")
+    (layer "F.Cu")
+    (connect_pads yes (clearance 0.2))
+    (polygon (pts (xy 0.5 0.5) (xy 19.5 0.5) (xy 19.5 13.5) (xy 0.5 13.5)))
+  )
+  (zone
+    (net "GND")
+    (layer "B.Cu")
+    (connect_pads yes (clearance 0.2))
+    (polygon (pts (xy 0.5 0.5) (xy 19.5 0.5) (xy 19.5 13.5) (xy 0.5 13.5)))
+  )
+  (footprint "H1" (at 10 7)
+    (pad "" np_thru_hole circle (at 0 0) (size 2.0 2.0) (drill 2.0 (offset 1.0 0.0)) (layers "*.Cu" "*.Mask"))
+  )
+  (footprint "J1" (at 3 7)
+    (pad "1" thru_hole circle (at 0 0) (size 1.2 1.2) (drill 0.6) (layers "*.Cu") (net "GND"))
+  )
+)
+"""
+    let pro = """
+{"board":{"design_settings":{"rules":{"min_hole_clearance":0.5}}}}
+"""
+    let b = parse_kicad_pcb_with_pro("pour_npth_test", pcb, .Some(pro))?
+    let st = init_router(b, .PathFinder)
+    let pcols = st.pour.pour_cols
+    let prows = st.pour.pour_rows
+    let pp = st.pour.pour_pitch
+    // Drill is centered at (11.0, 7.0) with radius 1.0 + min_hole_clearance 0.5 = 1.5 -> (12.3, 7.0) is carved on BOTH F.Cu and B.Cu
+    let hx = world_to_grid(12.3, st.origin_x, pp, pcols)
+    let hy = world_to_grid(7.0, st.origin_y, pp, prows)
+    assert st.pour.static_grid[pour_cell_idx(pcols, prows, 0, hx, hy)] < 0
+    assert st.pour.static_grid[pour_cell_idx(pcols, prows, 1, hx, hy)] < 0
 }

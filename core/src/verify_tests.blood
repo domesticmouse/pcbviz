@@ -290,6 +290,7 @@ fn gen_kicad_like_src(mut t: std.Tape) -> str {
             let rot = angles[t.pick(7)]
             let sh = shapes[t.pick(4)]
             let pt = ptypes[t.pick(3)]
+            let zc_vals: [str; 6] = ["-1", "0", "1", "2", "3", "99"]
             let fx = if t.pick(5) == 0 { gen_coord_str(mut t) } else { "${t.uint_span(0, 25)}" }
             let fy = if t.pick(5) == 0 { gen_coord_str(mut t) } else { "${t.uint_span(0, 25)}" }
             out.push_str("(footprint \"F\" (at ")
@@ -298,7 +299,18 @@ fn gen_kicad_like_src(mut t: std.Tape) -> str {
             out.push_str(fy)
             out.push_str(" ")
             out.push_str(rot)
-            out.push_str(") (property \"Reference\" \"U")
+            out.push_str(") ")
+            if t.bool() {
+                out.push_str("(zone_connect ")
+                out.push_str(zc_vals[t.pick(6)])
+                out.push_str(") ")
+            }
+            if t.bool() {
+                out.push_str("(clearance ")
+                out.push_str(if t.pick(4) == 0 { gen_coord_str(mut t) } else { "0.4" })
+                out.push_str(") ")
+            }
+            out.push_str("(property \"Reference\" \"U")
             out.push_u64(i)
             out.push_str("\") (pad \"1\" ")
             out.push_str(pt)
@@ -306,7 +318,29 @@ fn gen_kicad_like_src(mut t: std.Tape) -> str {
             out.push_str(sh)
             out.push_str(" (at 1 0 ")
             out.push_str(angles[t.pick(7)])
-            out.push_str(") (size 1.0 1.2) (drill oval 0.5 0.4) (layers \"*.Cu\") ")
+            out.push_str(") (size 1.0 1.2) ")
+            if t.bool() {
+                let ox = if t.pick(4) == 0 { gen_coord_str(mut t) } else { "0.15" }
+                let oy = if t.pick(4) == 0 { gen_coord_str(mut t) } else { "-0.1" }
+                out.push_str("(drill oval 0.5 0.4 (offset ")
+                out.push_str(ox)
+                out.push_str(" ")
+                out.push_str(oy)
+                out.push_str(")) ")
+            } else {
+                out.push_str("(drill 0.5) ")
+            }
+            if t.bool() {
+                out.push_str("(zone_connect ")
+                out.push_str(zc_vals[t.pick(6)])
+                out.push_str(") (thermal_gap 0.3) (thermal_bridge_width 0.25) ")
+            }
+            if t.bool() {
+                out.push_str("(clearance ")
+                out.push_str(if t.pick(4) == 0 { gen_coord_str(mut t) } else { "0.6" })
+                out.push_str(") ")
+            }
+            out.push_str("(layers \"*.Cu\") ")
             if use_high_nets {
                 let ni = t.pick(3)
                 out.push_str("(net ")
@@ -446,6 +480,10 @@ struct SynthBoardSpec {
     ko_gx: u64
     ko_gy: u64
     ko_via_only: bool
+    has_npth: bool
+    npth_gx: u64
+    npth_gy: u64
+    npth_oval: bool
     has_power_class: bool
 }
 
@@ -504,6 +542,21 @@ fn gen_synth_board_spec(mut t: std.Tape, max_nets: u64, allow_smd: bool) -> Synt
         }
     }
 
+    let has_npth = false
+    let npth_gx: u64 = 1
+    let npth_gy: u64 = 1
+    let npth_oval = false
+    if t.bool() {
+        let nx = t.uint_span(3, cols - 4)
+        let ny = t.uint_span(3, rows - 4)
+        if !slot_occupied(pads, nx, ny, 3) {
+            has_npth = true
+            npth_gx = nx
+            npth_gy = ny
+            npth_oval = t.bool()
+        }
+    }
+
     let has_power_class = t.bool()
 
     SynthBoardSpec {
@@ -515,6 +568,10 @@ fn gen_synth_board_spec(mut t: std.Tape, max_nets: u64, allow_smd: bool) -> Synt
         ko_gx
         ko_gy
         ko_via_only
+        has_npth
+        npth_gx
+        npth_gy
+        npth_oval
         has_power_class
     }
 }
@@ -583,13 +640,20 @@ fn build_synth_board(spec: SynthBoardSpec) -> Board {
             y: wy
             w: 0.32
             h: 0.32
+            rot_deg: 0.0
             shape: .Circle
             drill_w: if sp.is_thru { 0.2 } else { 0.0 }
             drill_h: if sp.is_thru { 0.2 } else { 0.0 }
+            drill_offset_x: 0.0
+            drill_offset_y: 0.0
             net_id: sp.net_id
             is_thru: sp.is_thru
             layer_mask: sp.layer_mask
             edge_exempt: false
+            zone_connect: .None
+            thermal_gap: .None
+            thermal_bridge_width: .None
+            clearance_override: .None
         })
     }
 
@@ -625,12 +689,29 @@ fn build_synth_board(spec: SynthBoardSpec) -> Board {
         }
     }
 
+    let npth_holes: Vec<NpthHole> = []
+    if spec.has_npth {
+        let nx = (spec.npth_gx.to_f64() + 0.5) * pitch
+        let ny = (spec.npth_gy.to_f64() + 0.5) * pitch
+        npth_holes.push(NpthHole {
+            x: nx
+            y: ny
+            drill_w: 0.40
+            drill_h: if spec.npth_oval { 0.65 } else { 0.40 }
+            rot_deg: if spec.npth_oval { 45.0 } else { 0.0 }
+            drill_offset_x: 0.0
+            drill_offset_y: 0.0
+            clearance_override: .None
+        })
+    }
+
     Board {
         name: "synth"
         copper_layers: move copper_layers
         power_layer_mask: 0u32
         nets: move nets
         pads: move pads
+        npth_holes: move npth_holes
         edge_lines: move edge_lines
         edge_circles: []
         outlines: []
@@ -753,13 +834,13 @@ fn make_mutation_fixture_board() -> Board {
     let bh = 10.0 * pitch
     let pads: Vec<Pad> = [
         // Net 1: thru-hole at (2, 3) and (8, 3)
-        Pad { fp_ref: "J1", number: "1", x: 2.5 * pitch, y: 3.5 * pitch, w: 0.32, h: 0.32, shape: .Circle, drill_w: 0.2, drill_h: 0.2, net_id: 1, is_thru: true, layer_mask: 15, edge_exempt: false },
-        Pad { fp_ref: "J2", number: "1", x: 8.5 * pitch, y: 3.5 * pitch, w: 0.32, h: 0.32, shape: .Circle, drill_w: 0.2, drill_h: 0.2, net_id: 1, is_thru: true, layer_mask: 15, edge_exempt: false },
+        Pad { fp_ref: "J1", number: "1", x: 2.5 * pitch, y: 3.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, drill_w: 0.2, drill_h: 0.2, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: true, layer_mask: 15, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None },
+        Pad { fp_ref: "J2", number: "1", x: 8.5 * pitch, y: 3.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, drill_w: 0.2, drill_h: 0.2, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: true, layer_mask: 15, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None },
         // Net 2: thru-hole at (2, 5) and (8, 5)
-        Pad { fp_ref: "J1", number: "2", x: 2.5 * pitch, y: 5.5 * pitch, w: 0.32, h: 0.32, shape: .Circle, drill_w: 0.2, drill_h: 0.2, net_id: 2, is_thru: true, layer_mask: 15, edge_exempt: false },
-        Pad { fp_ref: "J2", number: "2", x: 8.5 * pitch, y: 5.5 * pitch, w: 0.32, h: 0.32, shape: .Circle, drill_w: 0.2, drill_h: 0.2, net_id: 2, is_thru: true, layer_mask: 15, edge_exempt: false },
+        Pad { fp_ref: "J1", number: "2", x: 2.5 * pitch, y: 5.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, drill_w: 0.2, drill_h: 0.2, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 2, is_thru: true, layer_mask: 15, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None },
+        Pad { fp_ref: "J2", number: "2", x: 8.5 * pitch, y: 5.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, drill_w: 0.2, drill_h: 0.2, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 2, is_thru: true, layer_mask: 15, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None },
         // Net 3: single foreign SMD pad on F.Cu at (5, 8)
-        Pad { fp_ref: "TP1", number: "1", x: 5.5 * pitch, y: 8.5 * pitch, w: 0.32, h: 0.32, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 3, is_thru: false, layer_mask: 1, edge_exempt: false }
+        Pad { fp_ref: "TP1", number: "1", x: 5.5 * pitch, y: 8.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 3, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None }
     ]
     Board {
         name: "mutation_4l"
@@ -771,6 +852,7 @@ fn make_mutation_fixture_board() -> Board {
             Net { id: 3, name: "NET_3" }
         ]
         pads: move pads
+        npth_holes: []
         edge_lines: [
             EdgeLine { x1: 0.0, y1: 0.0, x2: bw, y2: 0.0 },
             EdgeLine { x1: bw, y1: 0.0, x2: bw, y2: bh },
@@ -819,8 +901,8 @@ fn make_polygon_keepout_4l() -> (Board, RouterState) {
     let bh = 10.0 * pitch
     let pads: Vec<Pad> = [
         // Net 1: thru-hole at (2, 3) and (8, 3)
-        Pad { fp_ref: "J1", number: "1", x: 2.5 * pitch, y: 3.5 * pitch, w: 0.32, h: 0.32, shape: .Circle, drill_w: 0.2, drill_h: 0.2, net_id: 1, is_thru: true, layer_mask: 15, edge_exempt: false },
-        Pad { fp_ref: "J2", number: "1", x: 8.5 * pitch, y: 3.5 * pitch, w: 0.32, h: 0.32, shape: .Circle, drill_w: 0.2, drill_h: 0.2, net_id: 1, is_thru: true, layer_mask: 15, edge_exempt: false }
+        Pad { fp_ref: "J1", number: "1", x: 2.5 * pitch, y: 3.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, drill_w: 0.2, drill_h: 0.2, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: true, layer_mask: 15, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None },
+        Pad { fp_ref: "J2", number: "1", x: 8.5 * pitch, y: 3.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, drill_w: 0.2, drill_h: 0.2, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: true, layer_mask: 15, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None }
     ]
     // Non-rectangular concave L-shaped Keepout Zone on F.Cu:
     //   AABB is [4, 6] x [1, 3] in grid units.
@@ -845,6 +927,7 @@ fn make_polygon_keepout_4l() -> (Board, RouterState) {
         power_layer_mask: 0u32
         nets: [Net { id: 1, name: "NET_1" }]
         pads: move pads
+        npth_holes: []
         edge_lines: [
             EdgeLine { x1: 0.0, y1: 0.0, x2: bw, y2: 0.0 },
             EdgeLine { x1: bw, y1: 0.0, x2: bw, y2: bh },
@@ -1281,11 +1364,11 @@ priv fn make_clean_routed_6l() -> (Board, RouterState) {
     let bcu_mask: u32 = 1u32 << 5u32
     let pads: Vec<Pad> = [
         // Net 1: SMD pads on B.Cu (bit 5) at (2, 3) and (8, 3)
-        Pad { fp_ref: "U1", number: "1", x: 2.5 * pitch, y: 3.5 * pitch, w: 0.32, h: 0.32, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 1, is_thru: false, layer_mask: bcu_mask, edge_exempt: false },
-        Pad { fp_ref: "U2", number: "1", x: 8.5 * pitch, y: 3.5 * pitch, w: 0.32, h: 0.32, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 1, is_thru: false, layer_mask: bcu_mask, edge_exempt: false },
+        Pad { fp_ref: "U1", number: "1", x: 2.5 * pitch, y: 3.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: false, layer_mask: bcu_mask, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None },
+        Pad { fp_ref: "U2", number: "1", x: 8.5 * pitch, y: 3.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: false, layer_mask: bcu_mask, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None },
         // Net 2: SMD pads on B.Cu (bit 5) at (2, 5) and (8, 5)
-        Pad { fp_ref: "U1", number: "2", x: 2.5 * pitch, y: 5.5 * pitch, w: 0.32, h: 0.32, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 2, is_thru: false, layer_mask: bcu_mask, edge_exempt: false },
-        Pad { fp_ref: "U2", number: "2", x: 8.5 * pitch, y: 5.5 * pitch, w: 0.32, h: 0.32, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 2, is_thru: false, layer_mask: bcu_mask, edge_exempt: false }
+        Pad { fp_ref: "U1", number: "2", x: 2.5 * pitch, y: 5.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 2, is_thru: false, layer_mask: bcu_mask, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None },
+        Pad { fp_ref: "U2", number: "2", x: 8.5 * pitch, y: 5.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 2, is_thru: false, layer_mask: bcu_mask, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None }
     ]
     let b = Board {
         name: "mutation_6l"
@@ -1296,6 +1379,7 @@ priv fn make_clean_routed_6l() -> (Board, RouterState) {
             Net { id: 2, name: "NET_2" }
         ]
         pads: move pads
+        npth_holes: []
         edge_lines: [
             EdgeLine { x1: 0.0, y1: 0.0, x2: bw, y2: 0.0 },
             EdgeLine { x1: bw, y1: 0.0, x2: bw, y2: bh },
@@ -1672,6 +1756,166 @@ test "verify.breaks: audit_physical_drc catches outline, cutout, edge clearance,
         "drc_keepout_copper_body_protrusion",
         ko_body_res,
         verify.BreakOptions { op: .Some("verify_physical_drc"), kind: .Some(.Custom("phys_keepout_track")) }
+    ))
+
+    verify.assert_all_break(checks)
+}
+
+test "verify.breaks: audit_physical_drc catches NPTH min_hole_clearance, min_hole_to_hole, and pad clearance override violations" {
+    let checks: Vec<verify.BreakVerdict> = []
+
+    // Mutant 1: Routed track violating NPTH min_hole_clearance (with drill offset)
+    let npth_track_res = verify.simulate(
+        "mutant_npth_track_clearance",
+        verify.CampaignOptions { seed: 1361, trials: 4, max_steps: 1, name: "mutant_npth_track_clearance" }
+    ) { mut t, mut _reach =>
+        let _ = t.pick(2)
+        let pcb = """
+(kicad_pcb
+  (version 20260101)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (gr_rect (start 0 0) (end 16 12) (layer "Edge.Cuts"))
+  (footprint "H1" (at 8 5.2)
+    (pad "" np_thru_hole circle (at 0 0) (size 1.6 1.6) (drill 1.6 (offset 0.0 0.8)) (layers "*.Cu" "*.Mask"))
+  )
+  (footprint "J1" (at 2.2 6.0) (pad "1" thru_hole circle (at 0 0) (size 0.8 0.8) (drill 0.4) (layers "*.Cu") (net "SIG")))
+  (footprint "J2" (at 13.8 6.0) (pad "1" thru_hole circle (at 0 0) (size 0.8 0.8) (drill 0.4) (layers "*.Cu") (net "SIG")))
+)
+"""
+        let pro = """
+{"board":{"design_settings":{"rules":{"min_hole_clearance":0.35}}}}
+"""
+        let b = parse_kicad_pcb_with_pro("mut_npth_tr", pcb, .Some(pro)) catch { ParseError { message, .. } => return verify.Check.fail("parse", .Custom("parse"), message) }
+        let st = init_router(b, .PathFinder)
+        run_to_end(mut st)
+        assert audit_routed_board_full(b, st) is .None
+        let sx = st.conns[0].src.x
+        let sy = st.conns[0].src.y
+        let dx = st.conns[0].dst.x
+        let dy = st.conns[0].dst.y
+        // Straight line through y=6.0 cuts right across the offset NPTH drill centered at (8.0, 6.0)
+        st.routes[0].cells = [cidx(st, 0, sx, sy), cidx(st, 0, dx, dy)]
+        audit_to_check(audit_physical_drc(b, st, b.rules.min_clearance))
+    }
+    checks.push(verify.breaks(
+        "drc_npth_track_clearance",
+        npth_track_res,
+        verify.BreakOptions { op: .Some("verify_physical_drc"), kind: .Some(.Custom("phys_npth_clearance")) }
+    ))
+
+    // Mutant 2: Routed via violating min_hole_to_hole against NPTH (outside copper clearance, inside hole-to-hole)
+    let npth_h2h_res = verify.simulate(
+        "mutant_via_npth_hole_to_hole",
+        verify.CampaignOptions { seed: 1362, trials: 4, max_steps: 1, name: "mutant_via_npth_hole_to_hole" }
+    ) { mut t, mut _reach =>
+        let _ = t.pick(2)
+        let pcb = """
+(kicad_pcb
+  (version 20260101)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (gr_rect (start 0 0) (end 16 12) (layer "Edge.Cuts"))
+  (footprint "H1" (at 8.0 6.0)
+    (pad "" np_thru_hole circle (at 0 0) (size 1.6 1.6) (drill 1.6) (layers "*.Cu" "*.Mask"))
+  )
+  (footprint "J1" (at 2.2 6.0) (pad "1" thru_hole circle (at 0 0) (size 0.8 0.8) (drill 0.4) (layers "*.Cu") (net "SIG")))
+  (footprint "J2" (at 13.8 6.0) (pad "1" thru_hole circle (at 0 0) (size 0.8 0.8) (drill 0.4) (layers "*.Cu") (net "SIG")))
+)
+"""
+        let pro = """
+{"board":{"design_settings":{"rules":{"min_hole_clearance":0.25,"min_hole_to_hole":0.95}}}}
+"""
+        let b = parse_kicad_pcb_with_pro("mut_npth_h2h", pcb, .Some(pro)) catch { ParseError { message, .. } => return verify.Check.fail("parse", .Custom("parse"), message) }
+        let st = init_router(b, .PathFinder)
+        run_to_end(mut st)
+        assert audit_routed_board_full(b, st) is .None
+        let sx = st.conns[0].src.x
+        let sy = st.conns[0].src.y
+        let dx = st.conns[0].dst.x
+        let dy = st.conns[0].dst.y
+        // Place via at (8.0, 4.2) -> dist 1.8 from NPTH center (8.0, 6.0), hole_gap = 1.8 - 0.8 - 0.15 = 0.85 < 0.95
+        let vx = world_to_grid(8.0, st.origin_x, st.pitch, st.cols)
+        let vy = world_to_grid(4.2, st.origin_y, st.pitch, st.rows)
+        st.routes[0].cells = [cidx(st, 0, sx, sy), cidx(st, 0, vx, vy), cidx(st, 1, vx, vy), cidx(st, 1, dx, dy)]
+        audit_to_check(audit_physical_drc(b, st, b.rules.min_clearance))
+    }
+    checks.push(verify.breaks(
+        "drc_via_npth_min_hole_to_hole",
+        npth_h2h_res,
+        verify.BreakOptions { op: .Some("verify_physical_drc"), kind: .Some(.Custom("phys_min_hole_to_hole")) }
+    ))
+
+    // Mutant 3: Routed via violating min_hole_to_hole against a same-net PTH drill
+    let pth_h2h_res = verify.simulate(
+        "mutant_via_pth_hole_to_hole",
+        verify.CampaignOptions { seed: 1363, trials: 4, max_steps: 1, name: "mutant_via_pth_hole_to_hole" }
+    ) { mut t, mut _reach =>
+        let _ = t.pick(2)
+        let pcb = """
+(kicad_pcb
+  (version 20260101)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (gr_rect (start 0 0) (end 16 12) (layer "Edge.Cuts"))
+  (footprint "J1" (at 3.0 6.0) (pad "1" thru_hole circle (at 0 0) (size 1.2 1.2) (drill 0.8) (layers "*.Cu") (net "SIG")))
+  (footprint "J2" (at 13.0 6.0) (pad "1" thru_hole circle (at 0 0) (size 1.2 1.2) (drill 0.8) (layers "*.Cu") (net "SIG")))
+)
+"""
+        let pro = """
+{"board":{"design_settings":{"rules":{"min_hole_to_hole":0.95}}}}
+"""
+        let b = parse_kicad_pcb_with_pro("mut_pth_h2h", pcb, .Some(pro)) catch { ParseError { message, .. } => return verify.Check.fail("parse", .Custom("parse"), message) }
+        let st = init_router(b, .PathFinder)
+        run_to_end(mut st)
+        assert audit_routed_board_full(b, st) is .None
+        let sx = st.conns[0].src.x
+        let sy = st.conns[0].src.y
+        let dx = st.conns[0].dst.x
+        let dy = st.conns[0].dst.y
+        // Place same-net via at (4.2, 6.0): dist 1.2 from J1 drill (r=0.4) -> hole_gap = 1.2 - 0.4 - 0.15 = 0.65 < 0.95
+        let vx = world_to_grid(4.2, st.origin_x, st.pitch, st.cols)
+        let vy = world_to_grid(6.0, st.origin_y, st.pitch, st.rows)
+        st.routes[0].cells = [cidx(st, 0, sx, sy), cidx(st, 0, vx, vy), cidx(st, 1, vx, vy), cidx(st, 1, dx, dy)]
+        audit_to_check(audit_physical_drc(b, st, b.rules.min_clearance))
+    }
+    checks.push(verify.breaks(
+        "drc_via_pth_min_hole_to_hole",
+        pth_h2h_res,
+        verify.BreakOptions { op: .Some("verify_physical_drc"), kind: .Some(.Custom("phys_min_hole_to_hole")) }
+    ))
+
+    // Mutant 4: Routed track violating pad (clearance 0.8) override (outside default 0.20mm clearance, inside 0.80mm override)
+    let pad_clr_res = verify.simulate(
+        "mutant_pad_clearance_override",
+        verify.CampaignOptions { seed: 1364, trials: 4, max_steps: 1, name: "mutant_pad_clearance_override" }
+    ) { mut t, mut _reach =>
+        let _ = t.pick(2)
+        let pcb = """
+(kicad_pcb
+  (version 20260101)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (gr_rect (start 0 0) (end 16 12) (layer "Edge.Cuts"))
+  (footprint "FID1" (at 8.0 5.0)
+    (pad "" smd circle (at 0 0) (size 1.0 1.0) (layers "F.Cu") (clearance 0.8))
+  )
+  (footprint "J1" (at 2.2 6.0) (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "SIG")))
+  (footprint "J2" (at 13.8 6.0) (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "SIG")))
+)
+"""
+        let b = parse_kicad_pcb("mut_pad_clr", pcb) catch { ParseError { message, .. } => return verify.Check.fail("parse", .Custom("parse"), message) }
+        let st = init_router(b, .PathFinder)
+        run_to_end(mut st)
+        assert audit_routed_board_full(b, st) is .None
+        let sx = st.conns[0].src.x
+        let sy = st.conns[0].src.y
+        let dx = st.conns[0].dst.x
+        let dy = st.conns[0].dst.y
+        // Straight line along y=6.0 passes 1.0mm from FID1 center (r=0.5) -> edge gap = 0.5 - 0.11 = 0.39mm (> 0.20 default, < 0.80 override!)
+        st.routes[0].cells = [cidx(st, 0, sx, sy), cidx(st, 0, dx, dy)]
+        audit_to_check(audit_physical_drc(b, st, b.rules.min_clearance))
+    }
+    checks.push(verify.breaks(
+        "drc_pad_clearance_override",
+        pad_clr_res,
+        verify.BreakOptions { op: .Some("verify_physical_drc"), kind: .Some(.Custom("phys_track_pad_clearance")) }
     ))
 
     verify.assert_all_break(checks)

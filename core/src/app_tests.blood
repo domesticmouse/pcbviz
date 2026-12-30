@@ -642,13 +642,14 @@ test "sparse heatmap_cells matches full-grid history and occupancy after multi-i
             Net { id: 3, name: "N3" }
         ]
         pads: [
-            Pad { fp_ref: "P1", number: "1", x: 1.5 * pitch, y: 1.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 1, is_thru: false, layer_mask: 1, edge_exempt: false },
-            Pad { fp_ref: "P2", number: "1", x: 8.5 * pitch, y: 8.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 1, is_thru: false, layer_mask: 1, edge_exempt: false },
-            Pad { fp_ref: "P3", number: "1", x: 1.5 * pitch, y: 8.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 2, is_thru: false, layer_mask: 1, edge_exempt: false },
-            Pad { fp_ref: "P4", number: "1", x: 8.5 * pitch, y: 1.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 2, is_thru: false, layer_mask: 1, edge_exempt: false },
-            Pad { fp_ref: "P5", number: "1", x: 1.5 * pitch, y: 5.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 3, is_thru: false, layer_mask: 1, edge_exempt: false },
-            Pad { fp_ref: "P6", number: "1", x: 8.5 * pitch, y: 5.5 * pitch, w: 0.3, h: 0.3, shape: .Circle, drill_w: 0.0, drill_h: 0.0, net_id: 3, is_thru: false, layer_mask: 1, edge_exempt: false }
+            Pad { fp_ref: "P1", number: "1", x: 1.5 * pitch, y: 1.5 * pitch, w: 0.3, h: 0.3, rot_deg: 0.0, shape: .Circle, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None },
+            Pad { fp_ref: "P2", number: "1", x: 8.5 * pitch, y: 8.5 * pitch, w: 0.3, h: 0.3, rot_deg: 0.0, shape: .Circle, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None },
+            Pad { fp_ref: "P3", number: "1", x: 1.5 * pitch, y: 8.5 * pitch, w: 0.3, h: 0.3, rot_deg: 0.0, shape: .Circle, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 2, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None },
+            Pad { fp_ref: "P4", number: "1", x: 8.5 * pitch, y: 1.5 * pitch, w: 0.3, h: 0.3, rot_deg: 0.0, shape: .Circle, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 2, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None },
+            Pad { fp_ref: "P5", number: "1", x: 1.5 * pitch, y: 5.5 * pitch, w: 0.3, h: 0.3, rot_deg: 0.0, shape: .Circle, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 3, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None },
+            Pad { fp_ref: "P6", number: "1", x: 8.5 * pitch, y: 5.5 * pitch, w: 0.3, h: 0.3, rot_deg: 0.0, shape: .Circle, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 3, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None }
         ]
+        npth_holes: []
         edge_lines: []
         edge_circles: []
         outlines: []
@@ -1312,4 +1313,34 @@ test "build_board_tris renders triangulated L-outline substrate, cutout bg, and 
     // Count substrate tris (L-shape = 4) and bg tris (2 canvas + 2 cutout = 4)
     assert count_tris_with_color(tris, substrate_col) == 4
     assert count_tris_with_color(tris, bg_col) >= 4
+}
+
+test "build_board_tris renders unplated NPTHs with neutral stroke, no gold copper, even with all copper layers off" {
+    let pcb = """
+(kicad_pcb
+  (version 20260101)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (gr_rect (start 0 0) (end 20 14) (layer "Edge.Cuts"))
+  (footprint "H1" (at 6 7)
+    (pad "" np_thru_hole circle (at 0 0) (size 3.0 3.0) (drill 3.0 (offset 0.5 0.0)) (layers "*.Cu" "*.Mask"))
+  )
+  (footprint "H2" (at 14 7)
+    (pad "" np_thru_hole oval (at 0 0 45) (size 2.0 4.0) (drill oval 2.0 4.0) (layers "*.Cu" "*.Mask"))
+  )
+)
+"""
+    let app = loaded_paused_app(pcb, .PathFinder)
+    assert app.board.npth_holes.len() == 2
+    assert app.board.pads.len() == 0
+    // Turn off ALL copper layers — NPTHs must still render!
+    app.layers.copper_mask = 0u32
+    let tris = build_board_tris(app, 800.0, 600.0)
+    let bg_col = ui.Color.srgb(16, 19, 24, 1.0)
+    let gold_col = ui.Color.srgb(234, 179, 8, 0.95)
+    let npth_stroke = ui.Color.srgb(156, 163, 175, 0.90)
+    assert !has_tri_with_color(tris, gold_col)
+    assert has_tri_with_color(tris, npth_stroke)
+    // Circular NPTH (16 fill + 32 stroke) + Oval NPTH (34 fill + 34 stroke) -> > 2 bg tris and > 30 stroke tris
+    assert count_tris_with_color(tris, bg_col) >= 50
+    assert count_tris_with_color(tris, npth_stroke) >= 60
 }

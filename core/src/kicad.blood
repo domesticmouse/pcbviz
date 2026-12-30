@@ -49,13 +49,66 @@ pub struct Pad {
     pub y: f64
     pub w: f64
     pub h: f64
+    pub rot_deg: f64
     pub shape: PadShape
     pub drill_w: f64
     pub drill_h: f64
+    pub drill_offset_x: f64
+    pub drill_offset_y: f64
     pub net_id: u64
     pub is_thru: bool
     pub layer_mask: u32
     pub edge_exempt: bool
+    pub zone_connect: Option<ZonePadConnect>
+    pub thermal_gap: Option<f64>
+    pub thermal_bridge_width: Option<f64>
+    pub clearance_override: Option<f64>
+}
+
+@derive(Show)
+pub struct NpthHole {
+    pub x: f64
+    pub y: f64
+    pub drill_w: f64
+    pub drill_h: f64
+    pub rot_deg: f64
+    pub drill_offset_x: f64
+    pub drill_offset_y: f64
+    pub clearance_override: Option<f64>
+}
+
+pub fn Pad.drill_center(p: Pad) -> (f64, f64) {
+    if p.drill_offset_x == 0.0 && p.drill_offset_y == 0.0 {
+        return (p.x, p.y)
+    }
+    let (cos_r, sin_r) = cos_sin_deg(-p.rot_deg)
+    (
+        p.x + p.drill_offset_x * cos_r - p.drill_offset_y * sin_r,
+        p.y + p.drill_offset_x * sin_r + p.drill_offset_y * cos_r,
+    )
+}
+
+pub fn NpthHole.drill_center(h: NpthHole) -> (f64, f64) {
+    if h.drill_offset_x == 0.0 && h.drill_offset_y == 0.0 {
+        return (h.x, h.y)
+    }
+    let (cos_r, sin_r) = cos_sin_deg(-h.rot_deg)
+    (
+        h.x + h.drill_offset_x * cos_r - h.drill_offset_y * sin_r,
+        h.y + h.drill_offset_x * sin_r + h.drill_offset_y * cos_r,
+    )
+}
+
+pub fn npth_is_finite(h: NpthHole) -> bool {
+    h.x.is_finite()
+        && h.y.is_finite()
+        && h.drill_w.is_finite()
+        && h.drill_h.is_finite()
+        && h.rot_deg.is_finite()
+        && h.drill_offset_x.is_finite()
+        && h.drill_offset_y.is_finite()
+        && h.drill_w > 0.0
+        && h.drill_h > 0.0
 }
 
 @derive(Copy, Show)
@@ -210,6 +263,7 @@ pub struct Board {
     pub power_layer_mask: u32
     pub nets: Vec<Net>
     pub pads: Vec<Pad>
+    pub npth_holes: Vec<NpthHole>
     pub edge_lines: Vec<EdgeLine>
     pub edge_circles: Vec<EdgeCircle>
     pub outlines: Vec<BoardLoop>
@@ -1083,26 +1137,84 @@ fn is_quarter_turn(deg: f64) -> bool {
     d > 45.0 && d < 135.0
 }
 
-fn find_pad_drill(items: Vec<SExpr>) -> (f64, f64) fails { ParseError } {
+fn find_pad_drill(items: Vec<SExpr>) -> (f64, f64, f64, f64) fails { ParseError } {
     for child in items {
         if child.is_tag("drill") {
             match child {
                 .List(sub) => {
+                    let (ox, oy, _) = find_child_xy(sub, "offset")? ?? (0.0, 0.0, 0.0)
                     let arg1 = atom_at(sub, 1) ?? ""
                     if arg1 == "oval" {
                         let dw = f64_at(sub, 2, 0.0, "drill.w")?
                         let dh = f64_at(sub, 3, dw, "drill.h")?
-                        return (dw, dh)
+                        return (dw, dh, ox, oy)
                     } else {
                         let d = f64_at(sub, 1, 0.0, "drill")?
-                        return (d, d)
+                        return (d, d, ox, oy)
                     }
                 }
                 .Atom(_) => {}
             }
         }
     }
-    (0.0, 0.0)
+    (0.0, 0.0, 0.0, 0.0)
+}
+
+priv fn find_optional_zone_connect(items: Vec<SExpr>) -> Option<ZonePadConnect> {
+    for child in items {
+        if child.is_tag("zone_connect") {
+            if child is .List(sub) {
+                if atom_at(sub, 1) is .Some(raw) {
+                    if raw == "0" {
+                        return .Some(.None)
+                    } else if raw == "1" {
+                        return .Some(.Thermal)
+                    } else if raw == "2" {
+                        return .Some(.Solid)
+                    } else if raw == "3" {
+                        return .Some(.ThruHoleOnly)
+                    } else {
+                        return .None
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_optional_positive_f64(items: Vec<SExpr>, tag: str) -> Option<f64> fails { ParseError } {
+    for child in items {
+        if child.is_tag(tag) {
+            if child is .List(sub) {
+                if atom_at(sub, 1) is .Some(_) {
+                    let v = f64_at(sub, 1, -1.0, tag)?
+                    if v > 0.0 {
+                        return .Some(v)
+                    }
+                    return .None
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_optional_nonneg_f64(items: Vec<SExpr>, tag: str) -> Option<f64> fails { ParseError } {
+    for child in items {
+        if child.is_tag(tag) {
+            if child is .List(sub) {
+                if atom_at(sub, 1) is .Some(_) {
+                    let v = f64_at(sub, 1, -1.0, tag)?
+                    if v >= 0.0 {
+                        return .Some(v)
+                    }
+                    return .None
+                }
+            }
+        }
+    }
+    .None
 }
 
 fn parse_zone_layer_mask(xs: Vec<SExpr>, copper_layers: Vec<str>) -> u32 {
@@ -1759,6 +1871,7 @@ pub fn parse_kicad_pcb_with_pro(name: str, src: str, pro_src: Option<str>) -> Bo
         has_top_level_nets: false
     }
     let pads: Vec<Pad> = []
+    let npth_holes: Vec<NpthHole> = []
     let edge_lines: Vec<EdgeLine> = []
     let edge_circles: Vec<EdgeCircle> = []
     let open_edge_chains: Vec<Vec<Point>> = []
@@ -2033,6 +2146,10 @@ pub fn parse_kicad_pcb_with_pro(name: str, src: str, pro_src: Option<str>) -> Bo
                         let (cos_r, sin_r) = cos_sin_deg(-frot)
                         let fp_ref = ""
                         let fp_val = ""
+                        let fp_zone_connect = find_optional_zone_connect(xs)
+                        let fp_thermal_gap = find_optional_positive_f64(xs, "thermal_gap")?
+                        let fp_thermal_bridge_width = find_optional_positive_f64(xs, "thermal_bridge_width")?
+                        let fp_clearance = find_optional_nonneg_f64(xs, "clearance")?
                         for child in xs {
                             if child.is_tag("property") {
                                 match child {
@@ -2058,50 +2175,80 @@ pub fn parse_kicad_pcb_with_pro(name: str, src: str, pro_src: Option<str>) -> Bo
                                         let shape = parse_pad_shape(pshape_str)
                                         let (lx, ly, prot) = find_child_xy(ps, "at")? ?? (0.0, 0.0, 0.0)
                                         let (raw_w, raw_h, _) = find_child_xy(ps, "size")? ?? (1.0, 1.0, 0.0)
-                                        let (raw_dw, raw_dh) = find_pad_drill(ps)?
-                                        let quarter = is_quarter_turn(prot)
-                                        let pw = if quarter { raw_h } else { raw_w }
-                                        let ph = if quarter { raw_w } else { raw_h }
-                                        let drill_w = if quarter { raw_dh } else { raw_dw }
-                                        let drill_h = if quarter { raw_dw } else { raw_dh }
+                                        let (raw_dw, raw_dh, dox, doy) = find_pad_drill(ps)?
                                         let wx = check_finite(fx + lx * cos_r - ly * sin_r, "pad.x")?
                                         let wy = check_finite(fy + lx * sin_r + ly * cos_r, "pad.y")?
-                                        let net_id = resolve_net_id(mut tbl, ps)
-                                        let is_thru = ptype == "thru_hole" || ptype == "np_thru_hole"
-                                        let lmask: u32 = 0
-                                        for pchild in ps {
-                                            if pchild.is_tag("layers") {
-                                                match pchild {
-                                                    .List(ls) => {
-                                                        for li in 1..ls.len() {
-                                                            if atom_at(ls, li) is .Some(lname) {
-                                                                lmask = lmask | layer_mask_for_name(copper_layers, lname)
+                                        let pad_clearance = find_optional_nonneg_f64(ps, "clearance")?
+                                        let eff_clearance = if pad_clearance.is_some() { pad_clearance } else { fp_clearance }
+                                        if ptype == "np_thru_hole" {
+                                            let dw = if raw_dw > 0.0 { raw_dw } else { raw_w }
+                                            let dh = if raw_dh > 0.0 { raw_dh } else { raw_h }
+                                            npth_holes.push(NpthHole {
+                                                x: wx
+                                                y: wy
+                                                drill_w: dw
+                                                drill_h: dh
+                                                rot_deg: prot
+                                                drill_offset_x: dox
+                                                drill_offset_y: doy
+                                                clearance_override: eff_clearance
+                                            })
+                                        } else {
+                                            let quarter = is_quarter_turn(prot)
+                                            let pw = if quarter { raw_h } else { raw_w }
+                                            let ph = if quarter { raw_w } else { raw_h }
+                                            let drill_w = if quarter { raw_dh } else { raw_dw }
+                                            let drill_h = if quarter { raw_dw } else { raw_dh }
+                                            let net_id = resolve_net_id(mut tbl, ps)
+                                            let is_thru = ptype == "thru_hole"
+                                            let lmask: u32 = 0
+                                            for pchild in ps {
+                                                if pchild.is_tag("layers") {
+                                                    match pchild {
+                                                        .List(ls) => {
+                                                            for li in 1..ls.len() {
+                                                                if atom_at(ls, li) is .Some(lname) {
+                                                                    lmask = lmask | layer_mask_for_name(copper_layers, lname)
+                                                                }
                                                             }
                                                         }
+                                                        .Atom(_) => {}
                                                     }
-                                                    .Atom(_) => {}
                                                 }
                                             }
+                                            if lmask == 0 {
+                                                lmask = if is_thru { layer_mask_for_name(copper_layers, "*.Cu") } else { 1 }
+                                            }
+                                            let edge_exempt = pad_is_edge_exempt(ptype, ps)
+                                            let pad_zone_connect = find_optional_zone_connect(ps)
+                                            let eff_zone_connect = if pad_zone_connect.is_some() { pad_zone_connect } else { fp_zone_connect }
+                                            let pad_thermal_gap = find_optional_positive_f64(ps, "thermal_gap")?
+                                            let eff_thermal_gap = if pad_thermal_gap.is_some() { pad_thermal_gap } else { fp_thermal_gap }
+                                            let pad_thermal_bridge = find_optional_positive_f64(ps, "thermal_bridge_width")?
+                                            let eff_thermal_bridge = if pad_thermal_bridge.is_some() { pad_thermal_bridge } else { fp_thermal_bridge_width }
+                                            pads.push(Pad {
+                                                fp_ref: fp_ref.clone()
+                                                number: move pnum
+                                                x: wx
+                                                y: wy
+                                                w: pw
+                                                h: ph
+                                                rot_deg: prot
+                                                shape
+                                                drill_w
+                                                drill_h
+                                                drill_offset_x: dox
+                                                drill_offset_y: doy
+                                                net_id
+                                                is_thru
+                                                layer_mask: lmask
+                                                edge_exempt
+                                                zone_connect: eff_zone_connect
+                                                thermal_gap: eff_thermal_gap
+                                                thermal_bridge_width: eff_thermal_bridge
+                                                clearance_override: eff_clearance
+                                            })
                                         }
-                                        if lmask == 0 {
-                                            lmask = if is_thru { layer_mask_for_name(copper_layers, "*.Cu") } else { 1 }
-                                        }
-                                        let edge_exempt = pad_is_edge_exempt(ptype, ps)
-                                        pads.push(Pad {
-                                            fp_ref: fp_ref.clone()
-                                            number: move pnum
-                                            x: wx
-                                            y: wy
-                                            w: pw
-                                            h: ph
-                                            shape
-                                            drill_w
-                                            drill_h
-                                            net_id
-                                            is_thru
-                                            layer_mask: lmask
-                                            edge_exempt
-                                        })
                                     }
                                     .Atom(_) => {}
                                 }
@@ -2508,6 +2655,25 @@ pub fn parse_kicad_pcb_with_pro(name: str, src: str, pro_src: Option<str>) -> Bo
                 if pmax_y > max_y { max_y = pmax_y }
             }
         }
+        for h in npth_holes {
+            let hr = (if h.drill_w > h.drill_h { h.drill_w } else { h.drill_h }) * 0.5 + 2.0
+            let hmin_x = check_finite(h.x - hr, "npth_bounds.min_x")?
+            let hmax_x = check_finite(h.x + hr, "npth_bounds.max_x")?
+            let hmin_y = check_finite(h.y - hr, "npth_bounds.min_y")?
+            let hmax_y = check_finite(h.y + hr, "npth_bounds.max_y")?
+            if !has_bounds {
+                min_x = hmin_x
+                max_x = hmax_x
+                min_y = hmin_y
+                max_y = hmax_y
+                has_bounds = true
+            } else {
+                if hmin_x < min_x { min_x = hmin_x }
+                if hmax_x > max_x { max_x = hmax_x }
+                if hmin_y < min_y { min_y = hmin_y }
+                if hmax_y > max_y { max_y = hmax_y }
+            }
+        }
     }
     if !has_bounds {
         min_x = 0.0
@@ -2541,6 +2707,7 @@ pub fn parse_kicad_pcb_with_pro(name: str, src: str, pro_src: Option<str>) -> Bo
         power_layer_mask
         nets: move tbl.nets
         pads: move pads
+        npth_holes: move npth_holes
         edge_lines: move edge_lines
         edge_circles: move edge_circles
         outlines: move outlines
@@ -2779,6 +2946,7 @@ test "polygon Keepout ear-clipping triangulation and concave/circular rasterizat
         power_layer_mask: 0u32
         nets: []
         pads: []
+        npth_holes: []
         edge_lines: [EdgeLine { x1: 0.0, y1: 0.0, x2: 12.0, y2: 12.0 }]
         edge_circles: []
         outlines: []
@@ -3266,4 +3434,70 @@ test "Keepout.blocks_vias parsing (via-only, omitted default, and pad edge_exemp
     assert b.pads[0].edge_exempt
     assert b.pads[1].edge_exempt
     assert !b.pads[2].edge_exempt
+}
+
+test "parse NPTH into Board.npth_holes, drill offsets, and pad/footprint zone_connect + clearance overrides" {
+    let src = """
+(kicad_pcb
+  (version 20260101)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (gr_rect (start 0 0) (end 30 20) (layer "Edge.Cuts"))
+  (footprint "Mount" (at 10 10)
+    (clearance 0.45)
+    (zone_connect 2)
+    (thermal_gap 0.35)
+    (thermal_bridge_width 0.40)
+    (pad "" np_thru_hole circle (at 0 0 90) (size 3.2 3.2) (drill 3.2 (offset 0.5 0.0)) (layers "*.Cu" "*.Mask"))
+    (pad "" np_thru_hole oval (at 4 0 45) (size 2.0 4.0) (drill oval 2.0 4.0 (offset 0.25 -0.25)) (clearance 0.7) (layers "*.Cu" "*.Mask"))
+    (pad "1" thru_hole circle (at -4 0 90) (size 2.0 2.0) (drill 1.0 (offset 0.3 0.0)) (layers "*.Cu") (net "GND"))
+    (pad "2" smd rect (at -4 4) (size 1.2 1.2) (layers "F.Cu") (net "GND") (zone_connect 0) (thermal_gap 0.5) (thermal_bridge_width 0.6) (clearance 0.6))
+    (pad "3" smd rect (at -4 8) (size 1.2 1.2) (layers "F.Cu") (net "GND") (zone_connect -1))
+    (pad "4" smd rect (at -4 12) (size 1.2 1.2) (layers "F.Cu") (net "GND") (zone_connect 1))
+    (pad "5" smd rect (at -4 16) (size 1.2 1.2) (layers "F.Cu") (net "GND") (zone_connect 3))
+  )
+)
+"""
+    let b = parse_kicad_pcb("npth_overrides_parse", src)?
+    // NPTHs live strictly in Board.npth_holes, never in Board.pads
+    assert b.npth_holes.len() == 2
+    assert b.pads.len() == 5
+
+    // First NPTH inherits footprint clearance 0.45 and has drill offset (0.5, 0) rotated 90 deg CCW -> (0, -0.5)
+    let h0 = b.npth_holes[0]
+    assert (h0.x - 10.0).abs() < 1e-6 && (h0.y - 10.0).abs() < 1e-6
+    assert (h0.drill_w - 3.2).abs() < 1e-6 && (h0.drill_h - 3.2).abs() < 1e-6
+    assert (h0.rot_deg - 90.0).abs() < 1e-6
+    assert h0.clearance_override == .Some(0.45)
+    let (h0_cx, h0_cy) = h0.drill_center()
+    assert (h0_cx - 10.0).abs() < 1e-6 && (h0_cy - 9.5).abs() < 1e-6
+
+    // Second NPTH overrides clearance to 0.7 and has oval drill 2.0 x 4.0 at rot_deg 45
+    let h1 = b.npth_holes[1]
+    assert (h1.drill_w - 2.0).abs() < 1e-6 && (h1.drill_h - 4.0).abs() < 1e-6
+    assert (h1.rot_deg - 45.0).abs() < 1e-6
+    assert h1.clearance_override == .Some(0.7)
+
+    // Pad 1 (PTH): inherits footprint zone_connect=Solid (2), thermal_gap=0.35, thermal_bridge_width=0.40, clearance=0.45
+    let p1 = b.pads[0]
+    assert p1.is_thru
+    assert p1.zone_connect == .Some(.Solid)
+    assert p1.thermal_gap == .Some(0.35)
+    assert p1.thermal_bridge_width == .Some(0.40)
+    assert p1.clearance_override == .Some(0.45)
+    let (p1_cx, p1_cy) = p1.drill_center()
+    assert (p1_cx - 6.0).abs() < 1e-6 && (p1_cy - 9.7).abs() < 1e-6
+
+    // Pad 2: pad overrides footprint on all 4 properties (zone_connect=0 -> None)
+    let p2 = b.pads[1]
+    assert p2.zone_connect == .Some(.None)
+    assert p2.thermal_gap == .Some(0.5)
+    assert p2.thermal_bridge_width == .Some(0.6)
+    assert p2.clearance_override == .Some(0.6)
+
+    // Pad 3: (zone_connect -1) inherits footprint Solid (2)
+    assert b.pads[2].zone_connect == .Some(.Solid)
+    // Pad 4: (zone_connect 1) -> Thermal
+    assert b.pads[3].zone_connect == .Some(.Thermal)
+    // Pad 5: (zone_connect 3) -> ThruHoleOnly
+    assert b.pads[4].zone_connect == .Some(.ThruHoleOnly)
 }

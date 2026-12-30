@@ -383,6 +383,85 @@ pub fn dist_seg_to_pad(ax: f64, ay: f64, bx: f64, by: f64, p: Pad) -> f64 {
     }
 }
 
+@derive(Copy, Show)
+pub struct DrillCapsule {
+    pub ax: f64
+    pub ay: f64
+    pub bx: f64
+    pub by: f64
+    pub r: f64
+}
+
+pub fn pad_has_drill(p: Pad) -> bool {
+    p.is_thru
+        && p.drill_w.is_finite()
+        && p.drill_h.is_finite()
+        && p.drill_offset_x.is_finite()
+        && p.drill_offset_y.is_finite()
+        && p.rot_deg.is_finite()
+        && p.drill_w > 0.0
+        && p.drill_h > 0.0
+}
+
+pub fn npth_capsule(h: NpthHole) -> DrillCapsule {
+    let (cx, cy) = h.drill_center()
+    let hw = h.drill_w * 0.5
+    let hh = h.drill_h * 0.5
+    if (hw - hh).abs() <= 1e-9 {
+        return DrillCapsule { ax: cx, ay: cy, bx: cx, by: cy, r: geom_max(hw, hh) }
+    }
+    let (cos_r, sin_r) = cos_sin_deg(-h.rot_deg)
+    if hw > hh {
+        let half_span = hw - hh
+        let dx = half_span * cos_r
+        let dy = half_span * sin_r
+        DrillCapsule { ax: cx - dx, ay: cy - dy, bx: cx + dx, by: cy + dy, r: hh }
+    } else {
+        let half_span = hh - hw
+        let dx = -half_span * sin_r
+        let dy = half_span * cos_r
+        DrillCapsule { ax: cx - dx, ay: cy - dy, bx: cx + dx, by: cy + dy, r: hw }
+    }
+}
+
+pub fn pad_drill_capsule(p: Pad) -> DrillCapsule {
+    let (cx, cy) = p.drill_center()
+    let hw = p.drill_w * 0.5
+    let hh = p.drill_h * 0.5
+    if hw >= hh {
+        let half_span = hw - hh
+        DrillCapsule { ax: cx - half_span, ay: cy, bx: cx + half_span, by: cy, r: hh }
+    } else {
+        let half_span = hh - hw
+        DrillCapsule { ax: cx, ay: cy - half_span, bx: cx, by: cy + half_span, r: hw }
+    }
+}
+
+pub fn capsule_bounds(c: DrillCapsule) -> Bounds {
+    Bounds {
+        min_x: geom_min(c.ax, c.bx) - c.r
+        min_y: geom_min(c.ay, c.by) - c.r
+        max_x: geom_max(c.ax, c.bx) + c.r
+        max_y: geom_max(c.ay, c.by) + c.r
+    }
+}
+
+pub fn dist_pt_to_capsule(px: f64, py: f64, c: DrillCapsule) -> f64 {
+    geom_max(0.0, dist_pt_to_seg(px, py, c.ax, c.ay, c.bx, c.by) - c.r)
+}
+
+pub fn dist_seg_to_capsule(ax: f64, ay: f64, bx: f64, by: f64, c: DrillCapsule) -> f64 {
+    geom_max(0.0, dist_seg_to_seg(ax, ay, bx, by, c.ax, c.ay, c.bx, c.by) - c.r)
+}
+
+pub fn dist_aabb_to_capsule(min_x: f64, min_y: f64, max_x: f64, max_y: f64, c: DrillCapsule) -> f64 {
+    geom_max(0.0, dist_seg_to_aabb(c.ax, c.ay, c.bx, c.by, min_x, min_y, max_x, max_y) - c.r)
+}
+
+pub fn dist_capsule_to_pad(c: DrillCapsule, p: Pad) -> f64 {
+    geom_max(0.0, dist_seg_to_pad(c.ax, c.ay, c.bx, c.by, p) - c.r)
+}
+
 pub fn audit_grid_integrity(b: Board, st: RouterState) -> Option<AuditFailure> {
     let all_mask: u32 = all_layers_mask(st.layers)
     for p in b.pads {
@@ -884,6 +963,8 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
     let npads = b.pads.len()
 
     let clr = if min_clearance_mm > 0.0 { min_clearance_mm } else { 0.0 }
+    let hole_clr = if b.rules.min_hole_clearance > 0.0 { b.rules.min_hole_clearance } else { 0.0 }
+    let h2h_clr = if b.rules.min_hole_to_hole > 0.0 { b.rules.min_hole_to_hole } else { 0.0 }
     let eps = 1e-6
 
     // 0. Board-level constraint floor checks on routed copper
@@ -932,10 +1013,20 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
     }
 
     // Compute upper bound on pairwise clearance for sweep-line pruning
-    let max_clr = geom_max(clr, geom_max(b.rules.min_clearance, b.rules.default_net_class.clearance))
+    let max_clr = geom_max(geom_max(clr, hole_clr), geom_max(b.rules.min_clearance, b.rules.default_net_class.clearance))
     for k in b.rules.net_classes.keys_view() {
         let nc_c = b.rules.net_class(k).clearance
         if nc_c > max_clr { max_clr = nc_c }
+    }
+    for pi in 0..npads {
+        if b.pads[pi].clearance_override is .Some(cov) && cov > max_clr {
+            max_clr = cov
+        }
+    }
+    for h in b.npth_holes {
+        if h.clearance_override is .Some(cov) && cov > max_clr {
+            max_clr = cov
+        }
     }
     let max_pour_clr = max_clr
     for z in st.pour.zones {
@@ -973,8 +1064,11 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
         }
     }
 
-    // 2. Via vs Via (all-layer through-vias, X-sweep + min_hole_to_hole)
-    let vv_margin = geom_max(2.0 * max_vr + max_clr, max_vd + b.rules.min_hole_to_hole) + eps
+    // 2. Via vs Via (all-layer through-vias, X-sweep + min_hole_to_hole + min_hole_clearance)
+    let vv_margin = geom_max(
+        geom_max(2.0 * max_vr + max_clr, max_vd + h2h_clr),
+        max_vr + max_vd * 0.5 + hole_clr,
+    ) + eps
     for i in 0..nvias {
         let a = vias[i]
         let x_limit = a.x + vv_margin
@@ -983,13 +1077,13 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
             if c.x > x_limit { break }
             if geom_abs(c.y - a.y) > vv_margin { continue }
             let dist = std.f64.hypot(a.x - c.x, a.y - c.y)
-            if b.rules.min_hole_to_hole > 0.0 && dist > eps {
+            if h2h_clr > 0.0 && dist > eps {
                 let hole_gap = dist - (a.drill + c.drill) * 0.5
-                if hole_gap + eps < b.rules.min_hole_to_hole {
+                if hole_gap + eps < h2h_clr {
                     return .Some(AuditFailure {
                         op: "verify_physical_drc"
                         kind: "phys_min_hole_to_hole"
-                        message: "via drills of net ${a.net_id} and net ${c.net_id} have gap=${fmt_mm3(hole_gap)}mm < min_hole_to_hole=${fmt_mm3(b.rules.min_hole_to_hole)}mm"
+                        message: "via drills of net ${a.net_id} and net ${c.net_id} have gap=${fmt_mm3(hole_gap)}mm < min_hole_to_hole=${fmt_mm3(h2h_clr)}mm"
                     })
                 }
             }
@@ -1010,11 +1104,21 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                     message: "vias of net ${a.net_id} and net ${c.net_id} have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(req)}mm"
                 })
             }
+            if hole_clr > 0.0 {
+                let hgap = geom_min(dist - (a.drill + c.size) * 0.5, dist - (c.drill + a.size) * 0.5)
+                if hgap + eps < hole_clr {
+                    return .Some(AuditFailure {
+                        op: "verify_physical_drc"
+                        kind: "phys_hole_clearance"
+                        message: "via drill of net ${a.net_id} and via of net ${c.net_id} have hole gap=${fmt_mm3(hgap)}mm < min_hole_clearance=${fmt_mm3(hole_clr)}mm"
+                    })
+                }
+            }
         }
     }
 
-    // 3. Via vs Track (through-via spans all copper layers)
-    let vt_margin = max_vr + max_tr + max_clr + eps
+    // 3. Via vs Track (through-via spans all copper layers, copper + via drill min_hole_clearance)
+    let vt_margin = geom_max(max_vr, max_vd * 0.5) + max_tr + max_clr + eps
     for i in 0..nsegs {
         let s = segs[i]
         let lo_x = s.x1 - vt_margin
@@ -1028,7 +1132,8 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
             if v.net_id == s.net_id { continue }
             if v.y < lo_y || v.y > hi_y { continue }
             let req = geom_max(clr, b.rules.pairwise_clearance(v.net_id, s.net_id))
-            let gap = dist_pt_to_seg(v.x, v.y, s.x1, s.y1, s.x2, s.y2) - (v.size + s.width) * 0.5
+            let dist = dist_pt_to_seg(v.x, v.y, s.x1, s.y1, s.x2, s.y2)
+            let gap = dist - (v.size + s.width) * 0.5
             if gap <= eps {
                 return .Some(AuditFailure {
                     op: "verify_physical_drc"
@@ -1043,16 +1148,27 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                     message: "via of net ${v.net_id} and L${s.layer} track of net ${s.net_id} have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(req)}mm"
                 })
             }
+            if hole_clr > 0.0 {
+                let hgap = dist - (v.drill + s.width) * 0.5
+                if hgap + eps < hole_clr {
+                    return .Some(AuditFailure {
+                        op: "verify_physical_drc"
+                        kind: "phys_hole_clearance"
+                        message: "via drill of net ${v.net_id} and L${s.layer} track of net ${s.net_id} have hole gap=${fmt_mm3(hgap)}mm < min_hole_clearance=${fmt_mm3(hole_clr)}mm"
+                    })
+                }
+            }
         }
     }
 
-    // 4. Track vs Pad (shared copper layer, including unconnected net_id == 0 pads)
+    // 4. Track vs Pad (shared copper layer + pad clearance override + PTH drill min_hole_clearance)
     let tp_margin = max_tr + max_clr + eps
     for pi in 0..npads {
         let p = b.pads[pi]
         if !pad_is_finite(p) { continue }
         let pmask = if p.is_thru { all_mask } else { p.layer_mask & all_mask }
         if pmask == 0 { continue }
+        let pad_ov = p.clearance_override ?? 0.0
         let rpad = geom_max(p.w, p.h) * 0.5 + tp_margin
         let hi_x = p.x + rpad
         for i in 0..nsegs {
@@ -1062,7 +1178,7 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
             if s.net_id == p.net_id { continue }
             if (pmask & (1u32 << s.layer.to_u32())) == 0 { continue }
             if geom_max(s.y1, s.y2) < p.y - rpad || geom_min(s.y1, s.y2) > p.y + rpad { continue }
-            let req = geom_max(clr, b.rules.pairwise_clearance(s.net_id, p.net_id))
+            let req = geom_max(geom_max(clr, b.rules.pairwise_clearance(s.net_id, p.net_id)), pad_ov)
             let gap = dist_seg_to_pad(s.x1, s.y1, s.x2, s.y2, p) - s.width * 0.5
             if gap <= eps {
                 return .Some(AuditFailure {
@@ -1079,13 +1195,38 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                 })
             }
         }
+        // PTH drill wall vs different-net tracks on ALL copper layers
+        if pad_has_drill(p) {
+            let pth_hclr = geom_max(hole_clr, pad_ov)
+            if pth_hclr > 0.0 {
+                let dc = pad_drill_capsule(p)
+                let cb = capsule_bounds(dc)
+                let dm = max_tr + pth_hclr + eps
+                for i in 0..nsegs {
+                    let s = segs[i]
+                    if s.x1 > cb.max_x + dm { break }
+                    if s.x2 < cb.min_x - dm { continue }
+                    if s.net_id == p.net_id { continue }
+                    if geom_max(s.y1, s.y2) < cb.min_y - dm || geom_min(s.y1, s.y2) > cb.max_y + dm { continue }
+                    let hgap = dist_seg_to_capsule(s.x1, s.y1, s.x2, s.y2, dc) - s.width * 0.5
+                    if hgap + eps < pth_hclr {
+                        return .Some(AuditFailure {
+                            op: "verify_physical_drc"
+                            kind: "phys_hole_clearance"
+                            message: "L${s.layer} track of net ${s.net_id} and PTH drill of pad ${p.fp_ref}.${p.number} have gap=${fmt_mm3(hgap)}mm < ${fmt_mm3(pth_hclr)}mm"
+                        })
+                    }
+                }
+            }
+        }
     }
 
-    // 5. Via vs Pad (through-via spans all copper layers, including net_id == 0 pads)
-    let vp_margin = max_vr + max_clr + eps
+    // 5. Via vs Pad (copper + pad clearance override + via drill min_hole_clearance + PTH drill min_hole_clearance & min_hole_to_hole)
+    let vp_margin = geom_max(max_vr, max_vd * 0.5) + max_clr + eps
     for pi in 0..npads {
         let p = b.pads[pi]
         if !pad_is_finite(p) { continue }
+        let pad_ov = p.clearance_override ?? 0.0
         let rpad = geom_max(p.w, p.h) * 0.5 + vp_margin
         let lo_x = p.x - rpad
         let hi_x = p.x + rpad
@@ -1095,8 +1236,9 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
             if v.x > hi_x { break }
             if v.net_id == p.net_id { continue }
             if geom_abs(v.y - p.y) > rpad { continue }
-            let req = geom_max(clr, b.rules.pairwise_clearance(v.net_id, p.net_id))
-            let gap = dist_pt_to_pad(v.x, v.y, p) - v.size * 0.5
+            let req = geom_max(geom_max(clr, b.rules.pairwise_clearance(v.net_id, p.net_id)), pad_ov)
+            let d_pad = dist_pt_to_pad(v.x, v.y, p)
+            let gap = d_pad - v.size * 0.5
             if gap <= eps {
                 return .Some(AuditFailure {
                     op: "verify_physical_drc"
@@ -1110,6 +1252,51 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                     kind: "phys_via_pad_clearance"
                     message: "via of net ${v.net_id} and pad ${p.fp_ref}.${p.number} (net ${p.net_id}) have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(req)}mm"
                 })
+            }
+            let vh_clr = geom_max(hole_clr, pad_ov)
+            if vh_clr > 0.0 {
+                let hgap = d_pad - v.drill * 0.5
+                if hgap + eps < vh_clr {
+                    return .Some(AuditFailure {
+                        op: "verify_physical_drc"
+                        kind: "phys_hole_clearance"
+                        message: "via drill of net ${v.net_id} and pad ${p.fp_ref}.${p.number} have gap=${fmt_mm3(hgap)}mm < ${fmt_mm3(vh_clr)}mm"
+                    })
+                }
+            }
+        }
+        // PTH drill wall vs routed vias (min_hole_to_hole for ALL vias, min_hole_clearance for different-net vias)
+        if pad_has_drill(p) {
+            let dc = pad_drill_capsule(p)
+            let cb = capsule_bounds(dc)
+            let pth_hclr = geom_max(hole_clr, pad_ov)
+            let dm = geom_max(max_vr + pth_hclr, max_vd * 0.5 + h2h_clr) + eps
+            for j in 0..nvias {
+                let v = vias[j]
+                if v.x < cb.min_x - dm { continue }
+                if v.x > cb.max_x + dm { break }
+                if v.y < cb.min_y - dm || v.y > cb.max_y + dm { continue }
+                let d_drill = dist_pt_to_capsule(v.x, v.y, dc)
+                if h2h_clr > 0.0 {
+                    let h2h_gap = d_drill - v.drill * 0.5
+                    if h2h_gap + eps < h2h_clr {
+                        return .Some(AuditFailure {
+                            op: "verify_physical_drc"
+                            kind: "phys_min_hole_to_hole"
+                            message: "via drill of net ${v.net_id} and PTH drill of pad ${p.fp_ref}.${p.number} have gap=${fmt_mm3(h2h_gap)}mm < min_hole_to_hole=${fmt_mm3(h2h_clr)}mm"
+                        })
+                    }
+                }
+                if v.net_id != p.net_id && pth_hclr > 0.0 {
+                    let hgap = d_drill - v.size * 0.5
+                    if hgap + eps < pth_hclr {
+                        return .Some(AuditFailure {
+                            op: "verify_physical_drc"
+                            kind: "phys_hole_clearance"
+                            message: "via of net ${v.net_id} and PTH drill of pad ${p.fp_ref}.${p.number} have gap=${fmt_mm3(hgap)}mm < ${fmt_mm3(pth_hclr)}mm"
+                        })
+                    }
+                }
             }
         }
     }
@@ -1221,7 +1408,8 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                         if r.max_y < lo_y || r.min_y > hi_y { continue }
                         let zr_clr = zone_clearance(st, r.zone_idx)
                         let req = geom_max(geom_max(clr, zr_clr), b.rules.pairwise_clearance(r.net_id, v.net_id))
-                        let gap = dist_pt_to_aabb(v.x, v.y, r.min_x, r.min_y, r.max_x, r.max_y) - v.size * 0.5
+                        let d_aabb = dist_pt_to_aabb(v.x, v.y, r.min_x, r.min_y, r.max_x, r.max_y)
+                        let gap = d_aabb - v.size * 0.5
                         if gap <= eps {
                             return .Some(AuditFailure {
                                 op: "verify_physical_drc"
@@ -1236,13 +1424,20 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                                 message: "via of net ${v.net_id} and L${r.layer} copper pour of net ${r.net_id} have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(req)}mm"
                             })
                         }
+                        if hole_clr > 0.0 && (d_aabb - v.drill * 0.5) + eps < hole_clr {
+                            return .Some(AuditFailure {
+                                op: "verify_physical_drc"
+                                kind: "phys_pour_hole_clearance"
+                                message: "via drill of net ${v.net_id} and L${r.layer} copper pour of net ${r.net_id} have hole gap=${fmt_mm3(d_aabb - v.drill * 0.5)}mm < ${fmt_mm3(hole_clr)}mm"
+                            })
+                        }
                     }
                 }
             }
         }
     }
 
-    // 9. Pour vs Pad (shared copper layer, including unconnected net_id == 0 pads)
+    // 9. Pour vs Pad (shared copper layer + pad clearance override + PTH drill min_hole_clearance)
     let ppad_margin = max_pour_clr + eps
     if npours > 0 && pour_idx.num_bins > 0 {
         for pi in 0..npads {
@@ -1250,6 +1445,7 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
             if !pad_is_finite(p) { continue }
             let pmask = if p.is_thru { all_mask } else { p.layer_mask & all_mask }
             if pmask == 0 { continue }
+            let pad_ov = p.clearance_override ?? 0.0
             let rpad = geom_max(p.w, p.h) * 0.5 + ppad_margin
             let lo_x = p.x - rpad
             let hi_x = p.x + rpad
@@ -1268,7 +1464,7 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                         if r.net_id == p.net_id { continue }
                         if r.max_y < lo_y || r.min_y > hi_y { continue }
                         let zr_clr = zone_clearance(st, r.zone_idx)
-                        let req = geom_max(geom_max(clr, zr_clr), b.rules.pairwise_clearance(r.net_id, p.net_id))
+                        let req = geom_max(geom_max(geom_max(clr, zr_clr), b.rules.pairwise_clearance(r.net_id, p.net_id)), pad_ov)
                         let gap = dist_aabb_to_pad(r.min_x, r.min_y, r.max_x, r.max_y, p)
                         if gap <= eps {
                             return .Some(AuditFailure {
@@ -1283,6 +1479,39 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                                 kind: "phys_pour_pad_clearance"
                                 message: "L${r.layer} copper pour of net ${r.net_id} and pad ${p.fp_ref}.${p.number} (net ${p.net_id}) have gap=${fmt_mm3(gap)}mm < ${fmt_mm3(req)}mm"
                             })
+                        }
+                    }
+                }
+            }
+            if pad_has_drill(p) {
+                let pth_hclr = geom_max(hole_clr, pad_ov)
+                if pth_hclr > 0.0 {
+                    let dc = pad_drill_capsule(p)
+                    let cb = capsule_bounds(dc)
+                    let hlo_x = cb.min_x - pth_hclr - eps
+                    let hhi_x = cb.max_x + pth_hclr + eps
+                    let hlo_y = cb.min_y - pth_hclr - eps
+                    let hhi_y = cb.max_y + pth_hclr + eps
+                    let hb0 = pour_y_bin(hlo_y, pour_idx.min_y, pour_idx.bin_h, pour_idx.num_bins)
+                    let hb1 = pour_y_bin(hhi_y, pour_idx.min_y, pour_idx.bin_h, pour_idx.num_bins)
+                    for l in 0..pour_idx.layers {
+                        let l_off = l * pour_idx.num_bins
+                        for bi in hb0..=hb1 {
+                            for j in pour_idx.buckets[l_off + bi] {
+                                let r = st.pour_rects[j]
+                                if r.min_x > hhi_x { break }
+                                if r.max_x < hlo_x { continue }
+                                if r.net_id == p.net_id { continue }
+                                if r.max_y < hlo_y || r.min_y > hhi_y { continue }
+                                let hgap = dist_aabb_to_capsule(r.min_x, r.min_y, r.max_x, r.max_y, dc)
+                                if hgap + eps < pth_hclr {
+                                    return .Some(AuditFailure {
+                                        op: "verify_physical_drc"
+                                        kind: "phys_pour_hole_clearance"
+                                        message: "L${r.layer} copper pour of net ${r.net_id} and PTH drill of pad ${p.fp_ref}.${p.number} have gap=${fmt_mm3(hgap)}mm < ${fmt_mm3(pth_hclr)}mm"
+                                    })
+                                }
+                            }
                         }
                     }
                 }
@@ -1596,6 +1825,108 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // 12. NPTH drill walls against ALL copper (tracks, vias, pours, pads) on every copper layer
+    //     regardless of net, plus min_hole_to_hole against routed vias.
+    for h in b.npth_holes {
+        if !npth_is_finite(h) { continue }
+        let dc = npth_capsule(h)
+        let cb = capsule_bounds(dc)
+        let npth_clr = geom_max(hole_clr, h.clearance_override ?? 0.0)
+
+        // 12a. NPTH vs Tracks (all layers, all nets)
+        let nt_m = max_tr + npth_clr + eps
+        for i in 0..nsegs {
+            let s = segs[i]
+            if s.x1 > cb.max_x + nt_m { break }
+            if s.x2 < cb.min_x - nt_m { continue }
+            if geom_max(s.y1, s.y2) < cb.min_y - nt_m || geom_min(s.y1, s.y2) > cb.max_y + nt_m { continue }
+            let gap = dist_seg_to_capsule(s.x1, s.y1, s.x2, s.y2, dc) - s.width * 0.5
+            if gap + eps < npth_clr {
+                return .Some(AuditFailure {
+                    op: "verify_physical_drc"
+                    kind: "phys_npth_clearance"
+                    message: "L${s.layer} track of net ${s.net_id} violates NPTH hole clearance (gap=${fmt_mm3(gap)}mm < ${fmt_mm3(npth_clr)}mm)"
+                })
+            }
+        }
+
+        // 12b. NPTH vs Vias (all layers, all nets: npth_clr and min_hole_to_hole)
+        let nv_m = geom_max(max_vr + npth_clr, max_vd * 0.5 + h2h_clr) + eps
+        for j in 0..nvias {
+            let v = vias[j]
+            if v.x < cb.min_x - nv_m { continue }
+            if v.x > cb.max_x + nv_m { break }
+            if v.y < cb.min_y - nv_m || v.y > cb.max_y + nv_m { continue }
+            let d = dist_pt_to_capsule(v.x, v.y, dc)
+            if h2h_clr > 0.0 {
+                let h2h_gap = d - v.drill * 0.5
+                if h2h_gap + eps < h2h_clr {
+                    return .Some(AuditFailure {
+                        op: "verify_physical_drc"
+                        kind: "phys_min_hole_to_hole"
+                        message: "via drill of net ${v.net_id} violates min_hole_to_hole against NPTH (gap=${fmt_mm3(h2h_gap)}mm < ${fmt_mm3(h2h_clr)}mm)"
+                    })
+                }
+            }
+            let gap = d - v.size * 0.5
+            if gap + eps < npth_clr {
+                return .Some(AuditFailure {
+                    op: "verify_physical_drc"
+                    kind: "phys_npth_clearance"
+                    message: "via of net ${v.net_id} violates NPTH hole clearance (gap=${fmt_mm3(gap)}mm < ${fmt_mm3(npth_clr)}mm)"
+                })
+            }
+        }
+
+        // 12c. NPTH vs Pours (all layers, all nets)
+        if npours > 0 && pour_idx.num_bins > 0 {
+            let lo_x = cb.min_x - npth_clr - eps
+            let hi_x = cb.max_x + npth_clr + eps
+            let lo_y = cb.min_y - npth_clr - eps
+            let hi_y = cb.max_y + npth_clr + eps
+            let b0 = pour_y_bin(lo_y, pour_idx.min_y, pour_idx.bin_h, pour_idx.num_bins)
+            let b1 = pour_y_bin(hi_y, pour_idx.min_y, pour_idx.bin_h, pour_idx.num_bins)
+            for l in 0..pour_idx.layers {
+                let l_off = l * pour_idx.num_bins
+                for bi in b0..=b1 {
+                    for j in pour_idx.buckets[l_off + bi] {
+                        let r = st.pour_rects[j]
+                        if r.min_x > hi_x { break }
+                        if r.max_x < lo_x { continue }
+                        if r.max_y < lo_y || r.min_y > hi_y { continue }
+                        let gap = dist_aabb_to_capsule(r.min_x, r.min_y, r.max_x, r.max_y, dc)
+                        if gap + eps < npth_clr {
+                            return .Some(AuditFailure {
+                                op: "verify_physical_drc"
+                                kind: "phys_npth_pour_clearance"
+                                message: "L${r.layer} copper pour of net ${r.net_id} violates NPTH hole clearance (gap=${fmt_mm3(gap)}mm < ${fmt_mm3(npth_clr)}mm)"
+                            })
+                        }
+                    }
+                }
+            }
+        }
+
+        // 12d. NPTH vs Board Pads (all layers, all nets)
+        for pi in 0..npads {
+            let p = b.pads[pi]
+            if !pad_is_finite(p) { continue }
+            let req = geom_max(npth_clr, p.clearance_override ?? 0.0)
+            let rpad = geom_max(p.w, p.h) * 0.5 + req + eps
+            if p.x < cb.min_x - rpad || p.x > cb.max_x + rpad || p.y < cb.min_y - rpad || p.y > cb.max_y + rpad {
+                continue
+            }
+            let gap = dist_capsule_to_pad(dc, p)
+            if gap + eps < req {
+                return .Some(AuditFailure {
+                    op: "verify_physical_drc"
+                    kind: "phys_npth_pad_clearance"
+                    message: "pad ${p.fp_ref}.${p.number} violates NPTH hole clearance (gap=${fmt_mm3(gap)}mm < ${fmt_mm3(req)}mm)"
+                })
             }
         }
     }

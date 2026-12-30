@@ -191,6 +191,7 @@ fn empty_board(name: str) -> Board {
         power_layer_mask: 0u32
         nets: []
         pads: []
+        npth_holes: []
         edge_lines: []
         edge_circles: []
         outlines: []
@@ -764,6 +765,7 @@ fn estimate_board_tris(s: AppState) -> u64 {
             est += 18
         }
     }
+    est += s.board.npth_holes.len() * 68
     if s.router.phase == .Searching && s.router.conn_idx < s.router.conns.len() {
         est += 64
     }
@@ -1168,8 +1170,46 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
             let clamped_dw = if dw > rw * 0.85 { rw * 0.85 } else { dw }
             let clamped_dh = if dh > rh * 0.85 { rh * 0.85 } else { dh }
             if clamped_dw > 0.6 && clamped_dh > 0.6 {
-                push_capsule(mut out, px, py, clamped_dw, clamped_dh, bg)
+                let (dcx, dcy) = p.drill_center()
+                let dpx = world_to_screen_x(dcx, ox, cx_world, scale, flip_x)
+                let dpy = oy + dcy.to_f32() * scale
+                push_capsule(mut out, dpx, dpy, clamped_dw, clamped_dh, bg)
             }
+        }
+    }
+
+    // 7a. Non-Plated Through-Holes (NPTH): true drill_w x drill_h (circular or rotated oval capsule)
+    //     at offset drill center, filled with canvas bg and outlined with thin neutral mechanical stroke,
+    //     always visible regardless of copper layer toggles.
+    let npth_stroke = ui.Color.srgb(156, 163, 175, 0.90)
+    let raw_npth_w = scale * 0.08
+    let npth_stroke_w = if raw_npth_w < 1.0 { 1.0 } else if raw_npth_w > 2.0 { 2.0 } else { raw_npth_w }
+    for h in s.board.npth_holes {
+        if !npth_is_finite(h) { continue }
+        let cap = npth_capsule(h)
+        let ax = world_to_screen_x(cap.ax, ox, cx_world, scale, flip_x)
+        let ay = oy + cap.ay.to_f32() * scale
+        let bx = world_to_screen_x(cap.bx, ox, cx_world, scale, flip_x)
+        let by = oy + cap.by.to_f32() * scale
+        let r_px = cap.r.to_f32() * scale
+        let eff_r = if r_px < 1.2 { 1.2 } else { r_px }
+        let dx = ax - bx
+        let dy = ay - by
+        let adx = if dx < 0.0 { -dx } else { dx }
+        let ady = if dy < 0.0 { -dy } else { dy }
+        if adx < 0.1 && ady < 0.1 {
+            push_disc(mut out, ax, ay, eff_r, bg)
+            push_ring(mut out, ax, ay, eff_r, npth_stroke_w, npth_stroke)
+        } else {
+            let r_out = eff_r + npth_stroke_w * 0.5
+            let r_in_raw = eff_r - npth_stroke_w * 0.5
+            let r_in = if r_in_raw < 0.4 { 0.4 } else { r_in_raw }
+            push_line(mut out, ax, ay, bx, by, r_out * 2.0, npth_stroke)
+            push_disc(mut out, ax, ay, r_out, npth_stroke)
+            push_disc(mut out, bx, by, r_out, npth_stroke)
+            push_line(mut out, ax, ay, bx, by, r_in * 2.0, bg)
+            push_disc(mut out, ax, ay, r_in, bg)
+            push_disc(mut out, bx, by, r_in, bg)
         }
     }
 
