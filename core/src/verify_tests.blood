@@ -253,7 +253,7 @@ fn gen_kicad_like_src(mut t: std.Tape) -> str {
     let high_net_ids: [u64; 3] = [65536, 70000, 131072]
     let high_net_names: [str; 3] = ["HI_A", "HI_B", "HI_C"]
     for i in 0..nitems {
-        let kind = t.pick(7)
+        let kind = t.pick(9)
         if kind == 0 {
             let ex = if t.pick(4) == 0 { gen_coord_str(mut t) } else { "${t.uint_span(1, 30)}" }
             let ey = if t.pick(4) == 0 { gen_coord_str(mut t) } else { "${t.uint_span(1, 30)}" }
@@ -354,6 +354,51 @@ fn gen_kicad_like_src(mut t: std.Tape) -> str {
                 out.push_str("(net 65536)) (via (at 5 5) (size 0.6) (drill 0.3) (net 65536)) ")
             } else {
                 out.push_str("(net \"N1\")) (via (at 5 5) (size 0.6) (drill 0.3) (net \"N1\")) ")
+            }
+        } else if kind == 6 {
+            // gr_arc on Edge.Cuts or F.SilkS (curved, collinear/coincident, or adversarial coords)
+            let layer_name = if t.bool() { "Edge.Cuts" } else { "F.SilkS" }
+            let akind = t.pick(3)
+            out.push_str("(gr_arc ")
+            if akind == 0 {
+                out.push_str("(start 0 10) (mid 10 0) (end 20 10)")
+            } else if akind == 1 {
+                // Collinear or coincident fallback
+                out.push_str("(start 2 2) (mid 6 2) (end 10 2)")
+            } else {
+                let mx = gen_coord_str(mut t)
+                let my = gen_coord_str(mut t)
+                out.push_str("(start 0 0) (mid ")
+                out.push_str(mx)
+                out.push_str(" ")
+                out.push_str(my)
+                out.push_str(") (end 10 0)")
+            }
+            out.push_str(" (stroke (width 0.15)) (layer \"")
+            out.push_str(layer_name)
+            out.push_str("\")) ")
+        } else if kind == 7 {
+            // Copper (arc ...) track (curved, collinear, or adversarial coords)
+            let akind = t.pick(3)
+            out.push_str("(arc ")
+            if akind == 0 {
+                out.push_str("(start 2 6) (mid 6 2) (end 10 6)")
+            } else if akind == 1 {
+                out.push_str("(start 2 2) (mid 5 2) (end 8 2)")
+            } else {
+                let mx = gen_coord_str(mut t)
+                let my = gen_coord_str(mut t)
+                out.push_str("(start 1 1) (mid ")
+                out.push_str(mx)
+                out.push_str(" ")
+                out.push_str(my)
+                out.push_str(") (end 9 1)")
+            }
+            out.push_str(" (width 0.25) (layer \"L0.Cu\") ")
+            if use_high_nets {
+                out.push_str("(net 65536)) ")
+            } else {
+                out.push_str("(net \"N1\")) ")
             }
         } else {
             // Two-pad pair on a valid net so router & renderer have active connections

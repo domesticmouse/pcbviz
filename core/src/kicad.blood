@@ -846,6 +846,99 @@ fn push_graphic_poly(
     }
 }
 
+const ARC_SAGITTA_EPS_MM: f64 = 0.01
+const ARC_MIN_STEPS: u64 = 2
+const ARC_MAX_STEPS: u64 = 128
+
+fn fallback_arc_pts(x1: f64, y1: f64, xm: f64, ym: f64, x2: f64, y2: f64) -> Vec<Point> {
+    [
+        Point { x: x1, y: y1 },
+        Point { x: xm, y: ym },
+        Point { x: x2, y: y2 }
+    ]
+}
+
+pub fn tessellate_arc_3pt(
+    x1: f64,
+    y1: f64,
+    xm: f64,
+    ym: f64,
+    x2: f64,
+    y2: f64,
+) -> Vec<Point> {
+    if !x1.is_finite() || !y1.is_finite()
+        || !xm.is_finite() || !ym.is_finite()
+        || !x2.is_finite() || !y2.is_finite()
+    {
+        return []
+    }
+    let ax = xm - x1
+    let ay = ym - y1
+    let bx = x2 - x1
+    let by = y2 - y1
+    let d = 2.0 * (ax * by - ay * bx)
+    if !d.is_finite() || d.abs() < 1e-9 {
+        return fallback_arc_pts(x1, y1, xm, ym, x2, y2)
+    }
+    let a2 = ax * ax + ay * ay
+    let b2 = bx * bx + by * by
+    let ux = (by * a2 - ay * b2) / d
+    let uy = (ax * b2 - bx * a2) / d
+    let cx = x1 + ux
+    let cy = y1 + uy
+    let r = std.f64.hypot(ux, uy)
+    if !cx.is_finite() || !cy.is_finite() || !r.is_finite() || r <= 1e-6 || r > 1e6 {
+        return fallback_arc_pts(x1, y1, xm, ym, x2, y2)
+    }
+    let a1 = std.f64.atan2(y1 - cy, x1 - cx)
+    let am = std.f64.atan2(ym - cy, xm - cx)
+    let a2_ang = std.f64.atan2(y2 - cy, x2 - cx)
+    let two_pi = 2.0 * std.f64.PI
+    let dm = (am - a1).rem_euclid(two_pi)
+    let d2 = (a2_ang - a1).rem_euclid(two_pi)
+    let sweep = if dm <= d2 { d2 } else { d2 - two_pi }
+    if !sweep.is_finite() {
+        return fallback_arc_pts(x1, y1, xm, ym, x2, y2)
+    }
+    let cos_half = 1.0 - ARC_SAGITTA_EPS_MM / r
+    let steps: u64 = if !cos_half.is_finite() || cos_half <= -1.0 {
+        ARC_MIN_STEPS
+    } else if cos_half >= 1.0 {
+        ARC_MAX_STEPS
+    } else {
+        let max_step_ang = 2.0 * std.f64.acos(cos_half)
+        if !max_step_ang.is_finite() || max_step_ang <= 0.0 {
+            ARC_MAX_STEPS
+        } else {
+            let raw = std.f64.ceil(sweep.abs() / max_step_ang)
+            if !raw.is_finite() || raw <= ARC_MIN_STEPS.to_f64() {
+                ARC_MIN_STEPS
+            } else if raw >= ARC_MAX_STEPS.to_f64() {
+                ARC_MAX_STEPS
+            } else {
+                raw.to_u64()
+            }
+        }
+    }
+    let out: Vec<Point> = Vec.with_capacity(steps + 1)
+    out.push(Point { x: x1, y: y1 })
+    for i in 1..=steps {
+        if i == steps {
+            out.push(Point { x: x2, y: y2 })
+        } else {
+            let ang = a1 + sweep * (i.to_f64() / steps.to_f64())
+            let (sa, ca) = std.f64.sin_cos(ang)
+            let nx = cx + r * ca
+            let ny = cy + r * sa
+            if !nx.is_finite() || !ny.is_finite() {
+                return fallback_arc_pts(x1, y1, xm, ym, x2, y2)
+            }
+            out.push(Point { x: nx, y: ny })
+        }
+    }
+    out
+}
+
 fn push_graphic_arc(
     mut lines: Vec<GraphicLine>,
     x1: f64,
@@ -858,41 +951,11 @@ fn push_graphic_arc(
     layer: GraphicLayer,
 ) {
     let w = if width > 0.0 { width } else { 0.12 }
-    let d = 2.0 * (x1 * (ym - y2) + xm * (y2 - y1) + x2 * (y1 - ym))
-    if !d.is_finite() || d.abs() < 1e-9 {
-        lines.push(GraphicLine { x1, y1, x2: xm, y2: ym, width: w, layer })
-        lines.push(GraphicLine { x1: xm, y1: ym, x2, y2, width: w, layer })
-        return
-    }
-    let s1 = x1 * x1 + y1 * y1
-    let sm = xm * xm + ym * ym
-    let s2 = x2 * x2 + y2 * y2
-    let cx = (s1 * (ym - y2) + sm * (y2 - y1) + s2 * (y1 - ym)) / d
-    let cy = (s1 * (x2 - xm) + sm * (x1 - x2) + s2 * (xm - x1)) / d
-    let r = std.f64.hypot(x1 - cx, y1 - cy)
-    if !cx.is_finite() || !cy.is_finite() || !r.is_finite() || r <= 1e-6 || r > 1e6 {
-        lines.push(GraphicLine { x1, y1, x2: xm, y2: ym, width: w, layer })
-        lines.push(GraphicLine { x1: xm, y1: ym, x2, y2, width: w, layer })
-        return
-    }
-    let a1 = std.f64.atan2(y1 - cy, x1 - cx)
-    let am = std.f64.atan2(ym - cy, xm - cx)
-    let a2 = std.f64.atan2(y2 - cy, x2 - cx)
-    let two_pi = 2.0 * std.f64.PI
-    let dm = (am - a1).rem_euclid(two_pi)
-    let d2 = (a2 - a1).rem_euclid(two_pi)
-    let sweep = if dm <= d2 { d2 } else { d2 - two_pi }
-    let steps: u64 = 10
-    let px = x1
-    let py = y1
-    for i in 1..=steps {
-        let ang = a1 + sweep * (i.to_f64() / steps.to_f64())
-        let (sa, ca) = std.f64.sin_cos(ang)
-        let nx = if i == steps { x2 } else { cx + r * ca }
-        let ny = if i == steps { y2 } else { cy + r * sa }
-        lines.push(GraphicLine { x1: px, y1: py, x2: nx, y2: ny, width: w, layer })
-        px = nx
-        py = ny
+    let pts = tessellate_arc_3pt(x1, y1, xm, ym, x2, y2)
+    for i in 1..pts.len() {
+        let a = pts[i - 1]
+        let b = pts[i]
+        lines.push(GraphicLine { x1: a.x, y1: a.y, x2: b.x, y2: b.y, width: w, layer })
     }
 }
 
@@ -1489,8 +1552,12 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
                             if find_child_xy(xs, "start")? is .Some((x1, y1, _)) {
                                 if find_child_xy(xs, "mid")? is .Some((xm, ym, _)) {
                                     if find_child_xy(xs, "end")? is .Some((x2, y2, _)) {
-                                        edge_lines.push(EdgeLine { x1, y1, x2: xm, y2: ym })
-                                        edge_lines.push(EdgeLine { x1: xm, y1: ym, x2, y2 })
+                                        let pts = tessellate_arc_3pt(x1, y1, xm, ym, x2, y2)
+                                        for i in 1..pts.len() {
+                                            let a = pts[i - 1]
+                                            let b = pts[i]
+                                            edge_lines.push(EdgeLine { x1: a.x, y1: a.y, x2: b.x, y2: b.y })
+                                        }
                                     }
                                 }
                             }
@@ -1885,8 +1952,20 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
                                     let lname = find_child_str(xs, "layer") ?? "F.Cu"
                                     let layer = layer_index(copper_layers, lname)
                                     let net_id = resolve_net_id(mut tbl, xs)
-                                    ref_tracks.push(TrackSeg { x1, y1, x2: xm, y2: ym, width: w, layer, net_id })
-                                    ref_tracks.push(TrackSeg { x1: xm, y1: ym, x2, y2, width: w, layer, net_id })
+                                    let pts = tessellate_arc_3pt(x1, y1, xm, ym, x2, y2)
+                                    for i in 1..pts.len() {
+                                        let a = pts[i - 1]
+                                        let b = pts[i]
+                                        ref_tracks.push(TrackSeg {
+                                            x1: a.x
+                                            y1: a.y
+                                            x2: b.x
+                                            y2: b.y
+                                            width: w
+                                            layer
+                                            net_id
+                                        })
+                                    }
                                 }
                             }
                         }
@@ -2361,4 +2440,158 @@ test "parse_kicad_pcb extracts silkscreen, fab, courtyard, user graphics and vis
     assert b.texts[2].mirror
     assert b.texts[3].text == "NOTE"
     assert b.texts[3].layer == .CmtsUser
+}
+
+fn max_chord_sagitta(pts: Vec<Point>, cx: f64, cy: f64, r: f64) -> f64 {
+    let max_err = 0.0
+    for i in 1..pts.len() {
+        let a = pts[i - 1]
+        let b = pts[i]
+        let mx = 0.5 * (a.x + b.x)
+        let my = 0.5 * (a.y + b.y)
+        let err = (r - std.f64.hypot(mx - cx, my - cy)).abs()
+        if err > max_err {
+            max_err = err
+        }
+    }
+    max_err
+}
+
+test "tessellate_arc_3pt bounds sagitta <= 0.01mm, clamps steps [2, 128], and handles degenerates" {
+    // 1. Shallow arc (small sweep, r=10, ~2 deg): clamps to min=2 chords (3 points)
+    let shallow = tessellate_arc_3pt(10.0, 0.0, 9.998476951563913, 0.1745240643728351, 9.993908270190958, 0.3489949670250097)
+    assert shallow.len() == 3
+    assert shallow[0].x == 10.0 && shallow[0].y == 0.0
+    assert shallow[2].x == 9.993908270190958 && shallow[2].y == 0.3489949670250097
+    assert max_chord_sagitta(shallow, 0.0, 0.0, 10.0) <= 0.01
+
+    // 2. 90-degree arc (r=10, center (5, 5)): sagitta <= 0.01mm
+    let s45 = 10.0 * 0.7071067811865476
+    let arc90 = tessellate_arc_3pt(15.0, 5.0, 5.0 + s45, 5.0 + s45, 5.0, 15.0)
+    assert arc90.len() == 19 // 18 chords
+    assert arc90[0].x == 15.0 && arc90[0].y == 5.0
+    assert arc90[arc90.len() - 1].x == 5.0 && arc90[arc90.len() - 1].y == 15.0
+    assert max_chord_sagitta(arc90, 5.0, 5.0, 10.0) <= 0.01
+
+    // 3. 180-degree semicircle (r=10, center (0, 0)): sagitta <= 0.01mm
+    let arc180 = tessellate_arc_3pt(10.0, 0.0, 0.0, 10.0, -10.0, 0.0)
+    assert arc180.len() == 37 // 36 chords
+    assert max_chord_sagitta(arc180, 0.0, 0.0, 10.0) <= 0.01
+
+    // 4. Nearly-full 350-degree arc (r=5, center (0, 0)): sagitta <= 0.01mm
+    let (s350, c350) = std.f64.sin_cos(350.0 * (std.f64.PI / 180.0))
+    let arc350 = tessellate_arc_3pt(5.0, 0.0, -5.0, 0.0, 5.0 * c350, 5.0 * s350)
+    assert arc350.len() > 40 && arc350.len() <= 129
+    assert max_chord_sagitta(arc350, 0.0, 0.0, 5.0) <= 0.01
+
+    // 5. Huge radius arc (r=10000, 180 deg): clamps to max_steps=128 chords (129 points)
+    let huge = tessellate_arc_3pt(10000.0, 0.0, 0.0, 10000.0, -10000.0, 0.0)
+    assert huge.len() == 129
+
+    // 6. Collinear points: fall back to 2 chords (3 points)
+    let col = tessellate_arc_3pt(0.0, 0.0, 5.0, 0.0, 10.0, 0.0)
+    assert col.len() == 3
+    assert col[0].x == 0.0 && col[1].x == 5.0 && col[2].x == 10.0
+
+    // 7. Coincident endpoints / degenerate: fall back to 2 chords (3 points)
+    let coin = tessellate_arc_3pt(2.0, 3.0, 4.0, 5.0, 2.0, 3.0)
+    assert coin.len() == 3
+    assert coin[0].x == 2.0 && coin[1].x == 4.0 && coin[2].x == 2.0
+
+    // 8. Extreme-radius (r > 1e6) and overflow-prone finite coords: fall back to 2 chords, all finite
+    let ext = tessellate_arc_3pt(0.0, 0.0, 1e8, 1.0, 2e8, 0.0)
+    assert ext.len() == 3
+    for p in ext {
+        assert p.x.is_finite() && p.y.is_finite()
+    }
+    let ovf = tessellate_arc_3pt(0.0, 0.0, 1e200, 1e200, 2e200, 0.0)
+    assert ovf.len() == 3
+    for p in ovf {
+        assert p.x.is_finite() && p.y.is_finite()
+    }
+
+    // 9. Non-finite inputs: no panic, no NaN/infinite coordinates
+    let bad_nan = tessellate_arc_3pt(std.f64.NAN, 0.0, 1.0, 1.0, 2.0, 0.0)
+    for p in bad_nan {
+        assert p.x.is_finite() && p.y.is_finite()
+    }
+    let bad_inf = tessellate_arc_3pt(0.0, 0.0, std.f64.INFINITY, 1.0, 2.0, 0.0)
+    for p in bad_inf {
+        assert p.x.is_finite() && p.y.is_finite()
+    }
+}
+
+test "Edge.Cuts gr_arc tessellates with sagitta <= 0.01mm and captures arc extrema in Board.bounds" {
+    // 270-deg arc centered at (10, 10), radius 10:
+    // start=(20, 10), mid=(10, 0), end=(10, 20) sweeps through (0, 10).
+    // Old 2-chord collapse left bounds.min_x == 10.0 instead of ~0.0.
+    let src = """
+(kicad_pcb
+  (version 20260101)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (gr_arc (start 20 10) (mid 10 0) (end 10 20) (layer "Edge.Cuts"))
+)
+"""
+    let b = parse_kicad_pcb("arc_edge_bounds", src)?
+    assert b.edge_lines.len() > 2
+    assert (b.bounds.min_x - 0.0).abs() <= 0.01
+    assert (b.bounds.max_x - 20.0).abs() <= 1e-9
+    assert (b.bounds.min_y - 0.0).abs() <= 0.01
+    assert (b.bounds.max_y - 20.0).abs() <= 1e-9
+    // Verify every chord midpoint lies within 0.01 mm of radius 10 from (10, 10)
+    for e in b.edge_lines {
+        let mx = 0.5 * (e.x1 + e.x2)
+        let my = 0.5 * (e.y1 + e.y2)
+        let err = (10.0 - std.f64.hypot(mx - 10.0, my - 10.0)).abs()
+        assert err <= 0.01
+    }
+}
+
+test "copper (arc ...) and graphic gr_arc/fp_arc use shared sagitta-bounded tessellation" {
+    // Copper 180-deg arc centered at (10, 10), r=5 on B.Cu with width 0.35 and net "SIG_ARC".
+    // Also a 180-deg silkscreen gr_arc with r=10 (36 chords, not legacy fixed steps=10)
+    // and an fp_arc on F.Fab with r=10 (36 chords).
+    let src = """
+(kicad_pcb
+  (version 20260101)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (gr_rect (start 0 0) (end 30 30) (layer "Edge.Cuts"))
+  (arc (start 15 10) (mid 10 15) (end 5 10) (width 0.35) (layer "B.Cu") (net "SIG_ARC"))
+  (gr_arc (start 20 10) (mid 10 20) (end 0 10) (stroke (width 0.12)) (layer "F.SilkS"))
+  (footprint "FP_ARC" (at 10 10 0)
+    (fp_arc (start 10 0) (mid 0 10) (end -10 0) (stroke (width 0.15)) (layer "F.Fab"))
+  )
+)
+"""
+    let b = parse_kicad_pcb("copper_and_graphic_arc", src)?
+
+    // Copper (arc ...): r=5, sweep=PI -> N=25 chords (not 2-chord V-kink)
+    assert b.ref_tracks.len() > 2
+    assert b.ref_tracks.len() == 25
+    let first = b.ref_tracks[0]
+    let last = b.ref_tracks[b.ref_tracks.len() - 1]
+    assert first.x1 == 15.0 && first.y1 == 10.0
+    assert last.x2 == 5.0 && last.y2 == 10.0
+    for i in 0..b.ref_tracks.len() {
+        let seg = b.ref_tracks[i]
+        assert seg.width == 0.35
+        assert seg.layer == 1
+        assert seg.net_id > 0
+        if i > 0 {
+            let prev = b.ref_tracks[i - 1]
+            assert (seg.x1 - prev.x2).abs() <= 1e-12
+            assert (seg.y1 - prev.y2).abs() <= 1e-12
+        }
+        let mx = 0.5 * (seg.x1 + seg.x2)
+        let my = 0.5 * (seg.y1 + seg.y2)
+        assert (5.0 - std.f64.hypot(mx - 10.0, my - 10.0)).abs() <= 0.01
+    }
+
+    // Graphic arcs: both r=10, sweep=PI -> 36 chords each = 72 graphic_lines total (not 10 + 10 = 20)
+    assert b.graphic_lines.len() == 72
+    for gl in b.graphic_lines {
+        let mx = 0.5 * (gl.x1 + gl.x2)
+        let my = 0.5 * (gl.y1 + gl.y2)
+        assert (10.0 - std.f64.hypot(mx - 10.0, my - 10.0)).abs() <= 0.01
+    }
 }
