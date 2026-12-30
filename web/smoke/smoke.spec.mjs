@@ -419,7 +419,7 @@ test('mid-session board-switch HTTP 500 preserves current board without trapping
   await clickAccessButton(page, 'envelope_follower')
   await failedResponse
 
-  // Splash remains hidden, app does not trap, and kick_drum stays rendered (130 signal nets).
+  // Splash remains hidden, app does not trap, and kick_drum stays rendered (130 signal connections).
   await expect(page.locator('#splash')).toBeHidden()
   await waitForBoardPixels(page, 200)
   await expect
@@ -771,7 +771,7 @@ test('malformed .kicad_pro.gz surfaces a clean error without trapping while pres
   await clickAccessButton(page, 'envelope_follower')
   await badProRes
 
-  // Splash remains hidden, app does not trap, and kick_drum stays rendered (130 signal nets).
+  // Splash remains hidden, app does not trap, and kick_drum stays rendered (130 signal connections).
   await expect(page.locator('#splash')).toBeHidden()
   await waitForBoardPixels(page, 200)
   await expect

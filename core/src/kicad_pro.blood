@@ -96,13 +96,11 @@ pub fn glob_match(pattern: str, text: str) -> bool {
     let star_ti: u64 = 0
 
     while ti < tlen {
-        if pi < plen && pattern.byte(pi) == 42u8 {
-            // '*'
+        if pi < plen && pattern.byte(pi) == '*' {
             star_pi = .Some(pi)
             star_ti = ti
             pi += 1
-        } else if pi < plen && (pattern.byte(pi) == 63u8 || pattern.byte(pi) == text.byte(ti)) {
-            // '?' or exact byte match
+        } else if pi < plen && (pattern.byte(pi) == '?' || pattern.byte(pi) == text.byte(ti)) {
             pi += 1
             ti += 1
         } else if star_pi is .Some(sp) {
@@ -113,7 +111,7 @@ pub fn glob_match(pattern: str, text: str) -> bool {
             return false
         }
     }
-    while pi < plen && pattern.byte(pi) == 42u8 {
+    while pi < plen && pattern.byte(pi) == '*' {
         pi += 1
     }
     pi == plen
@@ -266,10 +264,7 @@ priv fn parse_net_classes_array(c: std.json.Cursor, mut out: Vec<RawNetClassDef>
             }
         }
         if !name.is_empty() {
-            let eff_prio = match priority {
-                .Some(p) => p
-                .None => if name == "Default" { DEFAULT_PRIORITY } else { idx.to_i64() }
-            }
+            let eff_prio = priority ?? (if name == "Default" { DEFAULT_PRIORITY } else { idx.to_i64() })
             out.push(RawNetClassDef {
                 name: move name
                 priority: eff_prio
@@ -469,17 +464,16 @@ pub fn parse_kicad_pro(pro_src: Option<str>, nets: Vec<Net>) -> DesignRules fail
 
     // Resolve Default net class first
     let legacy = legacy_default_net_class()
-    let default_nc = match default_idx {
-        .Some(di) => {
-            let d = class_defs[di]
-            NetClass {
-                clearance: d.clearance ?? legacy.clearance
-                track_width: d.track_width ?? legacy.track_width
-                via_diameter: d.via_diameter ?? legacy.via_diameter
-                via_drill: d.via_drill ?? legacy.via_drill
-            }
+    let default_nc = if default_idx is .Some(di) {
+        let d = class_defs[di]
+        NetClass {
+            clearance: d.clearance ?? legacy.clearance
+            track_width: d.track_width ?? legacy.track_width
+            via_diameter: d.via_diameter ?? legacy.via_diameter
+            via_drill: d.via_drill ?? legacy.via_drill
         }
-        .None => legacy
+    } else {
+        legacy
     }
     rules.default_net_class = rules.clamp_net_class(default_nc)
 
@@ -706,4 +700,62 @@ test "parse_kicad_pro fails closed with ParseError on malformed JSON" {
         let res = try parse_kicad_pro(.Some(bad.clone()), nets)
         assert res.is_err()
     }
+}
+
+test "default-only kicad_pro with min_hole_to_hole routes crossing nets with vias cleanly" {
+    let pcb = """
+(kicad_pcb (version 20260101)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (gr_rect (start 0 0) (end 16 12) (layer "Edge.Cuts"))
+  (footprint "J1" (at 3 3)
+    (pad "1" smd circle (at 0 0) (size 0.8 0.8) (layers "F.Cu") (net "SIG_A"))
+    (pad "2" smd circle (at 0 6) (size 0.8 0.8) (layers "F.Cu") (net "SIG_B"))
+  )
+  (footprint "J2" (at 13 3)
+    (pad "1" smd circle (at 0 6) (size 0.8 0.8) (layers "F.Cu") (net "SIG_A"))
+    (pad "2" smd circle (at 0 0) (size 0.8 0.8) (layers "F.Cu") (net "SIG_B"))
+  )
+)
+"""
+    let pro = """
+{
+  "board": {
+    "design_settings": {
+      "rules": {
+        "min_clearance": 0.0,
+        "min_track_width": 0.127,
+        "min_via_diameter": 0.45,
+        "min_via_annular_width": 0.10,
+        "min_through_hole_diameter": 0.30,
+        "min_hole_clearance": 0.25,
+        "min_hole_to_hole": 0.25,
+        "min_copper_edge_clearance": 0.40
+      }
+    }
+  },
+  "net_settings": {
+    "classes": [
+      {
+        "name": "Default",
+        "priority": 2147483647,
+        "clearance": 0.20,
+        "track_width": 0.25,
+        "via_diameter": 0.60,
+        "via_drill": 0.30
+      }
+    ],
+    "netclass_assignments": {},
+    "netclass_patterns": []
+  }
+}
+"""
+    let b = parse_kicad_pcb_with_pro("default_only_h2h", pcb, .Some(pro))?
+    let st = init_router(b, .PathFinder)
+    assert !st.has_wide_nets
+    assert st.min_hole_to_hole == 0.25
+    assert (st.pitch - 0.455).abs() < 1e-9
+    run_to_end(mut st)
+    assert st.phase == .Done
+    assert st.total_vias > 0
+    assert audit_routed_board_full(b, st) == .None
 }

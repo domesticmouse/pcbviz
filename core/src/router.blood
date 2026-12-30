@@ -898,7 +898,7 @@ fn init_router_with_max_cells(b: Board, algo: Algo, max_cells: u64) -> RouterSta
         max_via_drill
         max_net_clr
         has_wide_nets
-        wide_occ: if has_wide_nets { Vec.filled<u32>(total, 0) } else { [] }
+        wide_occ: if has_wide_nets { Vec.filled(total, 0u32) } else { [] }
         active_track_r: default_tr
         active_via_r: default_vr
         active_via_drill: default_vd
@@ -927,11 +927,12 @@ fn net_cell_key(idx: u64, net_id: u64) -> NetCellKey {
     NetCellKey { idx, net_id }
 }
 
-fn net_is_wide_track(st: RouterState, net_id: u64) -> bool {
+priv fn net_is_wide_track(st: RouterState, net_id: u64) -> bool {
     if !st.has_wide_nets { return false }
-    match st.net_classes.lookup(net_id) {
-        .Some(nc) => nc.track_width > st.default_nc.track_width + 1e-6 || nc.clearance > st.default_nc.clearance + 1e-6
-        .None => false
+    if st.net_classes.lookup(net_id) is .Some(nc) {
+        nc.track_width > st.default_nc.track_width + 1e-6 || nc.clearance > st.default_nc.clearance + 1e-6
+    } else {
+        false
     }
 }
 
@@ -1677,8 +1678,8 @@ fn cell_near_foreign_diag(st: RouterState, layer: u64, x: u64, y: u64) -> bool {
     false
 }
 
-priv fn wide_pad_dist_pt(px: f64, py: f64, p: PourPad) -> f64 {
-    let tmp = Pad {
+priv fn pour_pad_as_pad(p: PourPad) -> Pad {
+    Pad {
         fp_ref: ""
         number: ""
         x: p.x
@@ -1692,25 +1693,11 @@ priv fn wide_pad_dist_pt(px: f64, py: f64, p: PourPad) -> f64 {
         is_thru: p.is_thru
         layer_mask: p.layer_mask
     }
-    dist_pt_to_pad(px, py, tmp)
 }
 
-priv fn wide_pad_dist_seg(ax: f64, ay: f64, bx: f64, by: f64, p: PourPad) -> f64 {
-    let tmp = Pad {
-        fp_ref: ""
-        number: ""
-        x: p.x
-        y: p.y
-        w: p.w
-        h: p.h
-        shape: p.shape
-        drill_w: 0.0
-        drill_h: 0.0
-        net_id: p.net_id
-        is_thru: p.is_thru
-        layer_mask: p.layer_mask
-    }
-    dist_seg_to_pad(ax, ay, bx, by, tmp)
+priv fn eff_pairwise_clearance(st: RouterState, c1: f64, c2: f64) -> f64 {
+    let clr = if c1 > c2 { c1 } else { c2 }
+    if st.min_clearance > clr { st.min_clearance } else { clr }
 }
 
 priv fn foreign_track_info(st: RouterState, nidx: u64, net_id: u64) -> (bool, f64, f64) {
@@ -1723,13 +1710,13 @@ priv fn foreign_track_info(st: RouterState, nidx: u64, net_id: u64) -> (bool, f6
         if fnet == net_id {
             return (false, 0.0, 0.0)
         }
-        if st.wide_occ[nidx] == 0 {
+        if !st.has_wide_nets || st.wide_occ[nidx] == 0 {
             return (true, st.default_nc.track_width * 0.5, st.default_nc.clearance)
         }
         let nc = st.net_class(fnet)
         return (true, nc.track_width * 0.5, nc.clearance)
     }
-    if st.wide_occ[nidx] == 0 {
+    if !st.has_wide_nets || st.wide_occ[nidx] == 0 {
         return (true, st.default_nc.track_width * 0.5, st.default_nc.clearance)
     }
     (true, st.max_track_r, st.max_net_clr)
@@ -1781,11 +1768,9 @@ priv fn point_violates_foreign_pads(st: RouterState, wx: f64, wy: f64, layer_mas
                 let p = st.router_pads[pid]
                 if p.net_id == net_id { continue }
                 if (p.layer_mask & layer_mask) == 0u32 { continue }
-                let p_clr = st.net_class(p.net_id).clearance
-                let clr = if net_clr > p_clr { net_clr } else { p_clr }
-                let eff_clr = if st.min_clearance > clr { st.min_clearance } else { clr }
+                let eff_clr = eff_pairwise_clearance(st, net_clr, st.net_class(p.net_id).clearance)
                 let req = copper_r + eff_clr + 0.002
-                if wide_pad_dist_pt(wx, wy, p) < req {
+                if dist_pt_to_pad(wx, wy, pour_pad_as_pad(p)) < req {
                     return true
                 }
             }
@@ -1813,11 +1798,9 @@ priv fn seg_violates_foreign_pads(st: RouterState, wx1: f64, wy1: f64, wx2: f64,
                 let p = st.router_pads[pid]
                 if p.net_id == net_id { continue }
                 if (p.layer_mask & layer_mask) == 0u32 { continue }
-                let p_clr = st.net_class(p.net_id).clearance
-                let clr = if net_clr > p_clr { net_clr } else { p_clr }
-                let eff_clr = if st.min_clearance > clr { st.min_clearance } else { clr }
+                let eff_clr = eff_pairwise_clearance(st, net_clr, st.net_class(p.net_id).clearance)
                 let req = copper_r + eff_clr + 0.002
-                if wide_pad_dist_seg(wx1, wy1, wx2, wy2, p) < req {
+                if dist_seg_to_pad(wx1, wy1, wx2, wy2, pour_pad_as_pad(p)) < req {
                     return true
                 }
             }
@@ -2038,7 +2021,8 @@ priv fn via_violates_wide_copper(st: RouterState, x: u64, y: u64, net_id: u64) -
         }
     }
 
-    // 2. Via vs Foreign Tracks & Foreign Diagonals across all layers
+    // 2. Via vs Foreign Tracks & Foreign Diagonals across all layers (only when dynamic wide halos are active)
+    if st.has_wide_nets {
     let max_vt = vr + st.max_track_r + max_c + 0.002
     let rad_vt = std.f64.floor(max_vt / st.pitch).to_u64()
     if rad_vt >= 1 {
@@ -2053,9 +2037,7 @@ priv fn via_violates_wide_copper(st: RouterState, x: u64, y: u64, net_id: u64) -
                     let nidx = cell_idx(st.cols, st.rows, l, nx, ny)
                     let (is_f, f_tr, f_clr) = foreign_track_info(st, nidx, net_id)
                     if is_f {
-                        let clr = if a_clr > f_clr { a_clr } else { f_clr }
-                        let eff_clr = if st.min_clearance > clr { st.min_clearance } else { clr }
-                        let req = vr + f_tr + eff_clr + 0.002
+                        let req = vr + f_tr + eff_pairwise_clearance(st, a_clr, f_clr) + 0.002
                         let dx = (nx.to_i64() - x.to_i64()).to_f64() * st.pitch
                         if dx * dx + dy * dy < req * req {
                             return true
@@ -2074,18 +2056,14 @@ priv fn via_violates_wide_copper(st: RouterState, x: u64, y: u64, net_id: u64) -
                         let px1 = px0 + st.pitch
                         let (f1, tr1, c1) = foreign_diag_info(st, l, mx, my, true, net_id)
                         if f1 {
-                            let clr = if a_clr > c1 { a_clr } else { c1 }
-                            let eff_clr = if st.min_clearance > clr { st.min_clearance } else { clr }
-                            let req = vr + tr1 + eff_clr + 0.002
+                            let req = vr + tr1 + eff_pairwise_clearance(st, a_clr, c1) + 0.002
                             if dist_pt_to_seg(wx, wy, px0, py0, px1, py1) < req {
                                 return true
                             }
                         }
                         let (f2, tr2, c2) = foreign_diag_info(st, l, mx, my, false, net_id)
                         if f2 {
-                            let clr = if a_clr > c2 { a_clr } else { c2 }
-                            let eff_clr = if st.min_clearance > clr { st.min_clearance } else { clr }
-                            let req = vr + tr2 + eff_clr + 0.002
+                            let req = vr + tr2 + eff_pairwise_clearance(st, a_clr, c2) + 0.002
                             if dist_pt_to_seg(wx, wy, px0, py1, px1, py0) < req {
                                 return true
                             }
@@ -2094,6 +2072,7 @@ priv fn via_violates_wide_copper(st: RouterState, x: u64, y: u64, net_id: u64) -
                 }
             }
         }
+    }
     }
 
     // 3. Via vs Foreign Pads when net's via_r or clearance exceeds Default

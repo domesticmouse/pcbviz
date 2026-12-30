@@ -700,6 +700,10 @@ fn build_pour_y_buckets(pours: Vec<PourRect>, layers: u64) -> PourBucketIndex {
     PourBucketIndex { min_y, bin_h, num_bins, layers, buckets: move buckets }
 }
 
+priv fn zone_clearance(st: RouterState, zone_idx: u32) -> f64 {
+    if zone_idx.to_u64() < st.pour.zones.len() { st.pour.zones[zone_idx.to_u64()].clearance } else { 0.0 }
+}
+
 /// Independent physical copper DRC: verifies continuous 2D Euclidean clearance between
 /// every pair of different-net copper primitives (tracks, through-vias, and Board pads)
 /// without trusting router occupancy tables.
@@ -949,7 +953,7 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
         let a = st.pour_rects[i]
         let al = a.layer.to_u64()
         if al >= pour_idx.layers || pour_idx.num_bins == 0 { continue }
-        let za_clr = if a.zone_idx.to_u64() < st.pour.zones.len() { st.pour.zones[a.zone_idx.to_u64()].clearance } else { 0.0 }
+        let za_clr = zone_clearance(st, a.zone_idx)
         let x_limit = a.max_x + pp_margin
         let lo_y = a.min_y - pp_margin
         let hi_y = a.max_y + pp_margin
@@ -963,7 +967,7 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                 if c.min_x > x_limit { break }
                 if a.net_id == c.net_id { continue }
                 if c.max_y < lo_y || c.min_y > hi_y { continue }
-                let zc_clr = if c.zone_idx.to_u64() < st.pour.zones.len() { st.pour.zones[c.zone_idx.to_u64()].clearance } else { 0.0 }
+                let zc_clr = zone_clearance(st, c.zone_idx)
                 let req = geom_max(geom_max(clr, geom_max(za_clr, zc_clr)), b.rules.pairwise_clearance(a.net_id, c.net_id))
                 let gap = dist_aabb_to_aabb(a.min_x, a.min_y, a.max_x, a.max_y, c.min_x, c.min_y, c.max_x, c.max_y)
                 if gap <= eps {
@@ -1004,7 +1008,7 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                     if r.max_x < lo_x { continue }
                     if r.net_id == s.net_id { continue }
                     if r.max_y < lo_y || r.min_y > hi_y { continue }
-                    let zr_clr = if r.zone_idx.to_u64() < st.pour.zones.len() { st.pour.zones[r.zone_idx.to_u64()].clearance } else { 0.0 }
+                    let zr_clr = zone_clearance(st, r.zone_idx)
                     let req = geom_max(geom_max(clr, zr_clr), b.rules.pairwise_clearance(r.net_id, s.net_id))
                     let gap = dist_seg_to_aabb(s.x1, s.y1, s.x2, s.y2, r.min_x, r.min_y, r.max_x, r.max_y) - s.width * 0.5
                     if gap <= eps {
@@ -1046,7 +1050,7 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                         if r.max_x < lo_x { continue }
                         if v.net_id == r.net_id { continue }
                         if r.max_y < lo_y || r.min_y > hi_y { continue }
-                        let zr_clr = if r.zone_idx.to_u64() < st.pour.zones.len() { st.pour.zones[r.zone_idx.to_u64()].clearance } else { 0.0 }
+                        let zr_clr = zone_clearance(st, r.zone_idx)
                         let req = geom_max(geom_max(clr, zr_clr), b.rules.pairwise_clearance(r.net_id, v.net_id))
                         let gap = dist_pt_to_aabb(v.x, v.y, r.min_x, r.min_y, r.max_x, r.max_y) - v.size * 0.5
                         if gap <= eps {
@@ -1094,7 +1098,7 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                         if r.max_x < lo_x { continue }
                         if r.net_id == p.net_id { continue }
                         if r.max_y < lo_y || r.min_y > hi_y { continue }
-                        let zr_clr = if r.zone_idx.to_u64() < st.pour.zones.len() { st.pour.zones[r.zone_idx.to_u64()].clearance } else { 0.0 }
+                        let zr_clr = zone_clearance(st, r.zone_idx)
                         let req = geom_max(geom_max(clr, zr_clr), b.rules.pairwise_clearance(r.net_id, p.net_id))
                         let gap = dist_aabb_to_pad(r.min_x, r.min_y, r.max_x, r.max_y, p)
                         if gap <= eps {

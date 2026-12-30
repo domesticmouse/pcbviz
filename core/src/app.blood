@@ -342,7 +342,7 @@ fn format_f64_1(v: f64) -> str {
     "$whole.$frac"
 }
 
-fn format_mm_compact(v: f64) -> str {
+priv fn format_mm_compact(v: f64) -> str {
     if !v.is_finite() || v <= 0.0 {
         return "0.00"
     }
