@@ -5,8 +5,16 @@ Interactive PCB autorouting visualization and experimentation across multiple ro
 ## Language
 
 **Board**:
-A loaded printed circuit board design containing copper layers, pads, board outlines, **Keepout Zones**, **Board Cutouts**, reference copper, and electrical **Nets**.
+A loaded printed circuit board design containing copper layers, pads, board outlines, **Keepout Zones**, **Board Cutouts**, **Design Rules**, reference copper, and electrical **Nets**.
 _Avoid_: Fixture, PCB file (use those only for the serialized source file on disk)
+
+**Design Rules**:
+The board-wide manufacturing constraints (minimum clearances, track width, via dimensions, hole clearances, and copper-to-edge clearance) and **Net Class** assignments that govern valid copper geometry on a **Board**, loaded from a sibling `.kicad_pro` project file or defaulted when absent.
+_Avoid_: Hardcoded constants, global clearance
+
+**Net Class**:
+A named rule profile assigning target track width, copper clearance, and through-hole via dimensions to one or more **Nets**, resolved by priority with `Default` as the lowest-priority fallback.
+_Avoid_: Net group, wire class
 
 **Keepout Zone**:
 A polygonal region on one or more copper layers of a **Board** where autorouted tracks are forbidden.
