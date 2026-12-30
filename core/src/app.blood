@@ -687,9 +687,10 @@ fn push_capsule(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, w: f32, h: f3
     }
 }
 
-fn push_round_rect(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, w: f32, h: f32, col: ui.Color) {
+fn push_round_rect(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, w: f32, h: f32, rratio: f32, col: ui.Color) {
     let min_dim = if w < h { w } else { h }
-    let r = min_dim * 0.25
+    let clamped = if rratio < 0.0 { 0.0 } else if rratio > 0.5 { 0.5 } else { rratio }
+    let r = min_dim * clamped
     if r < 0.4 {
         push_rect(mut out, cx - w * 0.5, cy - h * 0.5, w, h, col)
         return
@@ -703,6 +704,170 @@ fn push_round_rect(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, w: f32, h:
     push_arc_fan(mut out, cx - iw * 0.5, cy + ih * 0.5, r, 4, 4, col)
     push_arc_fan(mut out, cx - iw * 0.5, cy - ih * 0.5, r, 8, 4, col)
     push_arc_fan(mut out, cx + iw * 0.5, cy - ih * 0.5, r, 12, 4, col)
+}
+
+fn push_world_quad(
+    mut out: Vec<ui.engine.TriInst>,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    x3: f64,
+    y3: f64,
+    ox: f32,
+    oy: f32,
+    cx_world: f32,
+    scale: f32,
+    flip_x: bool,
+    col: ui.Color,
+) {
+    push_world_tri(mut out, x0, y0, x1, y1, x2, y2, ox, oy, cx_world, scale, flip_x, col)
+    push_world_tri(mut out, x0, y0, x2, y2, x3, y3, ox, oy, cx_world, scale, flip_x, col)
+}
+
+fn push_world_arc_fan(
+    mut out: Vec<ui.engine.TriInst>,
+    cx: f64,
+    cy: f64,
+    r: f64,
+    start_rad: f64,
+    sweep_rad: f64,
+    steps: u64,
+    ox: f32,
+    oy: f32,
+    cx_world: f32,
+    scale: f32,
+    flip_x: bool,
+    col: ui.Color,
+) {
+    if r <= 1e-6 || steps == 0 { return }
+    let step = sweep_rad / steps.to_f64()
+    for k in 0..steps {
+        let a0 = start_rad + k.to_f64() * step
+        let a1 = start_rad + (k + 1).to_f64() * step
+        let (s0, c0) = std.f64.sin_cos(a0)
+        let (s1, c1) = std.f64.sin_cos(a1)
+        push_world_tri(
+            mut out,
+            cx,
+            cy,
+            cx + c0 * r,
+            cy + s0 * r,
+            cx + c1 * r,
+            cy + s1 * r,
+            ox,
+            oy,
+            cx_world,
+            scale,
+            flip_x,
+            col,
+        )
+    }
+}
+
+fn push_world_local_rect(
+    mut out: Vec<ui.engine.TriInst>,
+    px: f64,
+    py: f64,
+    rot_deg: f64,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    ox: f32,
+    oy: f32,
+    cx_world: f32,
+    scale: f32,
+    flip_x: bool,
+    col: ui.Color,
+) {
+    let (x0, y0) = pad_local_to_world(min_x, min_y, px, py, rot_deg)
+    let (x1, y1) = pad_local_to_world(max_x, min_y, px, py, rot_deg)
+    let (x2, y2) = pad_local_to_world(max_x, max_y, px, py, rot_deg)
+    let (x3, y3) = pad_local_to_world(min_x, max_y, px, py, rot_deg)
+    push_world_quad(mut out, x0, y0, x1, y1, x2, y2, x3, y3, ox, oy, cx_world, scale, flip_x, col)
+}
+
+fn push_world_capsule(
+    mut out: Vec<ui.engine.TriInst>,
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    r: f64,
+    ox: f32,
+    oy: f32,
+    cx_world: f32,
+    scale: f32,
+    flip_x: bool,
+    col: ui.Color,
+) {
+    let dx = bx - ax
+    let dy = by - ay
+    let len = std.f64.hypot(dx, dy)
+    if len <= 1e-6 {
+        let sx = world_to_screen_x(ax, ox, cx_world, scale, flip_x)
+        let sy = oy + ay.to_f32() * scale
+        push_disc(mut out, sx, sy, r.to_f32() * scale, col)
+        return
+    }
+    let ux = dx / len
+    let uy = dy / len
+    let nx = -uy * r
+    let ny = ux * r
+    push_world_quad(
+        mut out,
+        ax - nx, ay - ny,
+        bx - nx, by - ny,
+        bx + nx, by + ny,
+        ax + nx, ay + ny,
+        ox, oy, cx_world, scale, flip_x, col,
+    )
+    let ang = std.f64.atan2(dy, dx)
+    let half_pi = std.f64.PI * 0.5
+    push_world_arc_fan(mut out, bx, by, r, ang - half_pi, std.f64.PI, 8, ox, oy, cx_world, scale, flip_x, col)
+    push_world_arc_fan(mut out, ax, ay, r, ang + half_pi, std.f64.PI, 8, ox, oy, cx_world, scale, flip_x, col)
+}
+
+fn push_world_round_rect(
+    mut out: Vec<ui.engine.TriInst>,
+    px: f64,
+    py: f64,
+    w: f64,
+    h: f64,
+    rot_deg: f64,
+    rratio: f64,
+    ox: f32,
+    oy: f32,
+    cx_world: f32,
+    scale: f32,
+    flip_x: bool,
+    col: ui.Color,
+) {
+    let hw = w * 0.5
+    let hh = h * 0.5
+    let r = geom_min(w, h) * geom_clamp(rratio, 0.0, 0.5)
+    if r.to_f32() * scale < 0.4 {
+        push_world_local_rect(mut out, px, py, rot_deg, -hw, -hh, hw, hh, ox, oy, cx_world, scale, flip_x, col)
+        return
+    }
+    let ihw = geom_max(0.0, hw - r)
+    let ihh = geom_max(0.0, hh - r)
+    push_world_local_rect(mut out, px, py, rot_deg, -hw, -ihh, hw, ihh, ox, oy, cx_world, scale, flip_x, col)
+    push_world_local_rect(mut out, px, py, rot_deg, -ihw, -hh, ihw, -ihh, ox, oy, cx_world, scale, flip_x, col)
+    push_world_local_rect(mut out, px, py, rot_deg, -ihw, ihh, ihw, hh, ox, oy, cx_world, scale, flip_x, col)
+    let base_rad = (-rot_deg) * (std.f64.PI / 180.0)
+    let half_pi = std.f64.PI * 0.5
+    let (c0x, c0y) = pad_local_to_world(ihw, ihh, px, py, rot_deg)
+    let (c1x, c1y) = pad_local_to_world(-ihw, ihh, px, py, rot_deg)
+    let (c2x, c2y) = pad_local_to_world(-ihw, -ihh, px, py, rot_deg)
+    let (c3x, c3y) = pad_local_to_world(ihw, -ihh, px, py, rot_deg)
+    push_world_arc_fan(mut out, c0x, c0y, r, base_rad, half_pi, 4, ox, oy, cx_world, scale, flip_x, col)
+    push_world_arc_fan(mut out, c1x, c1y, r, base_rad + half_pi, half_pi, 4, ox, oy, cx_world, scale, flip_x, col)
+    push_world_arc_fan(mut out, c2x, c2y, r, base_rad + std.f64.PI, half_pi, 4, ox, oy, cx_world, scale, flip_x, col)
+    push_world_arc_fan(mut out, c3x, c3y, r, base_rad + 1.5 * std.f64.PI, half_pi, 4, ox, oy, cx_world, scale, flip_x, col)
 }
 
 fn push_via(mut out: Vec<ui.engine.TriInst>, cx: f32, cy: f32, outer_r: f32, drill_r: f32, pad_col: ui.Color, hole_col: ui.Color) {
@@ -759,6 +924,32 @@ fn estimate_board_tris(s: AppState) -> u64 {
             .Circle => 16
             .Oval => 18
             .RoundRect => 22
+            .Trapezoid => 2
+            .Custom => {
+                match p.custom {
+                    .Some(cp) => {
+                        let n: u64 = match cp.anchor {
+                            .Circle => 16
+                            .Rect => 2
+                        }
+                        for pr in cp.prims {
+                            n += match pr {
+                                .Segment { .. } => 18
+                                .Circle { filled, .. } => if filled { 16 } else { 32 }
+                                .Rect { filled, width, .. } => {
+                                    (if filled { 2 } else { 0 }) + (if !filled || width > 0.0 { 72 } else { 0 })
+                                }
+                                .Poly { tris, pts, filled, width, .. } => {
+                                    (if filled { tris.len() } else { 0 })
+                                        + (if !filled || width > 0.0 { pts.len() * 18 } else { 0 })
+                                }
+                            }
+                        }
+                        n
+                    }
+                    .None => 2
+                }
+            }
             .Rect => 2
         }
         if p.is_thru {
@@ -1132,7 +1323,7 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
         }
     }
 
-    // 7. Pads (true KiCad shapes: circle, oval/capsule, roundrect, rect; round/oval drill holes)
+    // 7. Pads (true KiCad shapes: circle, oval/capsule, roundrect, rect; arbitrary-angle rot_deg; round/oval drill holes)
     for p in s.board.pads {
         let pad_visible = if p.is_thru {
             active_cu_mask != 0u32
@@ -1144,10 +1335,13 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
         }
         let px = world_to_screen_x(p.x, ox, cx_world, scale, flip_x)
         let py = oy + p.y.to_f32() * scale
+        let q = pad_rot_quadrant(p.rot_deg)
         let pw = p.w.to_f32() * scale
         let ph = p.h.to_f32() * scale
-        let rw = if pw < 2.2 { 2.2 } else { pw }
-        let rh = if ph < 2.2 { 2.2 } else { ph }
+        let rw_local = if pw < 2.2 { 2.2 } else { pw }
+        let rh_local = if ph < 2.2 { 2.2 } else { ph }
+        let rw = if q == 1 || q == 3 { rh_local } else { rw_local }
+        let rh = if q == 1 || q == 3 { rw_local } else { rh_local }
         let col = if p.is_thru {
             ui.Color.srgb(234, 179, 8, 0.95)
         } else {
@@ -1157,23 +1351,162 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
         }
         match p.shape {
             .Circle => {
-                let r = if rw > rh { rw * 0.5 } else { rh * 0.5 }
+                let r = if rw_local > rh_local { rw_local * 0.5 } else { rh_local * 0.5 }
                 push_disc(mut out, px, py, r, col)
             }
-            .Oval => push_capsule(mut out, px, py, rw, rh, col)
-            .RoundRect => push_round_rect(mut out, px, py, rw, rh, col)
-            .Rect => push_rect(mut out, px - rw * 0.5, py - rh * 0.5, rw, rh, col)
+            .Oval => {
+                if q >= 0 {
+                    push_capsule(mut out, px, py, rw, rh, col)
+                } else {
+                    let min_w = (2.2 / scale).to_f64()
+                    let ew = if p.w < min_w { min_w } else { p.w }
+                    let eh = if p.h < min_w { min_w } else { p.h }
+                    let cap = rotated_capsule(p.x, p.y, ew, eh, p.rot_deg)
+                    push_world_capsule(mut out, cap.ax, cap.ay, cap.bx, cap.by, cap.r, ox, oy, cx_world, scale, flip_x, col)
+                }
+            }
+            .RoundRect => {
+                if q >= 0 {
+                    push_round_rect(mut out, px, py, rw, rh, p.roundrect_rratio.to_f32(), col)
+                } else {
+                    let min_w = (2.2 / scale).to_f64()
+                    let ew = if p.w < min_w { min_w } else { p.w }
+                    let eh = if p.h < min_w { min_w } else { p.h }
+                    push_world_round_rect(mut out, p.x, p.y, ew, eh, p.rot_deg, p.roundrect_rratio, ox, oy, cx_world, scale, flip_x, col)
+                }
+            }
+            .Trapezoid => {
+                let (c0, c1, c2, c3) = trapezoid_local_corners(p.w, p.h, p.rect_delta_x, p.rect_delta_y)
+                let (x0, y0) = pad_local_to_world(c0.x, c0.y, p.x, p.y, p.rot_deg)
+                let (x1, y1) = pad_local_to_world(c1.x, c1.y, p.x, p.y, p.rot_deg)
+                let (x2, y2) = pad_local_to_world(c2.x, c2.y, p.x, p.y, p.rot_deg)
+                let (x3, y3) = pad_local_to_world(c3.x, c3.y, p.x, p.y, p.rot_deg)
+                push_world_quad(mut out, x0, y0, x1, y1, x2, y2, x3, y3, ox, oy, cx_world, scale, flip_x, col)
+            }
+            .Custom => {
+                match p.custom {
+                    .Some(cp) => {
+                        if p.w > 0.0 && p.h > 0.0 {
+                            match cp.anchor {
+                                .Circle => {
+                                    let r = if rw_local > rh_local { rw_local * 0.5 } else { rh_local * 0.5 }
+                                    push_disc(mut out, px, py, r, col)
+                                }
+                                .Rect => {
+                                    push_world_local_rect(
+                                        mut out, p.x, p.y, p.rot_deg,
+                                        -p.w * 0.5, -p.h * 0.5, p.w * 0.5, p.h * 0.5,
+                                        ox, oy, cx_world, scale, flip_x, col,
+                                    )
+                                }
+                            }
+                        }
+                        for pr in cp.prims {
+                            match pr {
+                                .Segment { x1, y1, x2, y2, width } => {
+                                    let (wx1, wy1) = pad_local_to_world(x1, y1, p.x, p.y, p.rot_deg)
+                                    let (wx2, wy2) = pad_local_to_world(x2, y2, p.x, p.y, p.rot_deg)
+                                    let r = if width > 0.0 { width * 0.5 } else { (0.8 / scale).to_f64() }
+                                    push_world_capsule(mut out, wx1, wy1, wx2, wy2, r, ox, oy, cx_world, scale, flip_x, col)
+                                }
+                                .Circle { cx, cy, r, width, filled } => {
+                                    let (wcx, wcy) = pad_local_to_world(cx, cy, p.x, p.y, p.rot_deg)
+                                    let scx = world_to_screen_x(wcx, ox, cx_world, scale, flip_x)
+                                    let scy = oy + wcy.to_f32() * scale
+                                    if filled {
+                                        let sr = (r + width * 0.5).to_f32() * scale
+                                        push_disc(mut out, scx, scy, sr, col)
+                                    } else {
+                                        let sr = r.to_f32() * scale
+                                        let sw = width.to_f32() * scale
+                                        let eff_sw = if sw < 0.8 { 0.8 } else { sw }
+                                        push_ring(mut out, scx, scy, sr + eff_sw * 0.5, eff_sw, col)
+                                    }
+                                }
+                                .Rect { min_x, min_y, max_x, max_y, width, filled } => {
+                                    if filled {
+                                        push_world_local_rect(
+                                            mut out, p.x, p.y, p.rot_deg,
+                                            min_x, min_y, max_x, max_y,
+                                            ox, oy, cx_world, scale, flip_x, col,
+                                        )
+                                    }
+                                    if !filled || width > 0.0 {
+                                        let r = if width > 0.0 { width * 0.5 } else { (0.8 / scale).to_f64() }
+                                        let (x0, y0) = pad_local_to_world(min_x, min_y, p.x, p.y, p.rot_deg)
+                                        let (x1, y1) = pad_local_to_world(max_x, min_y, p.x, p.y, p.rot_deg)
+                                        let (x2, y2) = pad_local_to_world(max_x, max_y, p.x, p.y, p.rot_deg)
+                                        let (x3, y3) = pad_local_to_world(min_x, max_y, p.x, p.y, p.rot_deg)
+                                        push_world_capsule(mut out, x0, y0, x1, y1, r, ox, oy, cx_world, scale, flip_x, col)
+                                        push_world_capsule(mut out, x1, y1, x2, y2, r, ox, oy, cx_world, scale, flip_x, col)
+                                        push_world_capsule(mut out, x2, y2, x3, y3, r, ox, oy, cx_world, scale, flip_x, col)
+                                        push_world_capsule(mut out, x3, y3, x0, y0, r, ox, oy, cx_world, scale, flip_x, col)
+                                    }
+                                }
+                                .Poly { pts, tris, width, filled, .. } => {
+                                    if filled {
+                                        for t in tris {
+                                            let (ax, ay) = pad_local_to_world(t.ax, t.ay, p.x, p.y, p.rot_deg)
+                                            let (bx, by) = pad_local_to_world(t.bx, t.by, p.x, p.y, p.rot_deg)
+                                            let (cx, cy) = pad_local_to_world(t.cx, t.cy, p.x, p.y, p.rot_deg)
+                                            push_world_tri(mut out, ax, ay, bx, by, cx, cy, ox, oy, cx_world, scale, flip_x, col)
+                                        }
+                                    }
+                                    if !filled || width > 0.0 {
+                                        let r = if width > 0.0 { width * 0.5 } else { (0.8 / scale).to_f64() }
+                                        let pn = pts.len()
+                                        for pi in 0..pn {
+                                            let a = pts[pi]
+                                            let b = pts[(pi + 1) % pn]
+                                            let (wx1, wy1) = pad_local_to_world(a.x, a.y, p.x, p.y, p.rot_deg)
+                                            let (wx2, wy2) = pad_local_to_world(b.x, b.y, p.x, p.y, p.rot_deg)
+                                            push_world_capsule(mut out, wx1, wy1, wx2, wy2, r, ox, oy, cx_world, scale, flip_x, col)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .None => {
+                        push_world_local_rect(
+                            mut out, p.x, p.y, p.rot_deg,
+                            -p.w * 0.5, -p.h * 0.5, p.w * 0.5, p.h * 0.5,
+                            ox, oy, cx_world, scale, flip_x, col,
+                        )
+                    }
+                }
+            }
+            .Rect => {
+                if q >= 0 {
+                    push_rect(mut out, px - rw * 0.5, py - rh * 0.5, rw, rh, col)
+                } else {
+                    let min_w = (2.2 / scale).to_f64()
+                    let ew = if p.w < min_w { min_w } else { p.w }
+                    let eh = if p.h < min_w { min_w } else { p.h }
+                    push_world_local_rect(mut out, p.x, p.y, p.rot_deg, -ew * 0.5, -eh * 0.5, ew * 0.5, eh * 0.5, ox, oy, cx_world, scale, flip_x, col)
+                }
+            }
         }
         if p.is_thru {
-            let dw = if p.drill_w > 0.0 { p.drill_w.to_f32() * scale } else { (if rw < rh { rw } else { rh }) * 0.52 }
-            let dh = if p.drill_h > 0.0 { p.drill_h.to_f32() * scale } else { dw }
-            let clamped_dw = if dw > rw * 0.85 { rw * 0.85 } else { dw }
-            let clamped_dh = if dh > rh * 0.85 { rh * 0.85 } else { dh }
-            if clamped_dw > 0.6 && clamped_dh > 0.6 {
-                let (dcx, dcy) = p.drill_center()
-                let dpx = world_to_screen_x(dcx, ox, cx_world, scale, flip_x)
-                let dpy = oy + dcy.to_f32() * scale
-                push_capsule(mut out, dpx, dpy, clamped_dw, clamped_dh, bg)
+            let dw_raw = if p.drill_w > 0.0 { p.drill_w } else { geom_min(p.w, p.h) * 0.52 }
+            let dh_raw = if p.drill_h > 0.0 { p.drill_h } else { dw_raw }
+            let dw = geom_min(dw_raw, p.w * 0.85)
+            let dh = geom_min(dh_raw, p.h * 0.85)
+            let dw_px = dw.to_f32() * scale
+            let dh_px = dh.to_f32() * scale
+            if dw_px > 0.6 && dh_px > 0.6 {
+                if q >= 0 {
+                    let (dcx, dcy) = p.drill_center()
+                    let dpx = world_to_screen_x(dcx, ox, cx_world, scale, flip_x)
+                    let dpy = oy + dcy.to_f32() * scale
+                    let cdw = if q == 1 || q == 3 { dh_px } else { dw_px }
+                    let cdh = if q == 1 || q == 3 { dw_px } else { dh_px }
+                    push_capsule(mut out, dpx, dpy, cdw, cdh, bg)
+                } else {
+                    let (dcx, dcy) = p.drill_center()
+                    let cap = rotated_capsule(dcx, dcy, dw, dh, p.rot_deg)
+                    push_world_capsule(mut out, cap.ax, cap.ay, cap.bx, cap.by, cap.r, ox, oy, cx_world, scale, flip_x, bg)
+                }
             }
         }
     }

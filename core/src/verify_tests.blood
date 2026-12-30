@@ -247,7 +247,7 @@ fn gen_kicad_like_src(mut t: std.Tape) -> str {
         out.push_str("(net 0 \"\") (net 65536 \"HI_A\") (net 70000 \"HI_B\") (net 131072 \"HI_C\") ")
     }
     let nitems = t.uint_span(0, 10)
-    let shapes: [str; 4] = ["circle", "oval", "rect", "roundrect"]
+    let shapes: [str; 6] = ["circle", "oval", "rect", "roundrect", "trapezoid", "custom"]
     let ptypes: [str; 3] = ["smd", "thru_hole", "np_thru_hole"]
     let angles: [str; 7] = ["0", "90", "-90", "45.5", "1e20", "nan", "inf"]
     let high_net_ids: [u64; 3] = [65536, 70000, 131072]
@@ -288,7 +288,7 @@ fn gen_kicad_like_src(mut t: std.Tape) -> str {
             }
         } else if kind == 3 {
             let rot = angles[t.pick(7)]
-            let sh = shapes[t.pick(4)]
+            let sh = shapes[t.pick(6)]
             let pt = ptypes[t.pick(3)]
             let zc_vals: [str; 6] = ["-1", "0", "1", "2", "3", "99"]
             let fx = if t.pick(5) == 0 { gen_coord_str(mut t) } else { "${t.uint_span(0, 25)}" }
@@ -306,6 +306,11 @@ fn gen_kicad_like_src(mut t: std.Tape) -> str {
                 out.push_str(") ")
             }
             if t.bool() {
+                out.push_str("(thermal_bridge_angle ")
+                out.push_str(angles[t.pick(7)])
+                out.push_str(") ")
+            }
+            if t.bool() {
                 out.push_str("(clearance ")
                 out.push_str(if t.pick(4) == 0 { gen_coord_str(mut t) } else { "0.4" })
                 out.push_str(") ")
@@ -319,6 +324,43 @@ fn gen_kicad_like_src(mut t: std.Tape) -> str {
             out.push_str(" (at 1 0 ")
             out.push_str(angles[t.pick(7)])
             out.push_str(") (size 1.0 1.2) ")
+            if sh == "roundrect" && t.bool() {
+                let rvals: [str; 5] = ["-0.2", "0.0", "0.15", "0.5", "0.9"]
+                out.push_str("(roundrect_rratio ")
+                out.push_str(rvals[t.pick(5)])
+                out.push_str(") ")
+            } else if sh == "trapezoid" {
+                let dx = if t.pick(4) == 0 { gen_coord_str(mut t) } else { "0.4" }
+                let dy = if t.pick(4) == 0 { gen_coord_str(mut t) } else { "-0.2" }
+                out.push_str("(rect_delta ")
+                out.push_str(dx)
+                out.push_str(" ")
+                out.push_str(dy)
+                out.push_str(") ")
+            } else if sh == "custom" {
+                let clr_mode = if t.bool() { "outline" } else { "convexhull" }
+                let anc_mode = if t.bool() { "rect" } else { "circle" }
+                out.push_str("(options (clearance ")
+                out.push_str(clr_mode)
+                out.push_str(") (anchor ")
+                out.push_str(anc_mode)
+                out.push_str(")) (primitives ")
+                let ckind = t.pick(6)
+                if ckind == 0 {
+                    out.push_str("(gr_line (start 0 0) (end 1.5 0.5) (width 0.3)) ")
+                } else if ckind == 1 {
+                    out.push_str("(gr_arc (start 0 0) (mid 1 1) (end 2 0) (width 0.3)) ")
+                } else if ckind == 2 {
+                    out.push_str("(gr_circle (center 0.5 0) (end 1.2 0) (width 0.2) (fill yes)) ")
+                } else if ckind == 3 {
+                    out.push_str("(gr_rect (start -0.5 -0.5) (end 1.5 0.5) (width 0.1) (fill no)) ")
+                } else if ckind == 4 {
+                    out.push_str("(gr_poly (pts (xy -0.5 -0.5) (xy 2 -0.5) (xy 2 0.5) (xy 0.5 0.5) (xy 0.5 2) (xy -0.5 2)) (width 0) (fill yes)) ")
+                } else {
+                    out.push_str("(gr_curve (pts (xy 0 0) (xy 1 1) (xy 2 1) (xy 3 0)) (width 0.3)) ")
+                }
+                out.push_str(") ")
+            }
             if t.bool() {
                 let ox = if t.pick(4) == 0 { gen_coord_str(mut t) } else { "0.15" }
                 let oy = if t.pick(4) == 0 { gen_coord_str(mut t) } else { "-0.1" }
@@ -334,6 +376,11 @@ fn gen_kicad_like_src(mut t: std.Tape) -> str {
                 out.push_str("(zone_connect ")
                 out.push_str(zc_vals[t.pick(6)])
                 out.push_str(") (thermal_gap 0.3) (thermal_bridge_width 0.25) ")
+                if t.bool() {
+                    out.push_str("(thermal_bridge_angle ")
+                    out.push_str(angles[t.pick(7)])
+                    out.push_str(") ")
+                }
             }
             if t.bool() {
                 out.push_str("(clearance ")
@@ -642,6 +689,9 @@ fn build_synth_board(spec: SynthBoardSpec) -> Board {
             h: 0.32
             rot_deg: 0.0
             shape: .Circle
+            roundrect_rratio: 0.25
+            rect_delta_x: 0.0
+            rect_delta_y: 0.0
             drill_w: if sp.is_thru { 0.2 } else { 0.0 }
             drill_h: if sp.is_thru { 0.2 } else { 0.0 }
             drill_offset_x: 0.0
@@ -653,7 +703,9 @@ fn build_synth_board(spec: SynthBoardSpec) -> Board {
             zone_connect: .None
             thermal_gap: .None
             thermal_bridge_width: .None
+            thermal_bridge_angle: .None
             clearance_override: .None
+            custom: .None
         })
     }
 
@@ -834,13 +886,13 @@ fn make_mutation_fixture_board() -> Board {
     let bh = 10.0 * pitch
     let pads: Vec<Pad> = [
         // Net 1: thru-hole at (2, 3) and (8, 3)
-        Pad { fp_ref: "J1", number: "1", x: 2.5 * pitch, y: 3.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, drill_w: 0.2, drill_h: 0.2, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: true, layer_mask: 15, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None },
-        Pad { fp_ref: "J2", number: "1", x: 8.5 * pitch, y: 3.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, drill_w: 0.2, drill_h: 0.2, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: true, layer_mask: 15, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None },
+        Pad { fp_ref: "J1", number: "1", x: 2.5 * pitch, y: 3.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, roundrect_rratio: 0.25, rect_delta_x: 0.0, rect_delta_y: 0.0, drill_w: 0.2, drill_h: 0.2, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: true, layer_mask: 15, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, thermal_bridge_angle: .None, clearance_override: .None, custom: .None },
+        Pad { fp_ref: "J2", number: "1", x: 8.5 * pitch, y: 3.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, roundrect_rratio: 0.25, rect_delta_x: 0.0, rect_delta_y: 0.0, drill_w: 0.2, drill_h: 0.2, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: true, layer_mask: 15, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, thermal_bridge_angle: .None, clearance_override: .None, custom: .None },
         // Net 2: thru-hole at (2, 5) and (8, 5)
-        Pad { fp_ref: "J1", number: "2", x: 2.5 * pitch, y: 5.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, drill_w: 0.2, drill_h: 0.2, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 2, is_thru: true, layer_mask: 15, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None },
-        Pad { fp_ref: "J2", number: "2", x: 8.5 * pitch, y: 5.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, drill_w: 0.2, drill_h: 0.2, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 2, is_thru: true, layer_mask: 15, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None },
+        Pad { fp_ref: "J1", number: "2", x: 2.5 * pitch, y: 5.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, roundrect_rratio: 0.25, rect_delta_x: 0.0, rect_delta_y: 0.0, drill_w: 0.2, drill_h: 0.2, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 2, is_thru: true, layer_mask: 15, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, thermal_bridge_angle: .None, clearance_override: .None, custom: .None },
+        Pad { fp_ref: "J2", number: "2", x: 8.5 * pitch, y: 5.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, roundrect_rratio: 0.25, rect_delta_x: 0.0, rect_delta_y: 0.0, drill_w: 0.2, drill_h: 0.2, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 2, is_thru: true, layer_mask: 15, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, thermal_bridge_angle: .None, clearance_override: .None, custom: .None },
         // Net 3: single foreign SMD pad on F.Cu at (5, 8)
-        Pad { fp_ref: "TP1", number: "1", x: 5.5 * pitch, y: 8.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 3, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None }
+        Pad { fp_ref: "TP1", number: "1", x: 5.5 * pitch, y: 8.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, roundrect_rratio: 0.25, rect_delta_x: 0.0, rect_delta_y: 0.0, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 3, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, thermal_bridge_angle: .None, clearance_override: .None, custom: .None }
     ]
     Board {
         name: "mutation_4l"
@@ -901,8 +953,8 @@ fn make_polygon_keepout_4l() -> (Board, RouterState) {
     let bh = 10.0 * pitch
     let pads: Vec<Pad> = [
         // Net 1: thru-hole at (2, 3) and (8, 3)
-        Pad { fp_ref: "J1", number: "1", x: 2.5 * pitch, y: 3.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, drill_w: 0.2, drill_h: 0.2, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: true, layer_mask: 15, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None },
-        Pad { fp_ref: "J2", number: "1", x: 8.5 * pitch, y: 3.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, drill_w: 0.2, drill_h: 0.2, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: true, layer_mask: 15, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None }
+        Pad { fp_ref: "J1", number: "1", x: 2.5 * pitch, y: 3.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, roundrect_rratio: 0.25, rect_delta_x: 0.0, rect_delta_y: 0.0, drill_w: 0.2, drill_h: 0.2, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: true, layer_mask: 15, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, thermal_bridge_angle: .None, clearance_override: .None, custom: .None },
+        Pad { fp_ref: "J2", number: "1", x: 8.5 * pitch, y: 3.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, roundrect_rratio: 0.25, rect_delta_x: 0.0, rect_delta_y: 0.0, drill_w: 0.2, drill_h: 0.2, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: true, layer_mask: 15, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, thermal_bridge_angle: .None, clearance_override: .None, custom: .None }
     ]
     // Non-rectangular concave L-shaped Keepout Zone on F.Cu:
     //   AABB is [4, 6] x [1, 3] in grid units.
@@ -1364,11 +1416,11 @@ priv fn make_clean_routed_6l() -> (Board, RouterState) {
     let bcu_mask: u32 = 1u32 << 5u32
     let pads: Vec<Pad> = [
         // Net 1: SMD pads on B.Cu (bit 5) at (2, 3) and (8, 3)
-        Pad { fp_ref: "U1", number: "1", x: 2.5 * pitch, y: 3.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: false, layer_mask: bcu_mask, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None },
-        Pad { fp_ref: "U2", number: "1", x: 8.5 * pitch, y: 3.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: false, layer_mask: bcu_mask, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None },
+        Pad { fp_ref: "U1", number: "1", x: 2.5 * pitch, y: 3.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, roundrect_rratio: 0.25, rect_delta_x: 0.0, rect_delta_y: 0.0, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: false, layer_mask: bcu_mask, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, thermal_bridge_angle: .None, clearance_override: .None, custom: .None },
+        Pad { fp_ref: "U2", number: "1", x: 8.5 * pitch, y: 3.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, roundrect_rratio: 0.25, rect_delta_x: 0.0, rect_delta_y: 0.0, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: false, layer_mask: bcu_mask, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, thermal_bridge_angle: .None, clearance_override: .None, custom: .None },
         // Net 2: SMD pads on B.Cu (bit 5) at (2, 5) and (8, 5)
-        Pad { fp_ref: "U1", number: "2", x: 2.5 * pitch, y: 5.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 2, is_thru: false, layer_mask: bcu_mask, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None },
-        Pad { fp_ref: "U2", number: "2", x: 8.5 * pitch, y: 5.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 2, is_thru: false, layer_mask: bcu_mask, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None }
+        Pad { fp_ref: "U1", number: "2", x: 2.5 * pitch, y: 5.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, roundrect_rratio: 0.25, rect_delta_x: 0.0, rect_delta_y: 0.0, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 2, is_thru: false, layer_mask: bcu_mask, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, thermal_bridge_angle: .None, clearance_override: .None, custom: .None },
+        Pad { fp_ref: "U2", number: "2", x: 8.5 * pitch, y: 5.5 * pitch, w: 0.32, h: 0.32, rot_deg: 0.0, shape: .Circle, roundrect_rratio: 0.25, rect_delta_x: 0.0, rect_delta_y: 0.0, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 2, is_thru: false, layer_mask: bcu_mask, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, thermal_bridge_angle: .None, clearance_override: .None, custom: .None }
     ]
     let b = Board {
         name: "mutation_6l"

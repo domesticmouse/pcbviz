@@ -216,36 +216,532 @@ pub fn dist_aabb_to_edge_circle(min_x: f64, min_y: f64, max_x: f64, max_y: f64, 
     circle_boundary_gap(d_min, std.f64.hypot(max_dx, max_dy), c.r)
 }
 
+/// Returns 0 for 0 deg, 1 for 90 deg, 2 for 180 deg, 3 for 270 deg, or -1 for arbitrary angles.
+pub fn pad_rot_quadrant(rot_deg: f64) -> i64 {
+    if !rot_deg.is_finite() {
+        return 0
+    }
+    let d = rot_deg.rem_euclid(360.0)
+    if d < 1e-9 || (360.0 - d) < 1e-9 {
+        0
+    } else if geom_abs(d - 90.0) < 1e-9 {
+        1
+    } else if geom_abs(d - 180.0) < 1e-9 {
+        2
+    } else if geom_abs(d - 270.0) < 1e-9 {
+        3
+    } else {
+        -1
+    }
+}
+
+pub fn world_to_pad_local(wx: f64, wy: f64, px: f64, py: f64, rot_deg: f64) -> (f64, f64) {
+    let dx = wx - px
+    let dy = wy - py
+    let q = pad_rot_quadrant(rot_deg)
+    if q == 0 {
+        (dx, dy)
+    } else if q == 1 {
+        (-dy, dx)
+    } else if q == 2 {
+        (-dx, -dy)
+    } else if q == 3 {
+        (dy, -dx)
+    } else {
+        let (c, s) = cos_sin_deg(-rot_deg)
+        (dx * c + dy * s, -dx * s + dy * c)
+    }
+}
+
+pub fn pad_local_to_world(lx: f64, ly: f64, px: f64, py: f64, rot_deg: f64) -> (f64, f64) {
+    let q = pad_rot_quadrant(rot_deg)
+    if q == 0 {
+        (px + lx, py + ly)
+    } else if q == 1 {
+        (px + ly, py - lx)
+    } else if q == 2 {
+        (px - lx, py - ly)
+    } else if q == 3 {
+        (px - ly, py + lx)
+    } else {
+        let (c, s) = cos_sin_deg(-rot_deg)
+        (px + lx * c - ly * s, py + lx * s + ly * c)
+    }
+}
+
+priv fn point_in_convex_quad(px: f64, py: f64, q0: Point, q1: Point, q2: Point, q3: Point) -> bool {
+    let c0 = geom_orient2d(q0.x, q0.y, q1.x, q1.y, px, py)
+    let c1 = geom_orient2d(q1.x, q1.y, q2.x, q2.y, px, py)
+    let c2 = geom_orient2d(q2.x, q2.y, q3.x, q3.y, px, py)
+    let c3 = geom_orient2d(q3.x, q3.y, q0.x, q0.y, px, py)
+    let all_pos = c0 >= -1e-12 && c1 >= -1e-12 && c2 >= -1e-12 && c3 >= -1e-12
+    let all_neg = c0 <= 1e-12 && c1 <= 1e-12 && c2 <= 1e-12 && c3 <= 1e-12
+    all_pos || all_neg
+}
+
+priv fn dist_quad_to_local_aabb(
+    q0: Point,
+    q1: Point,
+    q2: Point,
+    q3: Point,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+) -> f64 {
+    let cx = (min_x + max_x) * 0.5
+    let cy = (min_y + max_y) * 0.5
+    if point_in_convex_quad(cx, cy, q0, q1, q2, q3) {
+        return 0.0
+    }
+    let d0 = dist_seg_to_aabb(q0.x, q0.y, q1.x, q1.y, min_x, min_y, max_x, max_y)
+    if d0 == 0.0 { return 0.0 }
+    let d1 = dist_seg_to_aabb(q1.x, q1.y, q2.x, q2.y, min_x, min_y, max_x, max_y)
+    if d1 == 0.0 { return 0.0 }
+    let d2 = dist_seg_to_aabb(q2.x, q2.y, q3.x, q3.y, min_x, min_y, max_x, max_y)
+    if d2 == 0.0 { return 0.0 }
+    let d3 = dist_seg_to_aabb(q3.x, q3.y, q0.x, q0.y, min_x, min_y, max_x, max_y)
+    geom_min(geom_min(d0, d1), geom_min(d2, d3))
+}
+
+pub fn trapezoid_local_corners(w: f64, h: f64, dx: f64, dy: f64) -> (Point, Point, Point, Point) {
+    let hw = w * 0.5
+    let hh = h * 0.5
+    let ddx = geom_clamp(dx * 0.5, -hh, hh)
+    let ddy = geom_clamp(dy * 0.5, -hw, hw)
+    (
+        Point { x: -hw + ddy, y: -hh - ddx },
+        Point { x: hw - ddy, y: -hh + ddx },
+        Point { x: hw + ddy, y: hh - ddx },
+        Point { x: -hw - ddy, y: hh + ddx },
+    )
+}
+
+priv fn dist_pt_to_convex_quad(px: f64, py: f64, p0: Point, p1: Point, p2: Point, p3: Point) -> f64 {
+    if point_in_convex_quad(px, py, p0, p1, p2, p3) {
+        return 0.0
+    }
+    let d0 = dist_pt_to_seg(px, py, p0.x, p0.y, p1.x, p1.y)
+    let d1 = dist_pt_to_seg(px, py, p1.x, p1.y, p2.x, p2.y)
+    let d2 = dist_pt_to_seg(px, py, p2.x, p2.y, p3.x, p3.y)
+    let d3 = dist_pt_to_seg(px, py, p3.x, p3.y, p0.x, p0.y)
+    geom_min(geom_min(d0, d1), geom_min(d2, d3))
+}
+
+priv fn dist_seg_to_convex_quad(ax: f64, ay: f64, bx: f64, by: f64, p0: Point, p1: Point, p2: Point, p3: Point) -> f64 {
+    if point_in_convex_quad(ax, ay, p0, p1, p2, p3) || point_in_convex_quad(bx, by, p0, p1, p2, p3) {
+        return 0.0
+    }
+    let d0 = dist_seg_to_seg(ax, ay, bx, by, p0.x, p0.y, p1.x, p1.y)
+    if d0 == 0.0 { return 0.0 }
+    let d1 = dist_seg_to_seg(ax, ay, bx, by, p1.x, p1.y, p2.x, p2.y)
+    if d1 == 0.0 { return 0.0 }
+    let d2 = dist_seg_to_seg(ax, ay, bx, by, p2.x, p2.y, p3.x, p3.y)
+    if d2 == 0.0 { return 0.0 }
+    let d3 = dist_seg_to_seg(ax, ay, bx, by, p3.x, p3.y, p0.x, p0.y)
+    geom_min(geom_min(d0, d1), geom_min(d2, d3))
+}
+
+priv fn dist_convex_quad_to_convex_quad(
+    q0: Point,
+    q1: Point,
+    q2: Point,
+    q3: Point,
+    p0: Point,
+    p1: Point,
+    p2: Point,
+    p3: Point,
+) -> f64 {
+    let pcx = (p0.x + p1.x + p2.x + p3.x) * 0.25
+    let pcy = (p0.y + p1.y + p2.y + p3.y) * 0.25
+    if point_in_convex_quad(pcx, pcy, q0, q1, q2, q3) {
+        return 0.0
+    }
+    let qcx = (q0.x + q1.x + q2.x + q3.x) * 0.25
+    let qcy = (q0.y + q1.y + q2.y + q3.y) * 0.25
+    if point_in_convex_quad(qcx, qcy, p0, p1, p2, p3) {
+        return 0.0
+    }
+    let d0 = dist_seg_to_convex_quad(q0.x, q0.y, q1.x, q1.y, p0, p1, p2, p3)
+    if d0 == 0.0 { return 0.0 }
+    let d1 = dist_seg_to_convex_quad(q1.x, q1.y, q2.x, q2.y, p0, p1, p2, p3)
+    if d1 == 0.0 { return 0.0 }
+    let d2 = dist_seg_to_convex_quad(q2.x, q2.y, q3.x, q3.y, p0, p1, p2, p3)
+    if d2 == 0.0 { return 0.0 }
+    let d3 = dist_seg_to_convex_quad(q3.x, q3.y, q0.x, q0.y, p0, p1, p2, p3)
+    geom_min(geom_min(d0, d1), geom_min(d2, d3))
+}
+
+priv fn dist_quad_to_polygon(
+    q0: Point,
+    q1: Point,
+    q2: Point,
+    q3: Point,
+    pts: Vec<Point>,
+    filled: bool,
+) -> f64 {
+    let n = pts.len()
+    if n < 3 {
+        return 1e9
+    }
+    if filled {
+        if point_in_polygon(pts, q0.x, q0.y)
+            || point_in_polygon(pts, q1.x, q1.y)
+            || point_in_polygon(pts, q2.x, q2.y)
+            || point_in_polygon(pts, q3.x, q3.y)
+            || point_in_convex_quad(pts[0].x, pts[0].y, q0, q1, q2, q3)
+        {
+            return 0.0
+        }
+    }
+    let best = 1e9
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        let d = dist_seg_to_convex_quad(a.x, a.y, b.x, b.y, q0, q1, q2, q3)
+        if d == 0.0 { return 0.0 }
+        if d < best { best = d }
+    }
+    best
+}
+
+priv fn dist_pt_to_custom_prim(lx: f64, ly: f64, pr: CustomPrim) -> f64 {
+    match pr {
+        .Segment { x1, y1, x2, y2, width } => {
+            geom_max(0.0, dist_pt_to_seg(lx, ly, x1, y1, x2, y2) - width * 0.5)
+        }
+        .Circle { cx, cy, r, width, filled } => {
+            let d = std.f64.hypot(lx - cx, ly - cy)
+            if filled {
+                geom_max(0.0, d - (r + width * 0.5))
+            } else {
+                geom_max(0.0, geom_abs(d - r) - width * 0.5)
+            }
+        }
+        .Rect { min_x, min_y, max_x, max_y, width, filled } => {
+            if filled {
+                geom_max(0.0, dist_pt_to_aabb(lx, ly, min_x, min_y, max_x, max_y) - width * 0.5)
+            } else {
+                let d0 = dist_pt_to_seg(lx, ly, min_x, min_y, max_x, min_y)
+                let d1 = dist_pt_to_seg(lx, ly, max_x, min_y, max_x, max_y)
+                let d2 = dist_pt_to_seg(lx, ly, max_x, max_y, min_x, max_y)
+                let d3 = dist_pt_to_seg(lx, ly, min_x, max_y, min_x, min_y)
+                geom_max(0.0, geom_min(geom_min(d0, d1), geom_min(d2, d3)) - width * 0.5)
+            }
+        }
+        .Poly { pts, width, filled, .. } => {
+            if filled && point_in_polygon(pts, lx, ly) {
+                return 0.0
+            }
+            let n = pts.len()
+            let best = 1e9
+            for i in 0..n {
+                let a = pts[i]
+                let b = pts[(i + 1) % n]
+                let d = dist_pt_to_seg(lx, ly, a.x, a.y, b.x, b.y)
+                if d < best { best = d }
+            }
+            geom_max(0.0, best - width * 0.5)
+        }
+    }
+}
+
+priv fn dist_seg_to_custom_prim(ax: f64, ay: f64, bx: f64, by: f64, pr: CustomPrim) -> f64 {
+    match pr {
+        .Segment { x1, y1, x2, y2, width } => {
+            geom_max(0.0, dist_seg_to_seg(ax, ay, bx, by, x1, y1, x2, y2) - width * 0.5)
+        }
+        .Circle { cx, cy, r, width, filled } => {
+            if filled {
+                geom_max(0.0, dist_pt_to_seg(cx, cy, ax, ay, bx, by) - (r + width * 0.5))
+            } else {
+                geom_max(0.0, dist_seg_to_edge_circle(ax, ay, bx, by, EdgeCircle { cx, cy, r }) - width * 0.5)
+            }
+        }
+        .Rect { min_x, min_y, max_x, max_y, width, filled } => {
+            if filled {
+                geom_max(0.0, dist_seg_to_aabb(ax, ay, bx, by, min_x, min_y, max_x, max_y) - width * 0.5)
+            } else {
+                let d0 = dist_seg_to_seg(ax, ay, bx, by, min_x, min_y, max_x, min_y)
+                let d1 = dist_seg_to_seg(ax, ay, bx, by, max_x, min_y, max_x, max_y)
+                let d2 = dist_seg_to_seg(ax, ay, bx, by, max_x, max_y, min_x, max_y)
+                let d3 = dist_seg_to_seg(ax, ay, bx, by, min_x, max_y, min_x, min_y)
+                geom_max(0.0, geom_min(geom_min(d0, d1), geom_min(d2, d3)) - width * 0.5)
+            }
+        }
+        .Poly { pts, width, filled, .. } => {
+            if filled && (point_in_polygon(pts, ax, ay) || point_in_polygon(pts, bx, by)) {
+                return 0.0
+            }
+            let n = pts.len()
+            let best = 1e9
+            for i in 0..n {
+                let a = pts[i]
+                let b = pts[(i + 1) % n]
+                let d = dist_seg_to_seg(ax, ay, bx, by, a.x, a.y, b.x, b.y)
+                if d == 0.0 { return 0.0 }
+                if d < best { best = d }
+            }
+            geom_max(0.0, best - width * 0.5)
+        }
+    }
+}
+
+priv fn dist_quad_to_custom_prim(q0: Point, q1: Point, q2: Point, q3: Point, pr: CustomPrim) -> f64 {
+    match pr {
+        .Segment { x1, y1, x2, y2, width } => {
+            geom_max(0.0, dist_seg_to_convex_quad(x1, y1, x2, y2, q0, q1, q2, q3) - width * 0.5)
+        }
+        .Circle { cx, cy, r, width, filled } => {
+            let d_near = dist_pt_to_convex_quad(cx, cy, q0, q1, q2, q3)
+            if filled {
+                geom_max(0.0, d_near - (r + width * 0.5))
+            } else {
+                let d0 = std.f64.hypot(q0.x - cx, q0.y - cy)
+                let d1 = std.f64.hypot(q1.x - cx, q1.y - cy)
+                let d2 = std.f64.hypot(q2.x - cx, q2.y - cy)
+                let d3 = std.f64.hypot(q3.x - cx, q3.y - cy)
+                let d_far = geom_max(geom_max(d0, d1), geom_max(d2, d3))
+                geom_max(0.0, circle_boundary_gap(d_near, d_far, r) - width * 0.5)
+            }
+        }
+        .Rect { min_x, min_y, max_x, max_y, width, filled } => {
+            if filled {
+                geom_max(0.0, dist_quad_to_local_aabb(q0, q1, q2, q3, min_x, min_y, max_x, max_y) - width * 0.5)
+            } else {
+                let d0 = dist_seg_to_convex_quad(min_x, min_y, max_x, min_y, q0, q1, q2, q3)
+                let d1 = dist_seg_to_convex_quad(max_x, min_y, max_x, max_y, q0, q1, q2, q3)
+                let d2 = dist_seg_to_convex_quad(max_x, max_y, min_x, max_y, q0, q1, q2, q3)
+                let d3 = dist_seg_to_convex_quad(min_x, max_y, min_x, min_y, q0, q1, q2, q3)
+                geom_max(0.0, geom_min(geom_min(d0, d1), geom_min(d2, d3)) - width * 0.5)
+            }
+        }
+        .Poly { pts, width, filled, .. } => {
+            geom_max(0.0, dist_quad_to_polygon(q0, q1, q2, q3, pts, filled) - width * 0.5)
+        }
+    }
+}
+
+priv fn dist_pt_to_custom_copper_local(lx: f64, ly: f64, hw: f64, hh: f64, cp: CustomPad) -> f64 {
+    let best = if hw > 0.0 && hh > 0.0 {
+        match cp.anchor {
+            .Circle => geom_max(0.0, std.f64.hypot(lx, ly) - geom_max(hw, hh))
+            .Rect => dist_pt_to_aabb(lx, ly, -hw, -hh, hw, hh)
+        }
+    } else {
+        1e9
+    }
+    if best == 0.0 { return 0.0 }
+    for pr in cp.prims {
+        let d = dist_pt_to_custom_prim(lx, ly, pr)
+        if d == 0.0 { return 0.0 }
+        if d < best { best = d }
+    }
+    best
+}
+
+priv fn dist_seg_to_custom_copper_local(ax: f64, ay: f64, bx: f64, by: f64, hw: f64, hh: f64, cp: CustomPad) -> f64 {
+    let best = if hw > 0.0 && hh > 0.0 {
+        match cp.anchor {
+            .Circle => geom_max(0.0, dist_pt_to_seg(0.0, 0.0, ax, ay, bx, by) - geom_max(hw, hh))
+            .Rect => dist_seg_to_aabb(ax, ay, bx, by, -hw, -hh, hw, hh)
+        }
+    } else {
+        1e9
+    }
+    if best == 0.0 { return 0.0 }
+    for pr in cp.prims {
+        let d = dist_seg_to_custom_prim(ax, ay, bx, by, pr)
+        if d == 0.0 { return 0.0 }
+        if d < best { best = d }
+    }
+    best
+}
+
+priv fn dist_quad_to_custom_copper_local(q0: Point, q1: Point, q2: Point, q3: Point, hw: f64, hh: f64, cp: CustomPad) -> f64 {
+    let best = if hw > 0.0 && hh > 0.0 {
+        match cp.anchor {
+            .Circle => geom_max(0.0, dist_pt_to_convex_quad(0.0, 0.0, q0, q1, q2, q3) - geom_max(hw, hh))
+            .Rect => dist_quad_to_local_aabb(q0, q1, q2, q3, -hw, -hh, hw, hh)
+        }
+    } else {
+        1e9
+    }
+    if best == 0.0 { return 0.0 }
+    for pr in cp.prims {
+        let d = dist_quad_to_custom_prim(q0, q1, q2, q3, pr)
+        if d == 0.0 { return 0.0 }
+        if d < best { best = d }
+    }
+    best
+}
+
+priv fn rotated_capsule(cx: f64, cy: f64, w: f64, h: f64, rot_deg: f64) -> DrillCapsule {
+    let hw = w * 0.5
+    let hh = h * 0.5
+    if geom_abs(hw - hh) <= 1e-9 {
+        return DrillCapsule { ax: cx, ay: cy, bx: cx, by: cy, r: geom_max(hw, hh) }
+    }
+    let q = pad_rot_quadrant(rot_deg)
+    let (cos_r, sin_r): (f64, f64) = if q == 0 {
+        (1.0, 0.0)
+    } else if q == 1 {
+        (0.0, -1.0)
+    } else if q == 2 {
+        (-1.0, 0.0)
+    } else if q == 3 {
+        (0.0, 1.0)
+    } else {
+        cos_sin_deg(-rot_deg)
+    }
+    if hw > hh {
+        let half_span = hw - hh
+        let dx = half_span * cos_r
+        let dy = half_span * sin_r
+        DrillCapsule { ax: cx - dx, ay: cy - dy, bx: cx + dx, by: cy + dy, r: hh }
+    } else {
+        let half_span = hh - hw
+        let dx = -half_span * sin_r
+        let dy = half_span * cos_r
+        DrillCapsule { ax: cx - dx, ay: cy - dy, bx: cx + dx, by: cy + dy, r: hw }
+    }
+}
+
+pub fn pad_bounds(p: Pad) -> Bounds {
+    let hw = p.w * 0.5
+    let hh = p.h * 0.5
+    match p.shape {
+        .Circle => {
+            let r = geom_max(hw, hh)
+            Bounds { min_x: p.x - r, min_y: p.y - r, max_x: p.x + r, max_y: p.y + r }
+        }
+        .Oval => capsule_bounds(rotated_capsule(p.x, p.y, p.w, p.h, p.rot_deg))
+        .RoundRect => {
+            let q = pad_rot_quadrant(p.rot_deg)
+            if q == 0 || q == 2 {
+                Bounds { min_x: p.x - hw, min_y: p.y - hh, max_x: p.x + hw, max_y: p.y + hh }
+            } else if q == 1 || q == 3 {
+                Bounds { min_x: p.x - hh, min_y: p.y - hw, max_x: p.x + hh, max_y: p.y + hw }
+            } else {
+                let r = geom_min(p.w, p.h) * geom_clamp(p.roundrect_rratio, 0.0, 0.5)
+                let ihw = geom_max(0.0, hw - r)
+                let ihh = geom_max(0.0, hh - r)
+                let (c, s) = cos_sin_deg(-p.rot_deg)
+                let ex = ihw * geom_abs(c) + ihh * geom_abs(s) + r
+                let ey = ihw * geom_abs(s) + ihh * geom_abs(c) + r
+                Bounds { min_x: p.x - ex, min_y: p.y - ey, max_x: p.x + ex, max_y: p.y + ey }
+            }
+        }
+        .Trapezoid => {
+            let (c0, c1, c2, c3) = trapezoid_local_corners(p.w, p.h, p.rect_delta_x, p.rect_delta_y)
+            let (x0, y0) = pad_local_to_world(c0.x, c0.y, p.x, p.y, p.rot_deg)
+            let (x1, y1) = pad_local_to_world(c1.x, c1.y, p.x, p.y, p.rot_deg)
+            let (x2, y2) = pad_local_to_world(c2.x, c2.y, p.x, p.y, p.rot_deg)
+            let (x3, y3) = pad_local_to_world(c3.x, c3.y, p.x, p.y, p.rot_deg)
+            Bounds {
+                min_x: geom_min(geom_min(x0, x1), geom_min(x2, x3))
+                min_y: geom_min(geom_min(y0, y1), geom_min(y2, y3))
+                max_x: geom_max(geom_max(x0, x1), geom_max(x2, x3))
+                max_y: geom_max(geom_max(y0, y1), geom_max(y2, y3))
+            }
+        }
+        .Custom => {
+            match p.custom {
+                .Some(cp) => {
+                    let lb = cp.local_bounds
+                    let (x0, y0) = pad_local_to_world(lb.min_x, lb.min_y, p.x, p.y, p.rot_deg)
+                    let (x1, y1) = pad_local_to_world(lb.max_x, lb.min_y, p.x, p.y, p.rot_deg)
+                    let (x2, y2) = pad_local_to_world(lb.max_x, lb.max_y, p.x, p.y, p.rot_deg)
+                    let (x3, y3) = pad_local_to_world(lb.min_x, lb.max_y, p.x, p.y, p.rot_deg)
+                    Bounds {
+                        min_x: geom_min(geom_min(x0, x1), geom_min(x2, x3))
+                        min_y: geom_min(geom_min(y0, y1), geom_min(y2, y3))
+                        max_x: geom_max(geom_max(x0, x1), geom_max(x2, x3))
+                        max_y: geom_max(geom_max(y0, y1), geom_max(y2, y3))
+                    }
+                }
+                .None => Bounds { min_x: p.x - hw, min_y: p.y - hh, max_x: p.x + hw, max_y: p.y + hh }
+            }
+        }
+        .Rect => {
+            let q = pad_rot_quadrant(p.rot_deg)
+            if q == 0 || q == 2 {
+                Bounds { min_x: p.x - hw, min_y: p.y - hh, max_x: p.x + hw, max_y: p.y + hh }
+            } else if q == 1 || q == 3 {
+                Bounds { min_x: p.x - hh, min_y: p.y - hw, max_x: p.x + hh, max_y: p.y + hw }
+            } else {
+                let (c, s) = cos_sin_deg(-p.rot_deg)
+                let ex = hw * geom_abs(c) + hh * geom_abs(s)
+                let ey = hw * geom_abs(s) + hh * geom_abs(c)
+                Bounds { min_x: p.x - ex, min_y: p.y - ey, max_x: p.x + ex, max_y: p.y + ey }
+            }
+        }
+    }
+}
+
 pub fn dist_pad_to_edge_circle(p: Pad, c: EdgeCircle) -> f64 {
     let d_near = dist_pt_to_pad(c.cx, c.cy, p)
     let hw = p.w * 0.5
     let hh = p.h * 0.5
+    let (lcx, lcy) = world_to_pad_local(c.cx, c.cy, p.x, p.y, p.rot_deg)
     let d_far = match p.shape {
-        .Circle => std.f64.hypot(p.x - c.cx, p.y - c.cy) + geom_max(hw, hh)
+        .Circle => std.f64.hypot(lcx, lcy) + geom_max(hw, hh)
         .Oval => {
             if hw >= hh {
                 let hs = hw - hh
-                let d1 = std.f64.hypot(c.cx - (p.x - hs), c.cy - p.y)
-                let d2 = std.f64.hypot(c.cx - (p.x + hs), c.cy - p.y)
+                let d1 = std.f64.hypot(lcx + hs, lcy)
+                let d2 = std.f64.hypot(lcx - hs, lcy)
                 geom_max(d1, d2) + hh
             } else {
                 let hs = hh - hw
-                let d1 = std.f64.hypot(c.cx - p.x, c.cy - (p.y - hs))
-                let d2 = std.f64.hypot(c.cx - p.x, c.cy - (p.y + hs))
+                let d1 = std.f64.hypot(lcx, lcy + hs)
+                let d2 = std.f64.hypot(lcx, lcy - hs)
                 geom_max(d1, d2) + hw
             }
         }
         .RoundRect => {
-            let r = geom_min(p.w, p.h) * 0.25
+            let r = geom_min(p.w, p.h) * geom_clamp(p.roundrect_rratio, 0.0, 0.5)
             let ihw = geom_max(0.0, hw - r)
             let ihh = geom_max(0.0, hh - r)
-            let mdx = geom_max(geom_abs(c.cx - (p.x - ihw)), geom_abs(c.cx - (p.x + ihw)))
-            let mdy = geom_max(geom_abs(c.cy - (p.y - ihh)), geom_abs(c.cy - (p.y + ihh)))
+            let mdx = geom_max(geom_abs(lcx + ihw), geom_abs(lcx - ihw))
+            let mdy = geom_max(geom_abs(lcy + ihh), geom_abs(lcy - ihh))
             std.f64.hypot(mdx, mdy) + r
         }
+        .Trapezoid => {
+            let (c0, c1, c2, c3) = trapezoid_local_corners(p.w, p.h, p.rect_delta_x, p.rect_delta_y)
+            let d0 = std.f64.hypot(lcx - c0.x, lcy - c0.y)
+            let d1 = std.f64.hypot(lcx - c1.x, lcy - c1.y)
+            let d2 = std.f64.hypot(lcx - c2.x, lcy - c2.y)
+            let d3 = std.f64.hypot(lcx - c3.x, lcy - c3.y)
+            geom_max(geom_max(d0, d1), geom_max(d2, d3))
+        }
+        .Custom => {
+            match p.custom {
+                .Some(cp) => {
+                    if cp.hull_pts.len() >= 3 {
+                        let far = 0.0
+                        for pt in cp.hull_pts {
+                            let d = std.f64.hypot(lcx - pt.x, lcy - pt.y)
+                            if d > far { far = d }
+                        }
+                        far
+                    } else {
+                        let lb = cp.local_bounds
+                        let mdx = geom_max(geom_abs(lcx - lb.min_x), geom_abs(lcx - lb.max_x))
+                        let mdy = geom_max(geom_abs(lcy - lb.min_y), geom_abs(lcy - lb.max_y))
+                        std.f64.hypot(mdx, mdy)
+                    }
+                }
+                .None => {
+                    let mdx = geom_max(geom_abs(lcx + hw), geom_abs(lcx - hw))
+                    let mdy = geom_max(geom_abs(lcy + hh), geom_abs(lcy - hh))
+                    std.f64.hypot(mdx, mdy)
+                }
+            }
+        }
         .Rect => {
-            let mdx = geom_max(geom_abs(c.cx - (p.x - hw)), geom_abs(c.cx - (p.x + hw)))
-            let mdy = geom_max(geom_abs(c.cy - (p.y - hh)), geom_abs(c.cy - (p.y + hh)))
+            let mdx = geom_max(geom_abs(lcx + hw), geom_abs(lcx - hw))
+            let mdy = geom_max(geom_abs(lcy + hh), geom_abs(lcy - hh))
             std.f64.hypot(mdx, mdy)
         }
     }
@@ -282,6 +778,18 @@ pub fn point_inside_board(b: Board, px: f64, py: f64) -> bool {
     classify_point_vs_board(b, px, py) == 0u8
 }
 
+pub fn dist_pt_to_pad_copper(px: f64, py: f64, p: Pad) -> f64 {
+    if p.shape == .Custom {
+        let (lx, ly) = world_to_pad_local(px, py, p.x, p.y, p.rot_deg)
+        match p.custom {
+            .Some(cp) => dist_pt_to_custom_copper_local(lx, ly, p.w * 0.5, p.h * 0.5, cp)
+            .None => dist_pt_to_aabb(lx, ly, -p.w * 0.5, -p.h * 0.5, p.w * 0.5, p.h * 0.5)
+        }
+    } else {
+        dist_pt_to_pad(px, py, p)
+    }
+}
+
 pub fn dist_pt_to_pad(px: f64, py: f64, p: Pad) -> f64 {
     let hw = p.w * 0.5
     let hh = p.h * 0.5
@@ -291,67 +799,184 @@ pub fn dist_pt_to_pad(px: f64, py: f64, p: Pad) -> f64 {
             geom_max(0.0, std.f64.hypot(px - p.x, py - p.y) - r)
         }
         .Oval => {
+            let (lx, ly) = world_to_pad_local(px, py, p.x, p.y, p.rot_deg)
             if hw >= hh {
                 let half_span = hw - hh
-                geom_max(0.0, dist_pt_to_seg(px, py, p.x - half_span, p.y, p.x + half_span, p.y) - hh)
+                geom_max(0.0, dist_pt_to_seg(lx, ly, -half_span, 0.0, half_span, 0.0) - hh)
             } else {
                 let half_span = hh - hw
-                geom_max(0.0, dist_pt_to_seg(px, py, p.x, p.y - half_span, p.x, p.y + half_span) - hw)
+                geom_max(0.0, dist_pt_to_seg(lx, ly, 0.0, -half_span, 0.0, half_span) - hw)
             }
         }
         .RoundRect => {
-            let r = geom_min(p.w, p.h) * 0.25
+            let (lx, ly) = world_to_pad_local(px, py, p.x, p.y, p.rot_deg)
+            let r = geom_min(p.w, p.h) * geom_clamp(p.roundrect_rratio, 0.0, 0.5)
             let ihw = geom_max(0.0, hw - r)
             let ihh = geom_max(0.0, hh - r)
-            geom_max(0.0, dist_pt_to_aabb(px, py, p.x - ihw, p.y - ihh, p.x + ihw, p.y + ihh) - r)
+            geom_max(0.0, dist_pt_to_aabb(lx, ly, -ihw, -ihh, ihw, ihh) - r)
+        }
+        .Trapezoid => {
+            let (lx, ly) = world_to_pad_local(px, py, p.x, p.y, p.rot_deg)
+            let (c0, c1, c2, c3) = trapezoid_local_corners(p.w, p.h, p.rect_delta_x, p.rect_delta_y)
+            dist_pt_to_convex_quad(lx, ly, c0, c1, c2, c3)
+        }
+        .Custom => {
+            let (lx, ly) = world_to_pad_local(px, py, p.x, p.y, p.rot_deg)
+            match p.custom {
+                .Some(cp) => {
+                    if cp.clearance == .ConvexHull && cp.hull_pts.len() >= 3 {
+                        dist_pt_to_polygon(lx, ly, cp.hull_pts)
+                    } else {
+                        dist_pt_to_custom_copper_local(lx, ly, hw, hh, cp)
+                    }
+                }
+                .None => dist_pt_to_aabb(lx, ly, -hw, -hh, hw, hh)
+            }
         }
         .Rect => {
-            dist_pt_to_aabb(px, py, p.x - hw, p.y - hh, p.x + hw, p.y + hh)
+            let (lx, ly) = world_to_pad_local(px, py, p.x, p.y, p.rot_deg)
+            dist_pt_to_aabb(lx, ly, -hw, -hh, hw, hh)
         }
     }
 }
 
-pub fn dist_aabb_to_pad_geom(
-    min_x: f64,
-    min_y: f64,
-    max_x: f64,
-    max_y: f64,
-    px: f64,
-    py: f64,
-    pw: f64,
-    ph: f64,
-    shape: PadShape,
-) -> f64 {
-    let hw = pw * 0.5
-    let hh = ph * 0.5
-    match shape {
-        .Circle => {
-            let r = geom_max(hw, hh)
-            geom_max(0.0, dist_pt_to_aabb(px, py, min_x, min_y, max_x, max_y) - r)
+pub fn dist_aabb_to_pad_copper(min_x: f64, min_y: f64, max_x: f64, max_y: f64, p: Pad) -> f64 {
+    if p.shape == .Custom {
+        let (x0, y0) = world_to_pad_local(min_x, min_y, p.x, p.y, p.rot_deg)
+        let (x1, y1) = world_to_pad_local(max_x, min_y, p.x, p.y, p.rot_deg)
+        let (x2, y2) = world_to_pad_local(max_x, max_y, p.x, p.y, p.rot_deg)
+        let (x3, y3) = world_to_pad_local(min_x, max_y, p.x, p.y, p.rot_deg)
+        let q0 = Point { x: x0, y: y0 }
+        let q1 = Point { x: x1, y: y1 }
+        let q2 = Point { x: x2, y: y2 }
+        let q3 = Point { x: x3, y: y3 }
+        match p.custom {
+            .Some(cp) => dist_quad_to_custom_copper_local(q0, q1, q2, q3, p.w * 0.5, p.h * 0.5, cp)
+            .None => dist_quad_to_local_aabb(q0, q1, q2, q3, -p.w * 0.5, -p.h * 0.5, p.w * 0.5, p.h * 0.5)
         }
-        .Oval => {
-            if hw >= hh {
-                let half_span = hw - hh
-                geom_max(0.0, dist_seg_to_aabb(px - half_span, py, px + half_span, py, min_x, min_y, max_x, max_y) - hh)
-            } else {
-                let half_span = hh - hw
-                geom_max(0.0, dist_seg_to_aabb(px, py - half_span, px, py + half_span, min_x, min_y, max_x, max_y) - hw)
-            }
-        }
-        .RoundRect => {
-            let r = geom_min(pw, ph) * 0.25
-            let ihw = geom_max(0.0, hw - r)
-            let ihh = geom_max(0.0, hh - r)
-            geom_max(0.0, dist_aabb_to_aabb(min_x, min_y, max_x, max_y, px - ihw, py - ihh, px + ihw, py + ihh) - r)
-        }
-        .Rect => {
-            dist_aabb_to_aabb(min_x, min_y, max_x, max_y, px - hw, py - hh, px + hw, py + hh)
-        }
+    } else {
+        dist_aabb_to_pad(min_x, min_y, max_x, max_y, p)
     }
 }
 
 pub fn dist_aabb_to_pad(min_x: f64, min_y: f64, max_x: f64, max_y: f64, p: Pad) -> f64 {
-    dist_aabb_to_pad_geom(min_x, min_y, max_x, max_y, p.x, p.y, p.w, p.h, p.shape)
+    let hw = p.w * 0.5
+    let hh = p.h * 0.5
+    let q = pad_rot_quadrant(p.rot_deg)
+    match p.shape {
+        .Circle => {
+            let r = geom_max(hw, hh)
+            geom_max(0.0, dist_pt_to_aabb(p.x, p.y, min_x, min_y, max_x, max_y) - r)
+        }
+        .Oval => {
+            if q >= 0 {
+                let ehw = if q == 1 || q == 3 { hh } else { hw }
+                let ehh = if q == 1 || q == 3 { hw } else { hh }
+                if ehw >= ehh {
+                    let half_span = ehw - ehh
+                    geom_max(0.0, dist_seg_to_aabb(p.x - half_span, p.y, p.x + half_span, p.y, min_x, min_y, max_x, max_y) - ehh)
+                } else {
+                    let half_span = ehh - ehw
+                    geom_max(0.0, dist_seg_to_aabb(p.x, p.y - half_span, p.x, p.y + half_span, min_x, min_y, max_x, max_y) - ehw)
+                }
+            } else {
+                dist_aabb_to_capsule(min_x, min_y, max_x, max_y, rotated_capsule(p.x, p.y, p.w, p.h, p.rot_deg))
+            }
+        }
+        .RoundRect => {
+            let r = geom_min(p.w, p.h) * geom_clamp(p.roundrect_rratio, 0.0, 0.5)
+            if q >= 0 {
+                let ehw = if q == 1 || q == 3 { hh } else { hw }
+                let ehh = if q == 1 || q == 3 { hw } else { hh }
+                let ihw = geom_max(0.0, ehw - r)
+                let ihh = geom_max(0.0, ehh - r)
+                geom_max(0.0, dist_aabb_to_aabb(min_x, min_y, max_x, max_y, p.x - ihw, p.y - ihh, p.x + ihw, p.y + ihh) - r)
+            } else {
+                let (x0, y0) = world_to_pad_local(min_x, min_y, p.x, p.y, p.rot_deg)
+                let (x1, y1) = world_to_pad_local(max_x, min_y, p.x, p.y, p.rot_deg)
+                let (x2, y2) = world_to_pad_local(max_x, max_y, p.x, p.y, p.rot_deg)
+                let (x3, y3) = world_to_pad_local(min_x, max_y, p.x, p.y, p.rot_deg)
+                let ihw = geom_max(0.0, hw - r)
+                let ihh = geom_max(0.0, hh - r)
+                geom_max(
+                    0.0,
+                    dist_quad_to_local_aabb(
+                        Point { x: x0, y: y0 },
+                        Point { x: x1, y: y1 },
+                        Point { x: x2, y: y2 },
+                        Point { x: x3, y: y3 },
+                        -ihw, -ihh, ihw, ihh,
+                    ) - r,
+                )
+            }
+        }
+        .Trapezoid => {
+            let (x0, y0) = world_to_pad_local(min_x, min_y, p.x, p.y, p.rot_deg)
+            let (x1, y1) = world_to_pad_local(max_x, min_y, p.x, p.y, p.rot_deg)
+            let (x2, y2) = world_to_pad_local(max_x, max_y, p.x, p.y, p.rot_deg)
+            let (x3, y3) = world_to_pad_local(min_x, max_y, p.x, p.y, p.rot_deg)
+            let (c0, c1, c2, c3) = trapezoid_local_corners(p.w, p.h, p.rect_delta_x, p.rect_delta_y)
+            dist_convex_quad_to_convex_quad(
+                Point { x: x0, y: y0 },
+                Point { x: x1, y: y1 },
+                Point { x: x2, y: y2 },
+                Point { x: x3, y: y3 },
+                c0, c1, c2, c3,
+            )
+        }
+        .Custom => {
+            let (x0, y0) = world_to_pad_local(min_x, min_y, p.x, p.y, p.rot_deg)
+            let (x1, y1) = world_to_pad_local(max_x, min_y, p.x, p.y, p.rot_deg)
+            let (x2, y2) = world_to_pad_local(max_x, max_y, p.x, p.y, p.rot_deg)
+            let (x3, y3) = world_to_pad_local(min_x, max_y, p.x, p.y, p.rot_deg)
+            let q0 = Point { x: x0, y: y0 }
+            let q1 = Point { x: x1, y: y1 }
+            let q2 = Point { x: x2, y: y2 }
+            let q3 = Point { x: x3, y: y3 }
+            match p.custom {
+                .Some(cp) => {
+                    if cp.clearance == .ConvexHull && cp.hull_pts.len() >= 3 {
+                        dist_quad_to_polygon(q0, q1, q2, q3, cp.hull_pts, true)
+                    } else {
+                        dist_quad_to_custom_copper_local(q0, q1, q2, q3, hw, hh, cp)
+                    }
+                }
+                .None => dist_quad_to_local_aabb(q0, q1, q2, q3, -hw, -hh, hw, hh)
+            }
+        }
+        .Rect => {
+            if q >= 0 {
+                let ehw = if q == 1 || q == 3 { hh } else { hw }
+                let ehh = if q == 1 || q == 3 { hw } else { hh }
+                dist_aabb_to_aabb(min_x, min_y, max_x, max_y, p.x - ehw, p.y - ehh, p.x + ehw, p.y + ehh)
+            } else {
+                let (x0, y0) = world_to_pad_local(min_x, min_y, p.x, p.y, p.rot_deg)
+                let (x1, y1) = world_to_pad_local(max_x, min_y, p.x, p.y, p.rot_deg)
+                let (x2, y2) = world_to_pad_local(max_x, max_y, p.x, p.y, p.rot_deg)
+                let (x3, y3) = world_to_pad_local(min_x, max_y, p.x, p.y, p.rot_deg)
+                dist_quad_to_local_aabb(
+                    Point { x: x0, y: y0 },
+                    Point { x: x1, y: y1 },
+                    Point { x: x2, y: y2 },
+                    Point { x: x3, y: y3 },
+                    -hw, -hh, hw, hh,
+                )
+            }
+        }
+    }
+}
+
+pub fn dist_seg_to_pad_copper(ax: f64, ay: f64, bx: f64, by: f64, p: Pad) -> f64 {
+    if p.shape == .Custom {
+        let (lax, lay) = world_to_pad_local(ax, ay, p.x, p.y, p.rot_deg)
+        let (lbx, lby) = world_to_pad_local(bx, by, p.x, p.y, p.rot_deg)
+        match p.custom {
+            .Some(cp) => dist_seg_to_custom_copper_local(lax, lay, lbx, lby, p.w * 0.5, p.h * 0.5, cp)
+            .None => dist_seg_to_aabb(lax, lay, lbx, lby, -p.w * 0.5, -p.h * 0.5, p.w * 0.5, p.h * 0.5)
+        }
+    } else {
+        dist_seg_to_pad(ax, ay, bx, by, p)
+    }
 }
 
 pub fn dist_seg_to_pad(ax: f64, ay: f64, bx: f64, by: f64, p: Pad) -> f64 {
@@ -363,22 +988,48 @@ pub fn dist_seg_to_pad(ax: f64, ay: f64, bx: f64, by: f64, p: Pad) -> f64 {
             geom_max(0.0, dist_pt_to_seg(p.x, p.y, ax, ay, bx, by) - r)
         }
         .Oval => {
+            let (lax, lay) = world_to_pad_local(ax, ay, p.x, p.y, p.rot_deg)
+            let (lbx, lby) = world_to_pad_local(bx, by, p.x, p.y, p.rot_deg)
             if hw >= hh {
                 let half_span = hw - hh
-                geom_max(0.0, dist_seg_to_seg(ax, ay, bx, by, p.x - half_span, p.y, p.x + half_span, p.y) - hh)
+                geom_max(0.0, dist_seg_to_seg(lax, lay, lbx, lby, -half_span, 0.0, half_span, 0.0) - hh)
             } else {
                 let half_span = hh - hw
-                geom_max(0.0, dist_seg_to_seg(ax, ay, bx, by, p.x, p.y - half_span, p.x, p.y + half_span) - hw)
+                geom_max(0.0, dist_seg_to_seg(lax, lay, lbx, lby, 0.0, -half_span, 0.0, half_span) - hw)
             }
         }
         .RoundRect => {
-            let r = geom_min(p.w, p.h) * 0.25
+            let (lax, lay) = world_to_pad_local(ax, ay, p.x, p.y, p.rot_deg)
+            let (lbx, lby) = world_to_pad_local(bx, by, p.x, p.y, p.rot_deg)
+            let r = geom_min(p.w, p.h) * geom_clamp(p.roundrect_rratio, 0.0, 0.5)
             let ihw = geom_max(0.0, hw - r)
             let ihh = geom_max(0.0, hh - r)
-            geom_max(0.0, dist_seg_to_aabb(ax, ay, bx, by, p.x - ihw, p.y - ihh, p.x + ihw, p.y + ihh) - r)
+            geom_max(0.0, dist_seg_to_aabb(lax, lay, lbx, lby, -ihw, -ihh, ihw, ihh) - r)
+        }
+        .Trapezoid => {
+            let (lax, lay) = world_to_pad_local(ax, ay, p.x, p.y, p.rot_deg)
+            let (lbx, lby) = world_to_pad_local(bx, by, p.x, p.y, p.rot_deg)
+            let (c0, c1, c2, c3) = trapezoid_local_corners(p.w, p.h, p.rect_delta_x, p.rect_delta_y)
+            dist_seg_to_convex_quad(lax, lay, lbx, lby, c0, c1, c2, c3)
+        }
+        .Custom => {
+            let (lax, lay) = world_to_pad_local(ax, ay, p.x, p.y, p.rot_deg)
+            let (lbx, lby) = world_to_pad_local(bx, by, p.x, p.y, p.rot_deg)
+            match p.custom {
+                .Some(cp) => {
+                    if cp.clearance == .ConvexHull && cp.hull_pts.len() >= 3 {
+                        dist_seg_to_polygon(lax, lay, lbx, lby, cp.hull_pts)
+                    } else {
+                        dist_seg_to_custom_copper_local(lax, lay, lbx, lby, hw, hh, cp)
+                    }
+                }
+                .None => dist_seg_to_aabb(lax, lay, lbx, lby, -hw, -hh, hw, hh)
+            }
         }
         .Rect => {
-            dist_seg_to_aabb(ax, ay, bx, by, p.x - hw, p.y - hh, p.x + hw, p.y + hh)
+            let (lax, lay) = world_to_pad_local(ax, ay, p.x, p.y, p.rot_deg)
+            let (lbx, lby) = world_to_pad_local(bx, by, p.x, p.y, p.rot_deg)
+            dist_seg_to_aabb(lax, lay, lbx, lby, -hw, -hh, hw, hh)
         }
     }
 }
@@ -405,36 +1056,12 @@ pub fn pad_has_drill(p: Pad) -> bool {
 
 pub fn npth_capsule(h: NpthHole) -> DrillCapsule {
     let (cx, cy) = h.drill_center()
-    let hw = h.drill_w * 0.5
-    let hh = h.drill_h * 0.5
-    if (hw - hh).abs() <= 1e-9 {
-        return DrillCapsule { ax: cx, ay: cy, bx: cx, by: cy, r: geom_max(hw, hh) }
-    }
-    let (cos_r, sin_r) = cos_sin_deg(-h.rot_deg)
-    if hw > hh {
-        let half_span = hw - hh
-        let dx = half_span * cos_r
-        let dy = half_span * sin_r
-        DrillCapsule { ax: cx - dx, ay: cy - dy, bx: cx + dx, by: cy + dy, r: hh }
-    } else {
-        let half_span = hh - hw
-        let dx = -half_span * sin_r
-        let dy = half_span * cos_r
-        DrillCapsule { ax: cx - dx, ay: cy - dy, bx: cx + dx, by: cy + dy, r: hw }
-    }
+    rotated_capsule(cx, cy, h.drill_w, h.drill_h, h.rot_deg)
 }
 
 pub fn pad_drill_capsule(p: Pad) -> DrillCapsule {
     let (cx, cy) = p.drill_center()
-    let hw = p.drill_w * 0.5
-    let hh = p.drill_h * 0.5
-    if hw >= hh {
-        let half_span = hw - hh
-        DrillCapsule { ax: cx - half_span, ay: cy, bx: cx + half_span, by: cy, r: hh }
-    } else {
-        let half_span = hh - hw
-        DrillCapsule { ax: cx, ay: cy - half_span, bx: cx, by: cy + half_span, r: hw }
-    }
+    rotated_capsule(cx, cy, p.drill_w, p.drill_h, p.rot_deg)
 }
 
 pub fn capsule_bounds(c: DrillCapsule) -> Bounds {
@@ -1169,15 +1796,18 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
         let pmask = if p.is_thru { all_mask } else { p.layer_mask & all_mask }
         if pmask == 0 { continue }
         let pad_ov = p.clearance_override ?? 0.0
-        let rpad = geom_max(p.w, p.h) * 0.5 + tp_margin
-        let hi_x = p.x + rpad
+        let pb = pad_bounds(p)
+        let lo_x = pb.min_x - tp_margin
+        let hi_x = pb.max_x + tp_margin
+        let lo_y = pb.min_y - tp_margin
+        let hi_y = pb.max_y + tp_margin
         for i in 0..nsegs {
             let s = segs[i]
             if s.x1 > hi_x { break }
-            if s.x2 < p.x - rpad { continue }
+            if s.x2 < lo_x { continue }
             if s.net_id == p.net_id { continue }
             if (pmask & (1u32 << s.layer.to_u32())) == 0 { continue }
-            if geom_max(s.y1, s.y2) < p.y - rpad || geom_min(s.y1, s.y2) > p.y + rpad { continue }
+            if geom_max(s.y1, s.y2) < lo_y || geom_min(s.y1, s.y2) > hi_y { continue }
             let req = geom_max(geom_max(clr, b.rules.pairwise_clearance(s.net_id, p.net_id)), pad_ov)
             let gap = dist_seg_to_pad(s.x1, s.y1, s.x2, s.y2, p) - s.width * 0.5
             if gap <= eps {
@@ -1227,15 +1857,17 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
         let p = b.pads[pi]
         if !pad_is_finite(p) { continue }
         let pad_ov = p.clearance_override ?? 0.0
-        let rpad = geom_max(p.w, p.h) * 0.5 + vp_margin
-        let lo_x = p.x - rpad
-        let hi_x = p.x + rpad
+        let pb = pad_bounds(p)
+        let lo_x = pb.min_x - vp_margin
+        let hi_x = pb.max_x + vp_margin
+        let lo_y = pb.min_y - vp_margin
+        let hi_y = pb.max_y + vp_margin
         for j in 0..nvias {
             let v = vias[j]
             if v.x < lo_x { continue }
             if v.x > hi_x { break }
             if v.net_id == p.net_id { continue }
-            if geom_abs(v.y - p.y) > rpad { continue }
+            if v.y < lo_y || v.y > hi_y { continue }
             let req = geom_max(geom_max(clr, b.rules.pairwise_clearance(v.net_id, p.net_id)), pad_ov)
             let d_pad = dist_pt_to_pad(v.x, v.y, p)
             let gap = d_pad - v.size * 0.5
@@ -1446,11 +2078,11 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
             let pmask = if p.is_thru { all_mask } else { p.layer_mask & all_mask }
             if pmask == 0 { continue }
             let pad_ov = p.clearance_override ?? 0.0
-            let rpad = geom_max(p.w, p.h) * 0.5 + ppad_margin
-            let lo_x = p.x - rpad
-            let hi_x = p.x + rpad
-            let lo_y = p.y - rpad
-            let hi_y = p.y + rpad
+            let pb = pad_bounds(p)
+            let lo_x = pb.min_x - ppad_margin
+            let hi_x = pb.max_x + ppad_margin
+            let lo_y = pb.min_y - ppad_margin
+            let hi_y = pb.max_y + ppad_margin
             let b0 = pour_y_bin(lo_y, pour_idx.min_y, pour_idx.bin_h, pour_idx.num_bins)
             let b1 = pour_y_bin(hi_y, pour_idx.min_y, pour_idx.bin_h, pour_idx.num_bins)
             for l in 0..pour_idx.layers {
@@ -1727,15 +2359,16 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
             })
         }
         if edge_clr > 0.0 {
-            let rpad = geom_max(p.w, p.h) * 0.5 + edge_clr + eps
+            let pb = pad_bounds(p)
+            let pad_em = edge_clr + eps
             for e in b.edge_lines {
                 if !e.x1.is_finite() || !e.y1.is_finite() || !e.x2.is_finite() || !e.y2.is_finite() { continue }
                 let emin_x = geom_min(e.x1, e.x2)
                 let emax_x = geom_max(e.x1, e.x2)
-                if p.x + rpad < emin_x || p.x - rpad > emax_x { continue }
+                if pb.max_x + pad_em < emin_x || pb.min_x - pad_em > emax_x { continue }
                 let emin_y = geom_min(e.y1, e.y2)
                 let emax_y = geom_max(e.y1, e.y2)
-                if p.y + rpad < emin_y || p.y - rpad > emax_y { continue }
+                if pb.max_y + pad_em < emin_y || pb.min_y - pad_em > emax_y { continue }
                 let gap = dist_seg_to_pad(e.x1, e.y1, e.x2, e.y2, p)
                 if gap + eps < edge_clr {
                     return .Some(AuditFailure {
@@ -1747,8 +2380,8 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
             }
             for c in b.edge_circles {
                 if !c.cx.is_finite() || !c.cy.is_finite() || !c.r.is_finite() || c.r < 0.0 { continue }
-                let margin = c.r + rpad
-                if p.x < c.cx - margin || p.x > c.cx + margin || p.y < c.cy - margin || p.y > c.cy + margin { continue }
+                let margin = c.r + pad_em
+                if pb.max_x < c.cx - margin || pb.min_x > c.cx + margin || pb.max_y < c.cy - margin || pb.min_y > c.cy + margin { continue }
                 let gap = dist_pad_to_edge_circle(p, c)
                 if gap + eps < edge_clr {
                     return .Some(AuditFailure {
@@ -1916,8 +2549,9 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
             let p = b.pads[pi]
             if !pad_is_finite(p) { continue }
             let req = geom_max(npth_clr, p.clearance_override ?? 0.0)
-            let rpad = geom_max(p.w, p.h) * 0.5 + req + eps
-            if p.x < cb.min_x - rpad || p.x > cb.max_x + rpad || p.y < cb.min_y - rpad || p.y > cb.max_y + rpad {
+            let pb = pad_bounds(p)
+            let pm = req + eps
+            if pb.max_x < cb.min_x - pm || pb.min_x > cb.max_x + pm || pb.max_y < cb.min_y - pm || pb.min_y > cb.max_y + pm {
                 continue
             }
             let gap = dist_capsule_to_pad(dc, p)
@@ -2025,27 +2659,31 @@ pub fn audit_lvs_connectivity(b: Board, st: RouterState, require_all_done: bool)
         if !pad_is_finite(p) { continue }
         let pmask = if p.is_thru { all_mask } else { p.layer_mask & all_mask }
         if pmask == 0 { continue }
-        let r_tp = geom_max(p.w, p.h) * 0.5 + tp_m
-        let hi_tp = p.x + r_tp
+        let pb = pad_bounds(p)
+        let hi_tp = pb.max_x + tp_m
+        let lo_tp = pb.min_x - tp_m
+        let lo_tpy = pb.min_y - tp_m
+        let hi_tpy = pb.max_y + tp_m
         for i in 0..nsegs {
             let s = segs[i]
             if s.x1 > hi_tp { break }
-            if s.x2 < p.x - r_tp { continue }
+            if s.x2 < lo_tp { continue }
             if (pmask & (1u32 << s.layer.to_u32())) == 0 { continue }
-            if geom_max(s.y1, s.y2) < p.y - r_tp || geom_min(s.y1, s.y2) > p.y + r_tp { continue }
-            if dist_seg_to_pad(s.x1, s.y1, s.x2, s.y2, p) <= s.width * 0.5 + touch_eps {
+            if geom_max(s.y1, s.y2) < lo_tpy || geom_min(s.y1, s.y2) > hi_tpy { continue }
+            if dist_seg_to_pad_copper(s.x1, s.y1, s.x2, s.y2, p) <= s.width * 0.5 + touch_eps {
                 uf_union(mut uf, pi, npads + i)
             }
         }
-        let r_vp = geom_max(p.w, p.h) * 0.5 + vp_m
-        let lo_vp = p.x - r_vp
-        let hi_vp = p.x + r_vp
+        let lo_vp = pb.min_x - vp_m
+        let hi_vp = pb.max_x + vp_m
+        let lo_vpy = pb.min_y - vp_m
+        let hi_vpy = pb.max_y + vp_m
         for j in 0..nvias {
             let v = vias[j]
             if v.x < lo_vp { continue }
             if v.x > hi_vp { break }
-            if geom_abs(v.y - p.y) > r_vp { continue }
-            if dist_pt_to_pad(v.x, v.y, p) <= v.size * 0.5 + touch_eps {
+            if v.y < lo_vpy || v.y > hi_vpy { continue }
+            if dist_pt_to_pad_copper(v.x, v.y, p) <= v.size * 0.5 + touch_eps {
                 uf_union(mut uf, pi, npads + nsegs + j)
             }
         }
@@ -2132,11 +2770,11 @@ pub fn audit_lvs_connectivity(b: Board, st: RouterState, require_all_done: bool)
                 if !pad_is_finite(p) { continue }
                 let pmask = if p.is_thru { all_mask } else { p.layer_mask & all_mask }
                 if pmask == 0 { continue }
-                let rpad = geom_max(p.w, p.h) * 0.5 + touch_eps
-                let lo_x = p.x - rpad
-                let hi_x = p.x + rpad
-                let lo_y = p.y - rpad
-                let hi_y = p.y + rpad
+                let pb = pad_bounds(p)
+                let lo_x = pb.min_x - touch_eps
+                let hi_x = pb.max_x + touch_eps
+                let lo_y = pb.min_y - touch_eps
+                let hi_y = pb.max_y + touch_eps
                 let b0 = pour_y_bin(lo_y, pour_idx.min_y, pour_idx.bin_h, pour_idx.num_bins)
                 let b1 = pour_y_bin(hi_y, pour_idx.min_y, pour_idx.bin_h, pour_idx.num_bins)
                 for l in 0..pour_idx.layers {
@@ -2148,7 +2786,7 @@ pub fn audit_lvs_connectivity(b: Board, st: RouterState, require_all_done: bool)
                             if r.min_x > hi_x { break }
                             if r.max_x < lo_x { continue }
                             if r.max_y < lo_y || r.min_y > hi_y { continue }
-                            if dist_aabb_to_pad(r.min_x, r.min_y, r.max_x, r.max_y, p) <= touch_eps {
+                            if dist_aabb_to_pad_copper(r.min_x, r.min_y, r.max_x, r.max_y, p) <= touch_eps {
                                 uf_union(mut uf, pi, pour_base + j)
                             }
                         }

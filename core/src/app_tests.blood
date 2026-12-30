@@ -561,7 +561,7 @@ test "pad geometry counts and consistent clockwise winding across all triangle e
 
     // push_round_rect: 3 non-overlapping rects (6 tris) + 4 quarter-discs (16 tris) = 22 tris
     let rr: Vec<ui.engine.TriInst> = []
-    push_round_rect(mut rr, 50.0, 40.0, 24.0, 16.0, col)
+    push_round_rect(mut rr, 50.0, 40.0, 24.0, 16.0, 0.25, col)
     assert rr.len() == 22
     for t in rr {
         assert tri_signed_area2(t) > 0.0
@@ -642,12 +642,12 @@ test "sparse heatmap_cells matches full-grid history and occupancy after multi-i
             Net { id: 3, name: "N3" }
         ]
         pads: [
-            Pad { fp_ref: "P1", number: "1", x: 1.5 * pitch, y: 1.5 * pitch, w: 0.3, h: 0.3, rot_deg: 0.0, shape: .Circle, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None },
-            Pad { fp_ref: "P2", number: "1", x: 8.5 * pitch, y: 8.5 * pitch, w: 0.3, h: 0.3, rot_deg: 0.0, shape: .Circle, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None },
-            Pad { fp_ref: "P3", number: "1", x: 1.5 * pitch, y: 8.5 * pitch, w: 0.3, h: 0.3, rot_deg: 0.0, shape: .Circle, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 2, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None },
-            Pad { fp_ref: "P4", number: "1", x: 8.5 * pitch, y: 1.5 * pitch, w: 0.3, h: 0.3, rot_deg: 0.0, shape: .Circle, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 2, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None },
-            Pad { fp_ref: "P5", number: "1", x: 1.5 * pitch, y: 5.5 * pitch, w: 0.3, h: 0.3, rot_deg: 0.0, shape: .Circle, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 3, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None },
-            Pad { fp_ref: "P6", number: "1", x: 8.5 * pitch, y: 5.5 * pitch, w: 0.3, h: 0.3, rot_deg: 0.0, shape: .Circle, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 3, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, clearance_override: .None }
+            Pad { fp_ref: "P1", number: "1", x: 1.5 * pitch, y: 1.5 * pitch, w: 0.3, h: 0.3, rot_deg: 0.0, shape: .Circle, roundrect_rratio: 0.25, rect_delta_x: 0.0, rect_delta_y: 0.0, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, thermal_bridge_angle: .None, clearance_override: .None, custom: .None },
+            Pad { fp_ref: "P2", number: "1", x: 8.5 * pitch, y: 8.5 * pitch, w: 0.3, h: 0.3, rot_deg: 0.0, shape: .Circle, roundrect_rratio: 0.25, rect_delta_x: 0.0, rect_delta_y: 0.0, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 1, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, thermal_bridge_angle: .None, clearance_override: .None, custom: .None },
+            Pad { fp_ref: "P3", number: "1", x: 1.5 * pitch, y: 8.5 * pitch, w: 0.3, h: 0.3, rot_deg: 0.0, shape: .Circle, roundrect_rratio: 0.25, rect_delta_x: 0.0, rect_delta_y: 0.0, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 2, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, thermal_bridge_angle: .None, clearance_override: .None, custom: .None },
+            Pad { fp_ref: "P4", number: "1", x: 8.5 * pitch, y: 1.5 * pitch, w: 0.3, h: 0.3, rot_deg: 0.0, shape: .Circle, roundrect_rratio: 0.25, rect_delta_x: 0.0, rect_delta_y: 0.0, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 2, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, thermal_bridge_angle: .None, clearance_override: .None, custom: .None },
+            Pad { fp_ref: "P5", number: "1", x: 1.5 * pitch, y: 5.5 * pitch, w: 0.3, h: 0.3, rot_deg: 0.0, shape: .Circle, roundrect_rratio: 0.25, rect_delta_x: 0.0, rect_delta_y: 0.0, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 3, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, thermal_bridge_angle: .None, clearance_override: .None, custom: .None },
+            Pad { fp_ref: "P6", number: "1", x: 8.5 * pitch, y: 5.5 * pitch, w: 0.3, h: 0.3, rot_deg: 0.0, shape: .Circle, roundrect_rratio: 0.25, rect_delta_x: 0.0, rect_delta_y: 0.0, drill_w: 0.0, drill_h: 0.0, drill_offset_x: 0.0, drill_offset_y: 0.0, net_id: 3, is_thru: false, layer_mask: 1, edge_exempt: false, zone_connect: .None, thermal_gap: .None, thermal_bridge_width: .None, thermal_bridge_angle: .None, clearance_override: .None, custom: .None }
         ]
         npth_holes: []
         edge_lines: []
@@ -1343,4 +1343,41 @@ test "build_board_tris renders unplated NPTHs with neutral stroke, no gold coppe
     // Circular NPTH (16 fill + 32 stroke) + Oval NPTH (34 fill + 34 stroke) -> > 2 bg tris and > 30 stroke tris
     assert count_tris_with_color(tris, bg_col) >= 50
     assert count_tris_with_color(tris, npth_stroke) >= 60
+}
+
+test "rotated, roundrect_rratio, trapezoid, and custom pads emit positive-winding triangles in normal and flip_x views" {
+    let src = """
+(kicad_pcb
+  (version 20260101)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (gr_rect (start 0 0) (end 40 25) (layer "Edge.Cuts"))
+  (footprint "P" (at 6 12)
+    (pad "1" smd roundrect (at 0 0 35) (size 3.0 1.8) (roundrect_rratio 0.4) (layers "F.Cu") (net "N1"))
+    (pad "2" thru_hole oval (at 7 0 45) (size 3.0 1.6) (drill oval 1.8 0.7) (layers "*.Cu") (net "N1"))
+    (pad "3" smd trapezoid (at 14 0 30) (size 3.0 1.6) (rect_delta 0.6 0.2) (layers "F.Cu") (net "N2"))
+    (pad "4" smd custom (at 22 0 45) (size 1.0 1.0) (layers "F.Cu") (net "N2")
+      (options (clearance outline) (anchor circle))
+      (primitives
+        (gr_line (start 0 0) (end 2 0) (width 0.4))
+        (gr_arc (start 2 0) (mid 3 1) (end 2 2) (width 0.4))
+        (gr_circle (center 0 2) (end 0.5 2) (width 0.2) (fill no))
+        (gr_rect (start -1.5 -0.5) (end -0.5 0.5) (width 0.2) (fill yes))
+        (gr_poly (pts (xy -0.5 1.0) (xy 1.0 1.0) (xy 0.5 2.5)) (width 0.1) (fill yes))
+      )
+    )
+  )
+)
+"""
+    let app = loaded_paused_app(src, .PathFinder)
+    let tris = build_board_tris(app, 800.0, 600.0)
+    assert tris.len() > 100
+    for t in tris {
+        assert tri_signed_area2(t) > 0.0
+    }
+    app.layers.flip_x = true
+    let tris_flip = build_board_tris(app, 800.0, 600.0)
+    assert tris_flip.len() == tris.len()
+    for t in tris_flip {
+        assert tri_signed_area2(t) > 0.0
+    }
 }
