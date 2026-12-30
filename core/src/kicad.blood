@@ -846,11 +846,11 @@ fn push_graphic_poly(
     }
 }
 
-const ARC_SAGITTA_EPS_MM: f64 = 0.01
-const ARC_MIN_STEPS: u64 = 2
-const ARC_MAX_STEPS: u64 = 128
+priv const ARC_SAGITTA_EPS_MM: f64 = 0.01
+priv const ARC_MIN_STEPS: u64 = 2
+priv const ARC_MAX_STEPS: u64 = 128
 
-fn fallback_arc_pts(x1: f64, y1: f64, xm: f64, ym: f64, x2: f64, y2: f64) -> Vec<Point> {
+priv fn fallback_arc_pts(x1: f64, y1: f64, xm: f64, ym: f64, x2: f64, y2: f64) -> Vec<Point> {
     [
         Point { x: x1, y: y1 },
         Point { x: xm, y: ym },
@@ -876,26 +876,26 @@ pub fn tessellate_arc_3pt(
     let ay = ym - y1
     let bx = x2 - x1
     let by = y2 - y1
-    let d = 2.0 * (ax * by - ay * bx)
-    if !d.is_finite() || d.abs() < 1e-9 {
+    let det = 2.0 * (ax * by - ay * bx)
+    if !det.is_finite() || det.abs() < 1e-9 {
         return fallback_arc_pts(x1, y1, xm, ym, x2, y2)
     }
-    let a2 = ax * ax + ay * ay
-    let b2 = bx * bx + by * by
-    let ux = (by * a2 - ay * b2) / d
-    let uy = (ax * b2 - bx * a2) / d
+    let a_len_sq = ax * ax + ay * ay
+    let b_len_sq = bx * bx + by * by
+    let ux = (by * a_len_sq - ay * b_len_sq) / det
+    let uy = (ax * b_len_sq - bx * a_len_sq) / det
     let cx = x1 + ux
     let cy = y1 + uy
     let r = std.f64.hypot(ux, uy)
     if !cx.is_finite() || !cy.is_finite() || !r.is_finite() || r <= 1e-6 || r > 1e6 {
         return fallback_arc_pts(x1, y1, xm, ym, x2, y2)
     }
-    let a1 = std.f64.atan2(y1 - cy, x1 - cx)
-    let am = std.f64.atan2(ym - cy, xm - cx)
-    let a2_ang = std.f64.atan2(y2 - cy, x2 - cx)
+    let ang1 = std.f64.atan2(y1 - cy, x1 - cx)
+    let ang_mid = std.f64.atan2(ym - cy, xm - cx)
+    let ang2 = std.f64.atan2(y2 - cy, x2 - cx)
     let two_pi = 2.0 * std.f64.PI
-    let dm = (am - a1).rem_euclid(two_pi)
-    let d2 = (a2_ang - a1).rem_euclid(two_pi)
+    let dm = (ang_mid - ang1).rem_euclid(two_pi)
+    let d2 = (ang2 - ang1).rem_euclid(two_pi)
     let sweep = if dm <= d2 { d2 } else { d2 - two_pi }
     if !sweep.is_finite() {
         return fallback_arc_pts(x1, y1, xm, ym, x2, y2)
@@ -926,7 +926,7 @@ pub fn tessellate_arc_3pt(
         if i == steps {
             out.push(Point { x: x2, y: y2 })
         } else {
-            let ang = a1 + sweep * (i.to_f64() / steps.to_f64())
+            let ang = ang1 + sweep * (i.to_f64() / steps.to_f64())
             let (sa, ca) = std.f64.sin_cos(ang)
             let nx = cx + r * ca
             let ny = cy + r * sa
@@ -2442,14 +2442,18 @@ test "parse_kicad_pcb extracts silkscreen, fab, courtyard, user graphics and vis
     assert b.texts[3].layer == .CmtsUser
 }
 
-fn max_chord_sagitta(pts: Vec<Point>, cx: f64, cy: f64, r: f64) -> f64 {
+priv fn chord_sagitta(x1: f64, y1: f64, x2: f64, y2: f64, cx: f64, cy: f64, r: f64) -> f64 {
+    let mx = 0.5 * (x1 + x2)
+    let my = 0.5 * (y1 + y2)
+    (r - std.f64.hypot(mx - cx, my - cy)).abs()
+}
+
+priv fn max_chord_sagitta(pts: Vec<Point>, cx: f64, cy: f64, r: f64) -> f64 {
     let max_err = 0.0
     for i in 1..pts.len() {
         let a = pts[i - 1]
         let b = pts[i]
-        let mx = 0.5 * (a.x + b.x)
-        let my = 0.5 * (a.y + b.y)
-        let err = (r - std.f64.hypot(mx - cx, my - cy)).abs()
+        let err = chord_sagitta(a.x, a.y, b.x, b.y, cx, cy, r)
         if err > max_err {
             max_err = err
         }
@@ -2540,10 +2544,7 @@ test "Edge.Cuts gr_arc tessellates with sagitta <= 0.01mm and captures arc extre
     assert (b.bounds.max_y - 20.0).abs() <= 1e-9
     // Verify every chord midpoint lies within 0.01 mm of radius 10 from (10, 10)
     for e in b.edge_lines {
-        let mx = 0.5 * (e.x1 + e.x2)
-        let my = 0.5 * (e.y1 + e.y2)
-        let err = (10.0 - std.f64.hypot(mx - 10.0, my - 10.0)).abs()
-        assert err <= 0.01
+        assert chord_sagitta(e.x1, e.y1, e.x2, e.y2, 10.0, 10.0, 10.0) <= 0.01
     }
 }
 
@@ -2582,16 +2583,12 @@ test "copper (arc ...) and graphic gr_arc/fp_arc use shared sagitta-bounded tess
             assert (seg.x1 - prev.x2).abs() <= 1e-12
             assert (seg.y1 - prev.y2).abs() <= 1e-12
         }
-        let mx = 0.5 * (seg.x1 + seg.x2)
-        let my = 0.5 * (seg.y1 + seg.y2)
-        assert (5.0 - std.f64.hypot(mx - 10.0, my - 10.0)).abs() <= 0.01
+        assert chord_sagitta(seg.x1, seg.y1, seg.x2, seg.y2, 10.0, 10.0, 5.0) <= 0.01
     }
 
     // Graphic arcs: both r=10, sweep=PI -> 36 chords each = 72 graphic_lines total (not 10 + 10 = 20)
     assert b.graphic_lines.len() == 72
     for gl in b.graphic_lines {
-        let mx = 0.5 * (gl.x1 + gl.x2)
-        let my = 0.5 * (gl.y1 + gl.y2)
-        assert (10.0 - std.f64.hypot(mx - 10.0, my - 10.0)).abs() <= 0.01
+        assert chord_sagitta(gl.x1, gl.y1, gl.x2, gl.y2, 10.0, 10.0, 10.0) <= 0.01
     }
 }
