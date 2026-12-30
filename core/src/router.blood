@@ -2296,9 +2296,10 @@ priv fn step_violates_wide_copper(st: RouterState, layer: u64, x1: u64, y1: u64,
             let by1 = if max_y + rad < st.rows { max_y + rad } else { st.rows - 1 }
             for ny in by0..=by1 {
                 let fwy = st.cell_world_y(ny)
+                let row_off = ny * st.cols
                 for nx in bx0..=bx1 {
                     let nidx = cell_idx(st.cols, st.rows, layer, nx, ny)
-                    if st.active_is_wider || st.wide_occ[nidx] > 0 {
+                    if st.occupancy[nidx] > 0 && (st.active_is_wider || st.wide_occ[nidx] > 0) {
                         let (is_ft, f_tr, f_tc) = foreign_track_info(st, nidx, st.active_net_id)
                         if is_ft {
                             let clr = if a_clr > f_tc { a_clr } else { f_tc }
@@ -2309,7 +2310,7 @@ priv fn step_violates_wide_copper(st: RouterState, layer: u64, x1: u64, y1: u64,
                             }
                         }
                     }
-                    if check_vias {
+                    if check_vias && st.via_occ[row_off + nx] > 0 {
                         let (_, is_fv, f_vr, f_vd, f_vc) = foreign_via_info(st, nx, ny, st.active_net_id)
                         if is_fv {
                             let req = via_track_req(st, f_vr, f_vd, f_vc, a_tr, a_clr)
