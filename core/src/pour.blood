@@ -1,0 +1,1749 @@
+namespace pcbviz.core
+
+@derive(Copy, Show)
+pub struct PourRect {
+    // Always stored with min_x < max_x and min_y < max_y (48 bytes, fits <= 64B Copy limit)
+    pub min_x: f64
+    pub min_y: f64
+    pub max_x: f64
+    pub max_y: f64
+    pub layer: u32
+    pub zone_idx: u32
+    pub net_id: u64
+}
+
+@derive(Copy, Show)
+pub struct PourPad {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub net_id: u64
+    pub layer_mask: u32
+    pub shape: PadShape
+    pub is_thru: bool
+}
+
+@derive(Copy, Show)
+pub struct PourZoneMeta {
+    pub net_id: u64
+    pub priority: u64
+    pub clearance: f64
+    pub thermal_gap: f64
+    pub thermal_bridge_width: f64
+    pub layer_mask: u32
+    pub pad_connect: ZonePadConnect
+    pub remove_islands: bool
+}
+
+pub struct PourContext {
+    pub has_zones: bool
+    pub sub: u64
+    pub pour_cols: u64
+    pub pour_rows: u64
+    pub pour_pitch: f64
+    pub max_clearance: f64
+    pub zones: Vec<PourZoneMeta>
+    pub pads: Vec<PourPad>
+    pub static_grid: Vec<i32>
+    pub zone_net_ids: Vec<u64>
+    pub zone_layer_masks: Map<u64, u32>
+    pub power_plane_mask: u32
+}
+
+@derive(Eq, Show)
+pub struct PlaneStitchTask {
+    pub net_id: u64
+    pub src: GridCell
+    pub dst: GridCell
+    pub src_mask: u32
+    pub dst_mask: u32
+    pub target_root: u64
+}
+
+pub fn empty_pour_context() -> PourContext {
+    PourContext {
+        has_zones: false
+        sub: 1
+        pour_cols: 0
+        pour_rows: 0
+        pour_pitch: 0.40
+        max_clearance: MIN_CLEARANCE_MM
+        zones: []
+        pads: []
+        static_grid: []
+        zone_net_ids: []
+        zone_layer_masks: Map.new()
+        power_plane_mask: 0u32
+    }
+}
+
+pub fn PourContext.is_zone_net(ctx: PourContext, net_id: u64) -> bool {
+    ctx.has_zones && ctx.zone_layer_masks.contains(net_id)
+}
+
+pub fn PourContext.layer_is_foreign_power_plane(ctx: PourContext, layer: u64, net_id: u64) -> bool {
+    if !ctx.has_zones || layer >= 32 {
+        return false
+    }
+    let bit = 1u32 << layer.to_u32()
+    if (ctx.power_plane_mask & bit) == 0u32 {
+        return false
+    }
+    match ctx.zone_layer_masks.lookup(net_id) {
+        .Some(zmask) => (zmask & bit) == 0u32
+        .None => true
+    }
+}
+
+fn pour_cell_idx(pcols: u64, prows: u64, layer: u64, px: u64, py: u64) -> u64 {
+    (layer * prows + py) * pcols + px
+}
+
+fn zone_is_valid(z: CopperZone, all_mask: u32) -> bool {
+    if z.net_id == 0 || (z.layer_mask & all_mask) == 0u32 || z.pts.len() < 3 {
+        return false
+    }
+    if !z.bounds.min_x.is_finite() || !z.bounds.min_y.is_finite()
+        || !z.bounds.max_x.is_finite() || !z.bounds.max_y.is_finite()
+        || z.bounds.max_x <= z.bounds.min_x || z.bounds.max_y <= z.bounds.min_y
+    {
+        return false
+    }
+    for pt in z.pts {
+        if !pt.x.is_finite() || !pt.y.is_finite() {
+            return false
+        }
+    }
+    true
+}
+
+fn polygon_is_axis_rect(pts: Vec<Point>, b: Bounds) -> bool {
+    if pts.len() != 4 {
+        return false
+    }
+    let eps = 1e-6
+    for p in pts {
+        let on_x = (p.x - b.min_x).abs() <= eps || (p.x - b.max_x).abs() <= eps
+        let on_y = (p.y - b.min_y).abs() <= eps || (p.y - b.max_y).abs() <= eps
+        if !on_x || !on_y {
+            return false
+        }
+    }
+    // Confirm the signed area matches the full AABB area (rules out degenerate/bowtie quads)
+    let area = signed_area2(pts).abs() * 0.5
+    let rect_area = b.width() * b.height()
+    (area - rect_area).abs() <= rect_area * 1e-5 + 1e-6
+}
+
+fn point_in_keepout_cell(pts: Vec<Point>, rx0: f64, ry0: f64, rx1: f64, ry1: f64) -> bool {
+    let cx = (rx0 + rx1) * 0.5
+    let cy = (ry0 + ry1) * 0.5
+    if point_in_polygon(pts, cx, cy) {
+        return true
+    }
+    if point_in_polygon(pts, rx0, ry0) || point_in_polygon(pts, rx1, ry0)
+        || point_in_polygon(pts, rx1, ry1) || point_in_polygon(pts, rx0, ry1)
+    {
+        return true
+    }
+    false
+}
+
+pub fn build_pour_context(
+    b: Board,
+    origin_x: f64,
+    origin_y: f64,
+    pitch: f64,
+    cols: u64,
+    rows: u64,
+    layers: u64,
+) -> PourContext {
+    if b.zones.len() == 0 || layers == 0 || cols == 0 || rows == 0 {
+        return empty_pour_context()
+    }
+    let all_mask: u32 = (1u32 << layers.to_u32()) - 1
+
+    let zones: Vec<PourZoneMeta> = []
+    let valid_zone_src: Vec<u64> = []
+    let zone_net_ids: Vec<u64> = []
+    let zone_net_seen: Set<u64> = Set.new()
+    let zone_layer_masks: Map<u64, u32> = Map.new()
+    let max_clearance = MIN_CLEARANCE_MM
+
+    for zi in 0..b.zones.len() {
+        let z = b.zones[zi]
+        if !zone_is_valid(z, all_mask) {
+            continue
+        }
+        let lmask = z.layer_mask & all_mask
+        let eff_clr = if z.clearance > MIN_CLEARANCE_MM { z.clearance } else { MIN_CLEARANCE_MM }
+        if eff_clr > max_clearance {
+            max_clearance = eff_clr
+        }
+        zones.push(PourZoneMeta {
+            net_id: z.net_id
+            priority: z.priority
+            clearance: eff_clr
+            thermal_gap: if z.thermal_gap > 0.0 { z.thermal_gap } else { 0.18 }
+            thermal_bridge_width: if z.thermal_bridge_width > 0.0 { z.thermal_bridge_width } else { 0.2 }
+            layer_mask: lmask
+            pad_connect: z.pad_connect
+            remove_islands: z.remove_islands
+        })
+        valid_zone_src.push(zi)
+        if !zone_net_seen.contains(z.net_id) {
+            let _ = zone_net_seen.insert(z.net_id)
+            zone_net_ids.push(z.net_id)
+        }
+        let prev_mask = zone_layer_masks.lookup(z.net_id) ?? 0u32
+        zone_layer_masks.insert(z.net_id, prev_mask | lmask)
+    }
+
+    if zones.len() == 0 {
+        return empty_pour_context()
+    }
+
+    // Collect finite pads for fast dynamic pour & connectivity checks
+    let pads: Vec<PourPad> = []
+    for p in b.pads {
+        if !pad_is_finite(p) {
+            continue
+        }
+        let pmask = if p.is_thru { all_mask } else { p.layer_mask & all_mask }
+        if pmask == 0u32 {
+            continue
+        }
+        pads.push(PourPad {
+            x: p.x
+            y: p.y
+            w: p.w
+            h: p.h
+            net_id: p.net_id
+            layer_mask: pmask
+            shape: p.shape
+            is_thru: p.is_thru
+        })
+    }
+
+    // Detect dedicated power plane layers (declared "power" in KiCad stackup + covered by a zone
+    // + at least one non-power signal layer + no foreign SMD pad exclusive to that layer)
+    let power_plane_mask: u32 = 0u32
+    if layers >= 2 && (b.power_layer_mask & all_mask) != 0u32 {
+        let sig_layers: u64 = 0
+        for l in 0..layers {
+            if (b.power_layer_mask & (1u32 << l.to_u32())) == 0u32 {
+                sig_layers += 1
+            }
+        }
+        if sig_layers >= 1 {
+            for l in 0..layers {
+                let lbit = 1u32 << l.to_u32()
+                if (b.power_layer_mask & lbit) == 0u32 {
+                    continue
+                }
+                let has_zone_on_l = for z in zones {
+                    if (z.layer_mask & lbit) != 0u32 {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !has_zone_on_l {
+                    continue
+                }
+                let foreign_smd_only = for p in pads {
+                    if !p.is_thru && p.layer_mask == lbit && p.net_id > 0 {
+                        let zmask = zone_layer_masks.lookup(p.net_id) ?? 0u32
+                        if (zmask & lbit) == 0u32 {
+                            break true
+                        }
+                    }
+                } else {
+                    false
+                }
+                if !foreign_smd_only {
+                    power_plane_mask = power_plane_mask | lbit
+                }
+            }
+        }
+    }
+
+    // Sub-grid resolution: 2x (0.20 mm on normal 0.40 mm boards) for crisp clearance channels,
+    // dropping to 1x only if the router grid is near MAX_GRID_CELLS.
+    let sub: u64 = if cols * rows * layers <= 1_000_000 { 2 } else { 1 }
+    let pour_cols = cols * sub
+    let pour_rows = rows * sub
+    let pour_pitch = pitch / sub.to_f64()
+    let pour_plane = pour_cols * pour_rows
+    let total = pour_plane * layers
+
+    let static_grid = Vec.filled<i32>(total, -1)
+
+    // Paint zones in ascending priority order (higher priority wins; equal priority -> earlier zone wins)
+    let order: Vec<u64> = []
+    for i in 0..zones.len() {
+        order.push(i)
+    }
+    order.sort_by { a, b_idx =>
+        let za = zones[a]
+        let zb = zones[b_idx]
+        if za.priority < zb.priority {
+            .Less
+        } else if za.priority > zb.priority {
+            .Greater
+        } else if a > b_idx {
+            .Less
+        } else if a < b_idx {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    for oi in 0..order.len() {
+        let zi = order[oi]
+        let zmeta = zones[zi]
+        let src_z = b.zones[valid_zone_src[zi]]
+        let is_rect = polygon_is_axis_rect(src_z.pts, src_z.bounds)
+        let px0 = world_to_grid(src_z.bounds.min_x, origin_x, pour_pitch, pour_cols)
+        let px1 = world_to_grid(src_z.bounds.max_x, origin_x, pour_pitch, pour_cols)
+        let py0 = world_to_grid(src_z.bounds.min_y, origin_y, pour_pitch, pour_rows)
+        let py1 = world_to_grid(src_z.bounds.max_y, origin_y, pour_pitch, pour_rows)
+        let zi_i32 = zi.to_i32()
+        for py in py0..=py1 {
+            let cy = origin_y + (py.to_f64() + 0.5) * pour_pitch
+            if cy < src_z.bounds.min_y || cy > src_z.bounds.max_y {
+                continue
+            }
+            for px in px0..=px1 {
+                let cx = origin_x + (px.to_f64() + 0.5) * pour_pitch
+                if cx < src_z.bounds.min_x || cx > src_z.bounds.max_x {
+                    continue
+                }
+                if is_rect || point_in_polygon(src_z.pts, cx, cy) {
+                    for l in 0..layers {
+                        if (zmeta.layer_mask & (1u32 << l.to_u32())) != 0u32 {
+                            static_grid[pour_cell_idx(pour_cols, pour_rows, l, px, py)] = zi_i32
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Carve inter-zone clearances when multiple different-net zones share a layer (split planes / islands)
+    for l in 0..layers {
+        let lbit = 1u32 << l.to_u32()
+        let first_net: u64 = 0
+        let multi_net = for z in zones {
+            if (z.layer_mask & lbit) != 0u32 {
+                if first_net == 0 {
+                    first_net = z.net_id
+                } else if z.net_id != first_net {
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if !multi_net {
+            continue
+        }
+        let rad = (std.f64.ceil((max_clearance + 0.002) / pour_pitch)).to_u64() + 1
+        let clear_mask = Vec.filled<u8>(pour_plane, 0)
+        for py in 0..pour_rows {
+            let ry0 = origin_y + py.to_f64() * pour_pitch
+            let ry1 = ry0 + pour_pitch
+            for px in 0..pour_cols {
+                let pidx = pour_cell_idx(pour_cols, pour_rows, l, px, py)
+                let zi1 = static_grid[pidx]
+                if zi1 < 0 { continue }
+                let z1 = zones[zi1.to_u64()]
+                let rx0 = origin_x + px.to_f64() * pour_pitch
+                let rx1 = rx0 + pour_pitch
+                let nx0 = if px > rad { px - rad } else { 0 }
+                let nx1 = if px + rad < pour_cols { px + rad } else { pour_cols - 1 }
+                let ny0 = if py > rad { py - rad } else { 0 }
+                let ny1 = if py + rad < pour_rows { py + rad } else { pour_rows - 1 }
+                let should_clear = false
+                for ny in ny0..=ny1 {
+                    let nry0 = origin_y + ny.to_f64() * pour_pitch
+                    let nry1 = nry0 + pour_pitch
+                    for nx in nx0..=nx1 {
+                        let npidx = pour_cell_idx(pour_cols, pour_rows, l, nx, ny)
+                        let zi2 = static_grid[npidx]
+                        if zi2 < 0 || zi2 == zi1 { continue }
+                        let z2 = zones[zi2.to_u64()]
+                        if z2.net_id == z1.net_id { continue }
+                        let lower_prio = z1.priority < z2.priority || (z1.priority == z2.priority && zi1 > zi2)
+                        if !lower_prio { continue }
+                        let req = (if z1.clearance > z2.clearance { z1.clearance } else { z2.clearance }) + 0.002
+                        let nrx0 = origin_x + nx.to_f64() * pour_pitch
+                        let nrx1 = nrx0 + pour_pitch
+                        if dist_aabb_to_aabb(rx0, ry0, rx1, ry1, nrx0, nry0, nrx1, nry1) < req {
+                            should_clear = true
+                            break
+                        }
+                    }
+                    if should_clear { break }
+                }
+                if should_clear {
+                    clear_mask[py * pour_cols + px] = 1
+                }
+            }
+        }
+        for xy in 0..pour_plane {
+            if clear_mask[xy] != 0 {
+                static_grid[l * pour_plane + xy] = -1
+            }
+        }
+    }
+
+    // Carve keepouts that forbid copper pours
+    for ko in b.keepouts {
+        if !ko.blocks_pour || !keepout_is_finite(ko) {
+            continue
+        }
+        let px0 = world_to_grid(ko.bounds.min_x - pour_pitch, origin_x, pour_pitch, pour_cols)
+        let px1 = world_to_grid(ko.bounds.max_x + pour_pitch, origin_x, pour_pitch, pour_cols)
+        let py0 = world_to_grid(ko.bounds.min_y - pour_pitch, origin_y, pour_pitch, pour_rows)
+        let py1 = world_to_grid(ko.bounds.max_y + pour_pitch, origin_y, pour_pitch, pour_rows)
+        for py in py0..=py1 {
+            let ry0 = origin_y + py.to_f64() * pour_pitch
+            let ry1 = ry0 + pour_pitch
+            if ry1 < ko.bounds.min_y || ry0 > ko.bounds.max_y { continue }
+            for px in px0..=px1 {
+                let rx0 = origin_x + px.to_f64() * pour_pitch
+                let rx1 = rx0 + pour_pitch
+                if rx1 < ko.bounds.min_x || rx0 > ko.bounds.max_x { continue }
+                if point_in_keepout_cell(ko.pts, rx0, ry0, rx1, ry1) {
+                    for l in 0..layers {
+                        if (ko.layer_mask & (1u32 << l.to_u32())) != 0u32 {
+                            static_grid[pour_cell_idx(pour_cols, pour_rows, l, px, py)] = -1
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Carve circular board cutouts (Edge.Cuts circles when an outer Edge.Cuts outline exists)
+    if b.edge_lines.len() > 0 {
+        for c in b.edge_circles {
+            if !c.cx.is_finite() || !c.cy.is_finite() || !c.r.is_finite() || c.r < 0.0 {
+                continue
+            }
+            let margin = c.r + max_clearance + pour_pitch
+            let px0 = world_to_grid(c.cx - margin, origin_x, pour_pitch, pour_cols)
+            let px1 = world_to_grid(c.cx + margin, origin_x, pour_pitch, pour_cols)
+            let py0 = world_to_grid(c.cy - margin, origin_y, pour_pitch, pour_rows)
+            let py1 = world_to_grid(c.cy + margin, origin_y, pour_pitch, pour_rows)
+            for py in py0..=py1 {
+                let ry0 = origin_y + py.to_f64() * pour_pitch
+                let ry1 = ry0 + pour_pitch
+                for px in px0..=px1 {
+                    let rx0 = origin_x + px.to_f64() * pour_pitch
+                    let rx1 = rx0 + pour_pitch
+                    let d = dist_pt_to_aabb(c.cx, c.cy, rx0, ry0, rx1, ry1)
+                    for l in 0..layers {
+                        let pidx = pour_cell_idx(pour_cols, pour_rows, l, px, py)
+                        let zi = static_grid[pidx]
+                        if zi >= 0 {
+                            let req = c.r + zones[zi.to_u64()].clearance + 0.002
+                            if d < req {
+                                static_grid[pidx] = -1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass A: Same-net pad thermal relief rings (or .None pad isolation)
+    for p in pads {
+        if p.net_id == 0 { continue }
+        let hw = p.w * 0.5
+        let hh = p.h * 0.5
+        let margin = max_clearance + 0.5 + pour_pitch
+        let px0 = world_to_grid(p.x - hw - margin, origin_x, pour_pitch, pour_cols)
+        let px1 = world_to_grid(p.x + hw + margin, origin_x, pour_pitch, pour_cols)
+        let py0 = world_to_grid(p.y - hh - margin, origin_y, pour_pitch, pour_rows)
+        let py1 = world_to_grid(p.y + hh + margin, origin_y, pour_pitch, pour_rows)
+        for py in py0..=py1 {
+            let ry0 = origin_y + py.to_f64() * pour_pitch
+            let ry1 = ry0 + pour_pitch
+            let cy = (ry0 + ry1) * 0.5
+            for px in px0..=px1 {
+                let rx0 = origin_x + px.to_f64() * pour_pitch
+                let rx1 = rx0 + pour_pitch
+                let cx = (rx0 + rx1) * 0.5
+                let d = dist_aabb_to_pad_geom(rx0, ry0, rx1, ry1, p.x, p.y, p.w, p.h, p.shape)
+                for l in 0..layers {
+                    if (p.layer_mask & (1u32 << l.to_u32())) == 0u32 { continue }
+                    let pidx = pour_cell_idx(pour_cols, pour_rows, l, px, py)
+                    let zi = static_grid[pidx]
+                    if zi < 0 { continue }
+                    let z = zones[zi.to_u64()]
+                    if z.net_id != p.net_id { continue }
+                    let conn_mode = match z.pad_connect {
+                        .Solid => ZonePadConnect.Solid
+                        .None => ZonePadConnect.None
+                        .ThruHoleOnly => if p.is_thru { ZonePadConnect.Solid } else { ZonePadConnect.Thermal }
+                        .Thermal => ZonePadConnect.Thermal
+                    }
+                    match conn_mode {
+                        .Solid => {}
+                        .None => {
+                            if d < z.clearance + 0.002 {
+                                static_grid[pidx] = -1
+                            }
+                        }
+                        .Thermal | .ThruHoleOnly => {
+                            if d > 0.0 && d < z.thermal_gap {
+                                let half_spoke = if z.thermal_bridge_width * 0.5 > pour_pitch * 0.75 {
+                                    z.thermal_bridge_width * 0.5
+                                } else {
+                                    pour_pitch * 0.75
+                                }
+                                let on_spoke = (cx - p.x).abs() <= half_spoke || (cy - p.y).abs() <= half_spoke
+                                if !on_spoke {
+                                    static_grid[pidx] = -1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass B: Foreign pad clearance (runs strictly after Pass A so foreign clearance ALWAYS wins)
+    for p in pads {
+        let hw = p.w * 0.5
+        let hh = p.h * 0.5
+        let margin = max_clearance + pour_pitch + 0.01
+        let px0 = world_to_grid(p.x - hw - margin, origin_x, pour_pitch, pour_cols)
+        let px1 = world_to_grid(p.x + hw + margin, origin_x, pour_pitch, pour_cols)
+        let py0 = world_to_grid(p.y - hh - margin, origin_y, pour_pitch, pour_rows)
+        let py1 = world_to_grid(p.y + hh + margin, origin_y, pour_pitch, pour_rows)
+        for py in py0..=py1 {
+            let ry0 = origin_y + py.to_f64() * pour_pitch
+            let ry1 = ry0 + pour_pitch
+            for px in px0..=px1 {
+                let rx0 = origin_x + px.to_f64() * pour_pitch
+                let rx1 = rx0 + pour_pitch
+                let d = dist_aabb_to_pad_geom(rx0, ry0, rx1, ry1, p.x, p.y, p.w, p.h, p.shape)
+                for l in 0..layers {
+                    if (p.layer_mask & (1u32 << l.to_u32())) == 0u32 { continue }
+                    let pidx = pour_cell_idx(pour_cols, pour_rows, l, px, py)
+                    let zi = static_grid[pidx]
+                    if zi < 0 { continue }
+                    let z = zones[zi.to_u64()]
+                    if p.net_id != z.net_id {
+                        if d < z.clearance + 0.002 {
+                            static_grid[pidx] = -1
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    PourContext {
+        has_zones: true
+        sub
+        pour_cols
+        pour_rows
+        pour_pitch
+        max_clearance
+        zones: move zones
+        pads: move pads
+        static_grid: move static_grid
+        zone_net_ids: move zone_net_ids
+        zone_layer_masks: move zone_layer_masks
+        power_plane_mask
+    }
+}
+
+@derive(Copy)
+struct ActivePourSpan {
+    x0: u64
+    x1: u64
+    y0: u64
+    y1: u64
+    zone_idx: u32
+}
+
+@derive(Copy)
+struct RowPourSpan {
+    x0: u64
+    x1: u64
+    zone_idx: u32
+}
+
+fn extract_pour_rects(
+    ctx: PourContext,
+    grid: Vec<i32>,
+    origin_x: f64,
+    origin_y: f64,
+    layers: u64,
+) -> Vec<PourRect> {
+    let rects: Vec<PourRect> = []
+    let pcols = ctx.pour_cols
+    let prows = ctx.pour_rows
+    let pp = ctx.pour_pitch
+
+    for l in 0..layers {
+        let active: Vec<ActivePourSpan> = []
+        let next_active: Vec<ActivePourSpan> = []
+        let row_spans: Vec<RowPourSpan> = []
+        let l_u32 = l.to_u32()
+
+        for py in 0..prows {
+            row_spans.clear()
+            let px: u64 = 0
+            while px < pcols {
+                let zi = grid[pour_cell_idx(pcols, prows, l, px, py)]
+                if zi < 0 {
+                    px += 1
+                } else {
+                    let start = px
+                    px += 1
+                    while px < pcols && grid[pour_cell_idx(pcols, prows, l, px, py)] == zi {
+                        px += 1
+                    }
+                    row_spans.push(RowPourSpan { x0: start, x1: px, zone_idx: zi.to_u32() })
+                }
+            }
+
+            next_active.clear()
+            let ai: u64 = 0
+            let ri: u64 = 0
+            while ai < active.len() && ri < row_spans.len() {
+                let a = active[ai]
+                let r = row_spans[ri]
+                if a.x0 == r.x0 && a.x1 == r.x1 && a.zone_idx == r.zone_idx {
+                    next_active.push(ActivePourSpan { x0: a.x0, x1: a.x1, y0: a.y0, y1: py + 1, zone_idx: a.zone_idx })
+                    ai += 1
+                    ri += 1
+                } else if a.x0 < r.x0 || (a.x0 == r.x0 && a.x1 < r.x1) {
+                    rects.push(PourRect {
+                        min_x: origin_x + a.x0.to_f64() * pp
+                        min_y: origin_y + a.y0.to_f64() * pp
+                        max_x: origin_x + a.x1.to_f64() * pp
+                        max_y: origin_y + a.y1.to_f64() * pp
+                        layer: l_u32
+                        zone_idx: a.zone_idx
+                        net_id: ctx.zones[a.zone_idx.to_u64()].net_id
+                    })
+                    ai += 1
+                } else {
+                    next_active.push(ActivePourSpan { x0: r.x0, x1: r.x1, y0: py, y1: py + 1, zone_idx: r.zone_idx })
+                    ri += 1
+                }
+            }
+            while ai < active.len() {
+                let a = active[ai]
+                rects.push(PourRect {
+                    min_x: origin_x + a.x0.to_f64() * pp
+                    min_y: origin_y + a.y0.to_f64() * pp
+                    max_x: origin_x + a.x1.to_f64() * pp
+                    max_y: origin_y + a.y1.to_f64() * pp
+                    layer: l_u32
+                    zone_idx: a.zone_idx
+                    net_id: ctx.zones[a.zone_idx.to_u64()].net_id
+                })
+                ai += 1
+            }
+            while ri < row_spans.len() {
+                let r = row_spans[ri]
+                next_active.push(ActivePourSpan { x0: r.x0, x1: r.x1, y0: py, y1: py + 1, zone_idx: r.zone_idx })
+                ri += 1
+            }
+            active.clear()
+            for sp in next_active {
+                active.push(sp)
+            }
+        }
+        for a in active {
+            rects.push(PourRect {
+                min_x: origin_x + a.x0.to_f64() * pp
+                min_y: origin_y + a.y0.to_f64() * pp
+                max_x: origin_x + a.x1.to_f64() * pp
+                max_y: origin_y + a.y1.to_f64() * pp
+                layer: l_u32
+                zone_idx: a.zone_idx
+                net_id: ctx.zones[a.zone_idx.to_u64()].net_id
+            })
+        }
+    }
+
+    rects.sort_by { a, b_r =>
+        if a.min_x < b_r.min_x {
+            .Less
+        } else if a.min_x > b_r.min_x {
+            .Greater
+        } else if a.min_y < b_r.min_y {
+            .Less
+        } else if a.min_y > b_r.min_y {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    rects
+}
+
+pub fn compute_dynamic_pour(
+    ctx: PourContext,
+    origin_x: f64,
+    origin_y: f64,
+    layers: u64,
+    segs: Vec<CopperSeg>,
+    vias: Vec<CopperVia>,
+) -> (Vec<i32>, Vec<PourRect>) {
+    if !ctx.has_zones {
+        return ([], [])
+    }
+    let pcols = ctx.pour_cols
+    let prows = ctx.pour_rows
+    let pp = ctx.pour_pitch
+    let pour_plane = pcols * prows
+    let total = pour_plane * layers
+
+    let work = Vec.with_capacity<i32>(total)
+    for i in 0..total {
+        work.push(ctx.static_grid[i])
+    }
+
+    // 1. Carve foreign routed tracks with exact continuous Euclidean clearance
+    let track_margin = TRACE_RADIUS_MM + ctx.max_clearance + pp + 0.01
+    for s in segs {
+        if s.layer >= layers { continue }
+        let min_y = if s.y1 < s.y2 { s.y1 } else { s.y2 }
+        let max_y = if s.y1 > s.y2 { s.y1 } else { s.y2 }
+        let px0 = world_to_grid(s.x1 - track_margin, origin_x, pp, pcols)
+        let px1 = world_to_grid(s.x2 + track_margin, origin_x, pp, pcols)
+        let py0 = world_to_grid(min_y - track_margin, origin_y, pp, prows)
+        let py1 = world_to_grid(max_y + track_margin, origin_y, pp, prows)
+        for py in py0..=py1 {
+            let ry0 = origin_y + py.to_f64() * pp
+            let ry1 = ry0 + pp
+            for px in px0..=px1 {
+                let pidx = pour_cell_idx(pcols, prows, s.layer, px, py)
+                let zi = work[pidx]
+                if zi < 0 { continue }
+                let z = ctx.zones[zi.to_u64()]
+                if z.net_id == s.net_id { continue }
+                let rx0 = origin_x + px.to_f64() * pp
+                let rx1 = rx0 + pp
+                let req = TRACE_RADIUS_MM + z.clearance + 0.002
+                if dist_seg_to_aabb(s.x1, s.y1, s.x2, s.y2, rx0, ry0, rx1, ry1) < req {
+                    work[pidx] = -1
+                }
+            }
+        }
+    }
+
+    // 2. Carve foreign routed through-vias across all copper layers
+    let via_margin = VIA_RADIUS_MM + ctx.max_clearance + pp + 0.01
+    for v in vias {
+        let px0 = world_to_grid(v.x - via_margin, origin_x, pp, pcols)
+        let px1 = world_to_grid(v.x + via_margin, origin_x, pp, pcols)
+        let py0 = world_to_grid(v.y - via_margin, origin_y, pp, prows)
+        let py1 = world_to_grid(v.y + via_margin, origin_y, pp, prows)
+        for py in py0..=py1 {
+            let ry0 = origin_y + py.to_f64() * pp
+            let ry1 = ry0 + pp
+            for px in px0..=px1 {
+                let rx0 = origin_x + px.to_f64() * pp
+                let rx1 = rx0 + pp
+                let d = dist_pt_to_aabb(v.x, v.y, rx0, ry0, rx1, ry1)
+                for l in 0..layers {
+                    let pidx = pour_cell_idx(pcols, prows, l, px, py)
+                    let zi = work[pidx]
+                    if zi < 0 { continue }
+                    let z = ctx.zones[zi.to_u64()]
+                    if z.net_id == v.net_id { continue }
+                    let req = VIA_RADIUS_MM + z.clearance + 0.002
+                    if d < req {
+                        work[pidx] = -1
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Remove dead copper islands (unconnected to any same-net pad, track, or via)
+    let any_remove_islands = for z in ctx.zones {
+        if z.remove_islands {
+            break true
+        }
+    } else {
+        false
+    }
+    if any_remove_islands {
+        let visited = Vec.filled<u8>(total, 0)
+        let q: Vec<u64> = []
+        let touch_eps = 1e-6
+
+        // Seed from same-net pads
+        for p in ctx.pads {
+            if p.net_id == 0 || !ctx.is_zone_net(p.net_id) { continue }
+            let hw = p.w * 0.5 + pp
+            let hh = p.h * 0.5 + pp
+            let px0 = world_to_grid(p.x - hw, origin_x, pp, pcols)
+            let px1 = world_to_grid(p.x + hw, origin_x, pp, pcols)
+            let py0 = world_to_grid(p.y - hh, origin_y, pp, prows)
+            let py1 = world_to_grid(p.y + hh, origin_y, pp, prows)
+            for py in py0..=py1 {
+                let ry0 = origin_y + py.to_f64() * pp
+                let ry1 = ry0 + pp
+                for px in px0..=px1 {
+                    let rx0 = origin_x + px.to_f64() * pp
+                    let rx1 = rx0 + pp
+                    if dist_aabb_to_pad_geom(rx0, ry0, rx1, ry1, p.x, p.y, p.w, p.h, p.shape) <= touch_eps {
+                        for l in 0..layers {
+                            if (p.layer_mask & (1u32 << l.to_u32())) == 0u32 { continue }
+                            let pidx = pour_cell_idx(pcols, prows, l, px, py)
+                            let zi = work[pidx]
+                            if zi >= 0 && ctx.zones[zi.to_u64()].net_id == p.net_id && visited[pidx] == 0 {
+                                visited[pidx] = 1
+                                q.push(pidx)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Seed from same-net tracks
+        let tr_m = TRACE_RADIUS_MM + touch_eps
+        for s in segs {
+            if !ctx.is_zone_net(s.net_id) || s.layer >= layers { continue }
+            let min_y = if s.y1 < s.y2 { s.y1 } else { s.y2 }
+            let max_y = if s.y1 > s.y2 { s.y1 } else { s.y2 }
+            let px0 = world_to_grid(s.x1 - tr_m - pp, origin_x, pp, pcols)
+            let px1 = world_to_grid(s.x2 + tr_m + pp, origin_x, pp, pcols)
+            let py0 = world_to_grid(min_y - tr_m - pp, origin_y, pp, prows)
+            let py1 = world_to_grid(max_y + tr_m + pp, origin_y, pp, prows)
+            for py in py0..=py1 {
+                let ry0 = origin_y + py.to_f64() * pp
+                let ry1 = ry0 + pp
+                for px in px0..=px1 {
+                    let pidx = pour_cell_idx(pcols, prows, s.layer, px, py)
+                    let zi = work[pidx]
+                    if zi < 0 || visited[pidx] != 0 || ctx.zones[zi.to_u64()].net_id != s.net_id { continue }
+                    let rx0 = origin_x + px.to_f64() * pp
+                    let rx1 = rx0 + pp
+                    if dist_seg_to_aabb(s.x1, s.y1, s.x2, s.y2, rx0, ry0, rx1, ry1) <= tr_m {
+                        visited[pidx] = 1
+                        q.push(pidx)
+                    }
+                }
+            }
+        }
+
+        // Seed from same-net vias
+        let v_m = VIA_RADIUS_MM + touch_eps
+        for v in vias {
+            if !ctx.is_zone_net(v.net_id) { continue }
+            let px0 = world_to_grid(v.x - v_m - pp, origin_x, pp, pcols)
+            let px1 = world_to_grid(v.x + v_m + pp, origin_x, pp, pcols)
+            let py0 = world_to_grid(v.y - v_m - pp, origin_y, pp, prows)
+            let py1 = world_to_grid(v.y + v_m + pp, origin_y, pp, prows)
+            for py in py0..=py1 {
+                let ry0 = origin_y + py.to_f64() * pp
+                let ry1 = ry0 + pp
+                for px in px0..=px1 {
+                    let rx0 = origin_x + px.to_f64() * pp
+                    let rx1 = rx0 + pp
+                    if dist_pt_to_aabb(v.x, v.y, rx0, ry0, rx1, ry1) <= v_m {
+                        for l in 0..layers {
+                            let pidx = pour_cell_idx(pcols, prows, l, px, py)
+                            let zi = work[pidx]
+                            if zi >= 0 && visited[pidx] == 0 && ctx.zones[zi.to_u64()].net_id == v.net_id {
+                                visited[pidx] = 1
+                                q.push(pidx)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4-connected BFS within each layer
+        let head: u64 = 0
+        while head < q.len() {
+            let cur = q[head]
+            head += 1
+            let rem = cur % pour_plane
+            let py = rem / pcols
+            let px = rem % pcols
+            let net_id = ctx.zones[work[cur].to_u64()].net_id
+            if px > 0 {
+                let n = cur - 1
+                if visited[n] == 0 && work[n] >= 0 && ctx.zones[work[n].to_u64()].net_id == net_id {
+                    visited[n] = 1
+                    q.push(n)
+                }
+            }
+            if px + 1 < pcols {
+                let n = cur + 1
+                if visited[n] == 0 && work[n] >= 0 && ctx.zones[work[n].to_u64()].net_id == net_id {
+                    visited[n] = 1
+                    q.push(n)
+                }
+            }
+            if py > 0 {
+                let n = cur - pcols
+                if visited[n] == 0 && work[n] >= 0 && ctx.zones[work[n].to_u64()].net_id == net_id {
+                    visited[n] = 1
+                    q.push(n)
+                }
+            }
+            if py + 1 < prows {
+                let n = cur + pcols
+                if visited[n] == 0 && work[n] >= 0 && ctx.zones[work[n].to_u64()].net_id == net_id {
+                    visited[n] = 1
+                    q.push(n)
+                }
+            }
+        }
+
+        for i in 0..total {
+            let zi = work[i]
+            if zi >= 0 && visited[i] == 0 && ctx.zones[zi.to_u64()].remove_islands {
+                work[i] = -1
+            }
+        }
+    }
+
+    let rects = extract_pour_rects(ctx, work, origin_x, origin_y, layers)
+    (move work, move rects)
+}
+
+pub fn analyze_plane_stitching(
+    st: RouterState,
+    work_grid: Vec<i32>,
+    segs: Vec<CopperSeg>,
+    vias: Vec<CopperVia>,
+) -> (Vec<PlaneStitchTask>, Vec<u64>, Vec<u64>) {
+    let rtotal = st.cols * st.rows * st.layers
+    let router_plane_root = Vec.filled<u64>(rtotal, 0)
+    let router_plane_net = Vec.filled<u64>(rtotal, 0)
+    if !st.pour.has_zones {
+        return ([], move router_plane_root, move router_plane_net)
+    }
+
+    let pcols = st.pour.pour_cols
+    let prows = st.pour.pour_rows
+    let pp = st.pour.pour_pitch
+    let pour_plane = pcols * prows
+    let ptotal = pour_plane * st.layers
+
+    // 1. Label 4-connected pour components (1-indexed; 0 = empty)
+    let cell_comp = Vec.filled<u64>(ptotal, 0)
+    let comp_area: Vec<u64> = []
+    let bfs_q: Vec<u64> = []
+    let num_pcomps: u64 = 0
+    for i in 0..ptotal {
+        let zi = work_grid[i]
+        if zi < 0 || cell_comp[i] != 0 {
+            continue
+        }
+        num_pcomps += 1
+        let cid = num_pcomps
+        let net_id = st.pour.zones[zi.to_u64()].net_id
+        cell_comp[i] = cid
+        bfs_q.clear()
+        bfs_q.push(i)
+        let head: u64 = 0
+        while head < bfs_q.len() {
+            let cur = bfs_q[head]
+            head += 1
+            let rem = cur % pour_plane
+            let py = rem / pcols
+            let px = rem % pcols
+            if px > 0 {
+                let n = cur - 1
+                if cell_comp[n] == 0 && work_grid[n] >= 0 && st.pour.zones[work_grid[n].to_u64()].net_id == net_id {
+                    cell_comp[n] = cid
+                    bfs_q.push(n)
+                }
+            }
+            if px + 1 < pcols {
+                let n = cur + 1
+                if cell_comp[n] == 0 && work_grid[n] >= 0 && st.pour.zones[work_grid[n].to_u64()].net_id == net_id {
+                    cell_comp[n] = cid
+                    bfs_q.push(n)
+                }
+            }
+            if py > 0 {
+                let n = cur - pcols
+                if cell_comp[n] == 0 && work_grid[n] >= 0 && st.pour.zones[work_grid[n].to_u64()].net_id == net_id {
+                    cell_comp[n] = cid
+                    bfs_q.push(n)
+                }
+            }
+            if py + 1 < prows {
+                let n = cur + pcols
+                if cell_comp[n] == 0 && work_grid[n] >= 0 && st.pour.zones[work_grid[n].to_u64()].net_id == net_id {
+                    cell_comp[n] = cid
+                    bfs_q.push(n)
+                }
+            }
+        }
+        comp_area.push(bfs_q.len())
+    }
+
+    // 2. Filter zone-net segments and vias for union-find
+    let zsegs: Vec<CopperSeg> = []
+    for s in segs {
+        if st.pour.is_zone_net(s.net_id) {
+            zsegs.push(s)
+        }
+    }
+    let zvias: Vec<CopperVia> = []
+    for v in vias {
+        if st.pour.is_zone_net(v.net_id) {
+            zvias.push(v)
+        }
+    }
+
+    let npads = st.pour.pads.len()
+    let nzsegs = zsegs.len()
+    let nzvias = zvias.len()
+    let ntot = npads + num_pcomps + nzsegs + nzvias
+    let uf = Vec.with_capacity<u64>(ntot)
+    for i in 0..ntot {
+        uf.push(i)
+    }
+
+    let seg_base = npads + num_pcomps
+    let via_base = seg_base + nzsegs
+    let touch_eps = 1e-6
+
+    // Pad <-> PourComp
+    for pi in 0..npads {
+        let p = st.pour.pads[pi]
+        if p.net_id == 0 || !st.pour.is_zone_net(p.net_id) { continue }
+        let hw = p.w * 0.5 + pp
+        let hh = p.h * 0.5 + pp
+        let px0 = world_to_grid(p.x - hw, st.origin_x, pp, pcols)
+        let px1 = world_to_grid(p.x + hw, st.origin_x, pp, pcols)
+        let py0 = world_to_grid(p.y - hh, st.origin_y, pp, prows)
+        let py1 = world_to_grid(p.y + hh, st.origin_y, pp, prows)
+        for py in py0..=py1 {
+            let ry0 = st.origin_y + py.to_f64() * pp
+            let ry1 = ry0 + pp
+            for px in px0..=px1 {
+                let rx0 = st.origin_x + px.to_f64() * pp
+                let rx1 = rx0 + pp
+                if dist_aabb_to_pad_geom(rx0, ry0, rx1, ry1, p.x, p.y, p.w, p.h, p.shape) <= touch_eps {
+                    for l in 0..st.layers {
+                        if (p.layer_mask & (1u32 << l.to_u32())) == 0u32 { continue }
+                        let pidx = pour_cell_idx(pcols, prows, l, px, py)
+                        let cid = cell_comp[pidx]
+                        if cid > 0 && st.pour.zones[work_grid[pidx].to_u64()].net_id == p.net_id {
+                            uf_union(mut uf, pi, npads + cid - 1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Track <-> PourComp, Track <-> Pad, Track <-> Track
+    let tr_m = TRACE_RADIUS_MM + touch_eps
+    for si in 0..nzsegs {
+        let s = zsegs[si]
+        if s.layer >= st.layers { continue }
+        let min_y = if s.y1 < s.y2 { s.y1 } else { s.y2 }
+        let max_y = if s.y1 > s.y2 { s.y1 } else { s.y2 }
+        let px0 = world_to_grid(s.x1 - tr_m - pp, st.origin_x, pp, pcols)
+        let px1 = world_to_grid(s.x2 + tr_m + pp, st.origin_x, pp, pcols)
+        let py0 = world_to_grid(min_y - tr_m - pp, st.origin_y, pp, prows)
+        let py1 = world_to_grid(max_y + tr_m + pp, st.origin_y, pp, prows)
+        for py in py0..=py1 {
+            let ry0 = st.origin_y + py.to_f64() * pp
+            let ry1 = ry0 + pp
+            for px in px0..=px1 {
+                let pidx = pour_cell_idx(pcols, prows, s.layer, px, py)
+                let cid = cell_comp[pidx]
+                if cid == 0 || st.pour.zones[work_grid[pidx].to_u64()].net_id != s.net_id { continue }
+                let rx0 = st.origin_x + px.to_f64() * pp
+                let rx1 = rx0 + pp
+                if dist_seg_to_aabb(s.x1, s.y1, s.x2, s.y2, rx0, ry0, rx1, ry1) <= tr_m {
+                    uf_union(mut uf, seg_base + si, npads + cid - 1)
+                }
+            }
+        }
+        for pi in 0..npads {
+            let p = st.pour.pads[pi]
+            if p.net_id != s.net_id || (p.layer_mask & (1u32 << s.layer.to_u32())) == 0u32 { continue }
+            let rp = (if p.w > p.h { p.w } else { p.h }) * 0.5 + tr_m
+            if s.x1 > p.x + rp || s.x2 < p.x - rp || max_y < p.y - rp || min_y > p.y + rp { continue }
+            let pad_tmp = Pad {
+                fp_ref: ""
+                number: ""
+                x: p.x
+                y: p.y
+                w: p.w
+                h: p.h
+                shape: p.shape
+                drill_w: 0.0
+                drill_h: 0.0
+                net_id: p.net_id
+                is_thru: p.is_thru
+                layer_mask: p.layer_mask
+            }
+            if dist_seg_to_pad(s.x1, s.y1, s.x2, s.y2, pad_tmp) <= tr_m {
+                uf_union(mut uf, seg_base + si, pi)
+            }
+        }
+        let tt_m = 2.0 * TRACE_RADIUS_MM + touch_eps
+        for sj in (si + 1)..nzsegs {
+            let b_s = zsegs[sj]
+            if b_s.net_id != s.net_id || b_s.layer != s.layer { continue }
+            if b_s.x1 > s.x2 + tt_m { break }
+            let bmin_y = if b_s.y1 < b_s.y2 { b_s.y1 } else { b_s.y2 }
+            let bmax_y = if b_s.y1 > b_s.y2 { b_s.y1 } else { b_s.y2 }
+            if bmax_y < min_y - tt_m || bmin_y > max_y + tt_m { continue }
+            if dist_seg_to_seg(s.x1, s.y1, s.x2, s.y2, b_s.x1, b_s.y1, b_s.x2, b_s.y2) <= tt_m {
+                uf_union(mut uf, seg_base + si, seg_base + sj)
+            }
+        }
+    }
+
+    // Via <-> PourComp, Via <-> Pad, Via <-> Track, Via <-> Via
+    let v_m = VIA_RADIUS_MM + touch_eps
+    let vt_m = VIA_RADIUS_MM + TRACE_RADIUS_MM + touch_eps
+    let vv_m = 2.0 * VIA_RADIUS_MM + touch_eps
+    for vi in 0..nzvias {
+        let v = zvias[vi]
+        let px0 = world_to_grid(v.x - v_m - pp, st.origin_x, pp, pcols)
+        let px1 = world_to_grid(v.x + v_m + pp, st.origin_x, pp, pcols)
+        let py0 = world_to_grid(v.y - v_m - pp, st.origin_y, pp, prows)
+        let py1 = world_to_grid(v.y + v_m + pp, st.origin_y, pp, prows)
+        for py in py0..=py1 {
+            let ry0 = st.origin_y + py.to_f64() * pp
+            let ry1 = ry0 + pp
+            for px in px0..=px1 {
+                let rx0 = st.origin_x + px.to_f64() * pp
+                let rx1 = rx0 + pp
+                if dist_pt_to_aabb(v.x, v.y, rx0, ry0, rx1, ry1) <= v_m {
+                    for l in 0..st.layers {
+                        let pidx = pour_cell_idx(pcols, prows, l, px, py)
+                        let cid = cell_comp[pidx]
+                        if cid > 0 && st.pour.zones[work_grid[pidx].to_u64()].net_id == v.net_id {
+                            uf_union(mut uf, via_base + vi, npads + cid - 1)
+                        }
+                    }
+                }
+            }
+        }
+        for pi in 0..npads {
+            let p = st.pour.pads[pi]
+            if p.net_id != v.net_id { continue }
+            let rp = (if p.w > p.h { p.w } else { p.h }) * 0.5 + v_m
+            if (v.x - p.x).abs() > rp || (v.y - p.y).abs() > rp { continue }
+            let pad_tmp = Pad {
+                fp_ref: ""
+                number: ""
+                x: p.x
+                y: p.y
+                w: p.w
+                h: p.h
+                shape: p.shape
+                drill_w: 0.0
+                drill_h: 0.0
+                net_id: p.net_id
+                is_thru: p.is_thru
+                layer_mask: p.layer_mask
+            }
+            if dist_pt_to_pad(v.x, v.y, pad_tmp) <= v_m {
+                uf_union(mut uf, via_base + vi, pi)
+            }
+        }
+        for si in 0..nzsegs {
+            let s = zsegs[si]
+            if s.net_id != v.net_id { continue }
+            if v.x < s.x1 - vt_m || v.x > s.x2 + vt_m { continue }
+            let min_y = if s.y1 < s.y2 { s.y1 } else { s.y2 }
+            let max_y = if s.y1 > s.y2 { s.y1 } else { s.y2 }
+            if v.y < min_y - vt_m || v.y > max_y + vt_m { continue }
+            if dist_pt_to_seg(v.x, v.y, s.x1, s.y1, s.x2, s.y2) <= vt_m {
+                uf_union(mut uf, via_base + vi, seg_base + si)
+            }
+        }
+        for vj in (vi + 1)..nzvias {
+            let b_v = zvias[vj]
+            if b_v.net_id != v.net_id { continue }
+            if b_v.x > v.x + vv_m { break }
+            if (b_v.y - v.y).abs() > vv_m { continue }
+            if std.f64.hypot(v.x - b_v.x, v.y - b_v.y) <= vv_m {
+                uf_union(mut uf, via_base + vi, via_base + vj)
+            }
+        }
+    }
+
+    // 3. Stamp router-grid cells whose centers lie over valid poured copper (with UF root + 1).
+    // When a net owns a dedicated power plane layer (e.g. In1.Cu on a 4-layer board), prefer
+    // landing stitches on that uncuttable power plane rather than fragile shared signal layers.
+    let net_has_power_pour: Map<u64, u32> = Map.new()
+    if st.pour.power_plane_mask != 0u32 {
+        for l in 0..st.layers {
+            let lbit = 1u32 << l.to_u32()
+            if (st.pour.power_plane_mask & lbit) == 0u32 { continue }
+            for i in 0..pour_plane {
+                let pidx = l * pour_plane + i
+                let cid = cell_comp[pidx]
+                if cid > 0 {
+                    let nid = st.pour.zones[work_grid[pidx].to_u64()].net_id
+                    let prev = net_has_power_pour.lookup(nid) ?? 0u32
+                    if (prev & lbit) == 0u32 {
+                        net_has_power_pour.insert(nid, prev | lbit)
+                    }
+                }
+            }
+        }
+    }
+
+    for l in 0..st.layers {
+        let lbit = 1u32 << l.to_u32()
+        for gy in 0..st.rows {
+            let wy = st.cell_world_y(gy)
+            let py = world_to_grid(wy, st.origin_y, pp, prows)
+            for gx in 0..st.cols {
+                let ridx = cell_idx(st.cols, st.rows, l, gx, gy)
+                if st.blocked[ridx] != 0 { continue }
+                let wx = st.cell_world_x(gx)
+                let px = world_to_grid(wx, st.origin_x, pp, pcols)
+                let pidx = pour_cell_idx(pcols, prows, l, px, py)
+                let cid = cell_comp[pidx]
+                if cid == 0 { continue }
+                let net_id = st.pour.zones[work_grid[pidx].to_u64()].net_id
+                let pwr_mask = net_has_power_pour.lookup(net_id) ?? 0u32
+                if pwr_mask != 0u32 && (pwr_mask & lbit) == 0u32 {
+                    continue
+                }
+                let pn = st.pad_net[ridx]
+                if pn != 0 && pn != net_id { continue }
+                // Ensure the router cell center is strictly covered by the pour cell
+                let rx0 = st.origin_x + px.to_f64() * pp
+                let ry0 = st.origin_y + py.to_f64() * pp
+                if wx >= rx0 - 1e-6 && wx <= rx0 + pp + 1e-6 && wy >= ry0 - 1e-6 && wy <= ry0 + pp + 1e-6 {
+                    let root = uf_find(mut uf, npads + cid - 1)
+                    router_plane_root[ridx] = root + 1
+                    router_plane_net[ridx] = net_id
+                }
+            }
+        }
+    }
+
+    // Also stamp zone-net pad centers into router_plane_root so stitching can always land on a main-component pad
+    for pi in 0..npads {
+        let p = st.pour.pads[pi]
+        if p.net_id == 0 || !st.pour.is_zone_net(p.net_id) { continue }
+        let gx = world_to_grid(p.x, st.origin_x, st.pitch, st.cols)
+        let gy = world_to_grid(p.y, st.origin_y, st.pitch, st.rows)
+        let root = uf_find(mut uf, pi)
+        for l in 0..st.layers {
+            if (p.layer_mask & (1u32 << l.to_u32())) != 0u32 {
+                let ridx = cell_idx(st.cols, st.rows, l, gx, gy)
+                router_plane_root[ridx] = root + 1
+                router_plane_net[ridx] = p.net_id
+            }
+        }
+    }
+
+    // 4. For each zone net, check if all pads share one connected component; emit stitching tasks if not
+    let tasks: Vec<PlaneStitchTask> = []
+    for net_id in st.pour.zone_net_ids {
+        let comp_roots: Vec<u64> = []
+        let comp_pads: Vec<Vec<u64>> = []
+        for pi in 0..npads {
+            let p = st.pour.pads[pi]
+            if p.net_id != net_id { continue }
+            let root = uf_find(mut uf, pi)
+            let found = comp_roots.len()
+            for ci in 0..comp_roots.len() {
+                if comp_roots[ci] == root {
+                    found = ci
+                    break
+                }
+            }
+            if found < comp_roots.len() {
+                comp_pads[found].push(pi)
+            } else {
+                comp_roots.push(root)
+                let list: Vec<u64> = [pi]
+                comp_pads.push(move list)
+            }
+        }
+        if comp_roots.len() < 2 {
+            continue
+        }
+
+        // Pick main component: largest pad count (tie-break: largest pour area, then first seen)
+        let main_ci: u64 = 0
+        let best_pads = comp_pads[0].len()
+        let best_area: u64 = 0
+        for ci in 0..comp_roots.len() {
+            let pcnt = comp_pads[ci].len()
+            let carea: u64 = 0
+            for cid_idx in 0..num_pcomps {
+                if uf_find(mut uf, npads + cid_idx) == comp_roots[ci] {
+                    carea += comp_area[cid_idx]
+                }
+            }
+            if ci == 0 || pcnt > best_pads || (pcnt == best_pads && carea > best_area) {
+                main_ci = ci
+                best_pads = pcnt
+                best_area = carea
+            }
+        }
+        let main_root = comp_roots[main_ci]
+        let main_tag = main_root + 1
+
+        // Helper: test whether (gx, gy, l) is an unobstructed cell in main_root
+        // For each disconnected component, find closest (pad in component, target cell in main_root)
+        // using a fast expanding-ring search around each pad before falling back to full scan.
+        let main_pad_cells: Vec<GridCell> = []
+        for pi in comp_pads[main_ci] {
+            let p = st.pour.pads[pi]
+            let gx = world_to_grid(p.x, st.origin_x, st.pitch, st.cols)
+            let gy = world_to_grid(p.y, st.origin_y, st.pitch, st.rows)
+            let gl = first_layer_in_mask(p.layer_mask, st.layers)
+            main_pad_cells.push(GridCell { x: gx, y: gy, layer: gl })
+        }
+
+        for ci in 0..comp_roots.len() {
+            if ci == main_ci { continue }
+            let ck_tag = comp_roots[ci] + 1
+            let best_dist: f64 = 1e18
+            let best_src = GridCell { x: 0, y: 0, layer: 0 }
+            let best_src_mask: u32 = 1u32
+            let best_dst = main_pad_cells[0]
+            let best_dst_mask: u32 = 1u32 << main_pad_cells[0].layer.to_u32()
+
+            // Fast check 1: can we drop a single vertical stitching via directly between an unobstructed
+            // poured cell of component C_k and an unobstructed poured cell of main_root at the same (gx, gy)?
+            let found_direct_via = false
+            for gy in 0..st.rows {
+                for gx in 0..st.cols {
+                    let src_l: u64 = st.layers
+                    let dst_l: u64 = st.layers
+                    for l in 0..st.layers {
+                        let ridx = cell_idx(st.cols, st.rows, l, gx, gy)
+                        if router_plane_net[ridx] != net_id { continue }
+                        if router_plane_root[ridx] == ck_tag {
+                            src_l = l
+                        } else if router_plane_root[ridx] == main_tag {
+                            dst_l = l
+                        }
+                    }
+                    if src_l < st.layers && dst_l < st.layers && can_place_via_for_net(st, gx, gy, net_id) {
+                        best_dist = 0.0
+                        best_src = GridCell { x: gx, y: gy, layer: src_l }
+                        best_src_mask = 1u32 << src_l.to_u32()
+                        best_dst = GridCell { x: gx, y: gy, layer: dst_l }
+                        best_dst_mask = 1u32 << dst_l.to_u32()
+                        found_direct_via = true
+                        break
+                    }
+                }
+                if found_direct_via { break }
+            }
+
+            if !found_direct_via {
+                for pi in comp_pads[ci] {
+                    let p = st.pour.pads[pi]
+                    let sgx = world_to_grid(p.x, st.origin_x, st.pitch, st.cols)
+                    let sgy = world_to_grid(p.y, st.origin_y, st.pitch, st.rows)
+                    let sgl = first_layer_in_mask(p.layer_mask, st.layers)
+                    let scell = GridCell { x: sgx, y: sgy, layer: sgl }
+
+                    // Expanding ring up to radius 20 cells (8 mm) finds nearby/underlying plane cells in O(1)
+                    let found_local = false
+                    let max_r: u64 = 20
+                    for r in 0..=max_r {
+                        if r.to_f64() >= best_dist {
+                            break
+                        }
+                        let gx0 = if sgx > r { sgx - r } else { 0 }
+                        let gx1 = if sgx + r < st.cols { sgx + r } else { st.cols - 1 }
+                        let gy0 = if sgy > r { sgy - r } else { 0 }
+                        let gy1 = if sgy + r < st.rows { sgy + r } else { st.rows - 1 }
+                        for gy in gy0..=gy1 {
+                            for gx in gx0..=gx1 {
+                                if r > 0 && gx > gx0 && gx < gx1 && gy > gy0 && gy < gy1 {
+                                    continue
+                                }
+                                for l in 0..st.layers {
+                                    let ridx = cell_idx(st.cols, st.rows, l, gx, gy)
+                                    if router_plane_root[ridx] != main_tag || router_plane_net[ridx] != net_id {
+                                        continue
+                                    }
+                                    let occ = st.occupancy[ridx]
+                                    let foreign = if occ == 0 { false } else if occ == 1 { st.owner_xor[ridx] != net_id } else { true }
+                                    if foreign { continue }
+                                    let tc = GridCell { x: gx, y: gy, layer: l }
+                                    let tmask = 1u32 << l.to_u32()
+                                    let d = pad_pair_dist(scell, p.layer_mask, tc, tmask)
+                                    if d < best_dist {
+                                        best_dist = d
+                                        best_src = scell
+                                        best_src_mask = p.layer_mask
+                                        best_dst = tc
+                                        best_dst_mask = tmask
+                                        found_local = true
+                                    }
+                                }
+                            }
+                        }
+                        if found_local && best_dist <= (r + 1).to_f64() {
+                            break
+                        }
+                    }
+
+                    // Always also compare against main component's pads (covers pads outside zone polygons)
+                    for tc in main_pad_cells {
+                        let tmask = 1u32 << tc.layer.to_u32()
+                        let d = pad_pair_dist(scell, p.layer_mask, tc, tmask)
+                        if d < best_dist {
+                            best_dist = d
+                            best_src = scell
+                            best_src_mask = p.layer_mask
+                            best_dst = tc
+                            best_dst_mask = tmask
+                        }
+                    }
+                }
+            }
+            tasks.push(PlaneStitchTask {
+                net_id
+                src: best_src
+                dst: best_dst
+                src_mask: best_src_mask
+                dst_mask: best_dst_mask
+                target_root: main_tag
+            })
+        }
+    }
+
+    (move tasks, move router_plane_root, move router_plane_net)
+}
+
+
+test "parse copper zones (KiCad 10 and KiCad 8), power layers, keepout copperpour, and skip teardrops" {
+    let k10 = """
+(kicad_pcb
+  (version 20260101)
+  (layers
+    (0 "F.Cu" signal)
+    (4 "In1.Cu" power)
+    (6 "In2.Cu" power)
+    (2 "B.Cu" signal)
+  )
+  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts"))
+  (zone
+    (net "GND")
+    (layer "In1.Cu")
+    (priority 0)
+    (connect_pads (clearance 0.25))
+    (min_thickness 0.2)
+    (fill yes (thermal_gap 0.18) (thermal_bridge_width 0.22) (island_removal_mode 0))
+    (polygon (pts (xy 0.5 0.5) (xy 39.5 0.5) (xy 39.5 29.5) (xy 0.5 29.5)))
+  )
+  (zone
+    (net "+12V")
+    (layers "In2.Cu" "F.Cu")
+    (priority 2)
+    (connect_pads yes (clearance 0.3))
+    (fill yes (island_removal_mode 1))
+    (polygon (pts (xy 2 2) (xy 18 2) (xy 18 28) (xy 2 28)))
+  )
+  (zone
+    (net "SIG_A")
+    (layer "F.Cu")
+    (attr (teardrop (type padvia)))
+    (polygon (pts (xy 5 5) (xy 6 5) (xy 5.5 6)))
+  )
+  (zone
+    (layer "F.Cu")
+    (keepout (tracks allowed) (copperpour not_allowed))
+    (polygon (pts (xy 20 10) (xy 26 10) (xy 26 16) (xy 20 16)))
+  )
+)
+"""
+    let b10 = parse_kicad_pcb("k10_zones", k10)?
+    assert b10.copper_layers.len() == 4
+    // In1.Cu (bit 1) and In2.Cu (bit 2) are power layers
+    assert b10.power_layer_mask == 6u32
+    // Teardrop skipped, keepout separate -> 2 copper zones
+    assert b10.zones.len() == 2
+    assert b10.zones[0].net_name == "GND"
+    assert b10.zones[0].layer_mask == 2u32
+    assert b10.zones[0].priority == 0
+    assert b10.zones[0].clearance == 0.25
+    assert b10.zones[0].pad_connect == .Thermal
+    assert b10.zones[0].remove_islands
+    assert b10.zones[1].net_name == "+12V"
+    assert b10.zones[1].layer_mask == 5u32
+    assert b10.zones[1].priority == 2
+    assert b10.zones[1].clearance == 0.3
+    assert b10.zones[1].pad_connect == .Solid
+    assert !b10.zones[1].remove_islands
+    // Pour-only keepout allows tracks but blocks pours
+    assert b10.keepouts.len() == 1
+    assert !b10.keepouts[0].blocks_tracks
+    assert b10.keepouts[0].blocks_pour
+
+    // KiCad 8 numeric net + net_name format
+    let k8 = """
+(kicad_pcb
+  (version 20240108)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (net 0 "")
+  (net 1 "GND")
+  (net 2 "VCC")
+  (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+  (zone
+    (net 2)
+    (net_name "VCC")
+    (layer "B.Cu")
+    (connect_pads thru_hole_only (clearance 0.2))
+    (polygon (pts (xy 1 1) (xy 19 1) (xy 19 19) (xy 1 19)))
+  )
+)
+"""
+    let b8 = parse_kicad_pcb("k8_zones", k8)?
+    assert b8.zones.len() == 1
+    assert b8.zones[0].net_id == 2
+    assert b8.zones[0].net_name == "VCC"
+    assert b8.zones[0].layer_mask == 2u32
+    assert b8.zones[0].pad_connect == .ThruHoleOnly
+}
+
+test "plane-aware routing pours ground planes, stitches SMD pads, and passes full DRC and LVS" {
+    let src = """
+(kicad_pcb
+  (version 20260101)
+  (layers
+    (0 "F.Cu" signal)
+    (31 "B.Cu" signal)
+  )
+  (gr_rect (start 0 0) (end 28 20) (layer "Edge.Cuts"))
+  (gr_circle (center 14 16) (end 15.5 16) (layer "Edge.Cuts"))
+  (zone
+    (layer "F.Cu")
+    (keepout (tracks not_allowed) (copperpour not_allowed))
+    (polygon (pts (xy 12 2) (xy 16 2) (xy 16 5) (xy 12 5)))
+  )
+  (zone
+    (net "GND")
+    (layer "F.Cu")
+    (connect_pads (clearance 0.2))
+    (fill yes (thermal_gap 0.18) (thermal_bridge_width 0.2) (island_removal_mode 0))
+    (polygon (pts (xy 0.4 0.4) (xy 27.6 0.4) (xy 27.6 19.6) (xy 0.4 19.6)))
+  )
+  (zone
+    (net "GND")
+    (layer "B.Cu")
+    (connect_pads (clearance 0.2))
+    (fill yes (thermal_gap 0.18) (thermal_bridge_width 0.2) (island_removal_mode 0))
+    (polygon (pts (xy 0.4 0.4) (xy 27.6 0.4) (xy 27.6 19.6) (xy 0.4 19.6)))
+  )
+  (footprint "J1" (at 4 6)
+    (property "Reference" "J1")
+    (pad "1" thru_hole circle (at 0 0) (size 1.4 1.4) (drill 0.8) (layers "*.Cu") (net "SIG_A"))
+    (pad "2" thru_hole circle (at 0 4) (size 1.4 1.4) (drill 0.8) (layers "*.Cu") (net "SIG_B"))
+    (pad "3" thru_hole circle (at 0 8) (size 1.4 1.4) (drill 0.8) (layers "*.Cu") (net "GND"))
+  )
+  (footprint "U1" (at 14 10)
+    (property "Reference" "U1")
+    (pad "1" smd roundrect (at 0 0) (size 1.2 0.8) (layers "F.Cu") (net "GND"))
+    (pad "2" smd roundrect (at 0 -3) (size 1.2 0.8) (layers "B.Cu") (net "GND"))
+  )
+  (footprint "J2" (at 24 6)
+    (property "Reference" "J2")
+    (pad "1" thru_hole circle (at 0 4) (size 1.4 1.4) (drill 0.8) (layers "*.Cu") (net "SIG_A"))
+    (pad "2" thru_hole circle (at 0 0) (size 1.4 1.4) (drill 0.8) (layers "*.Cu") (net "SIG_B"))
+    (pad "3" thru_hole circle (at 0 8) (size 1.4 1.4) (drill 0.8) (layers "*.Cu") (net "GND"))
+  )
+)
+"""
+    let b = parse_kicad_pcb("plane_2l", src)?
+    assert b.zones.len() == 2
+
+    for algo in [Algo.Lee, Algo.AStar, Algo.PathFinder] {
+        let st = init_router(b, algo)
+        // Only the 2 signal nets are queued initially; GND is served by the copper pours
+        assert st.conns.len() == 2
+        assert audit_grid_integrity(b, st).is_none()
+        run_to_end(mut st)
+        assert st.phase == .Done
+        assert st.pour_rects.len() > 0
+        assert audit_routed_board_full(b, st).is_none()
+    }
+}
+
+test "4-layer dedicated power plane reserves layer and split priority planes maintain clearance" {
+    let src = """
+(kicad_pcb
+  (version 20260101)
+  (layers
+    (0 "F.Cu" signal)
+    (4 "In1.Cu" power)
+    (6 "In2.Cu" power)
+    (2 "B.Cu" signal)
+  )
+  (gr_rect (start 0 0) (end 32 20) (layer "Edge.Cuts"))
+  (zone
+    (net "GND")
+    (layer "In1.Cu")
+    (priority 0)
+    (connect_pads yes (clearance 0.2))
+    (fill yes (island_removal_mode 0))
+    (polygon (pts (xy 0.5 0.5) (xy 31.5 0.5) (xy 31.5 19.5) (xy 0.5 19.5)))
+  )
+  (zone
+    (net "+12V")
+    (layer "In2.Cu")
+    (priority 1)
+    (connect_pads yes (clearance 0.2))
+    (fill yes (island_removal_mode 0))
+    (polygon (pts (xy 0.5 0.5) (xy 16.0 0.5) (xy 16.0 19.5) (xy 0.5 19.5)))
+  )
+  (zone
+    (net "-12V")
+    (layer "In2.Cu")
+    (priority 0)
+    (connect_pads yes (clearance 0.2))
+    (fill yes (island_removal_mode 0))
+    (polygon (pts (xy 15.0 0.5) (xy 31.5 0.5) (xy 31.5 19.5) (xy 15.0 19.5)))
+  )
+  (footprint "J1" (at 4 4)
+    (property "Reference" "J1")
+    (pad "1" thru_hole circle (at 0 0) (size 1.2 1.2) (drill 0.6) (layers "*.Cu") (net "GND"))
+    (pad "2" thru_hole circle (at 0 4) (size 1.2 1.2) (drill 0.6) (layers "*.Cu") (net "+12V"))
+    (pad "3" thru_hole circle (at 0 8) (size 1.2 1.2) (drill 0.6) (layers "*.Cu") (net "SIG_1"))
+    (pad "4" thru_hole circle (at 0 12) (size 1.2 1.2) (drill 0.6) (layers "*.Cu") (net "SIG_2"))
+  )
+  (footprint "U1" (at 12 10)
+    (property "Reference" "U1")
+    (pad "1" smd rect (at 0 0) (size 1.2 1.0) (layers "F.Cu") (net "GND"))
+    (pad "2" smd rect (at 0 4) (size 1.2 1.0) (layers "F.Cu") (net "+12V"))
+  )
+  (footprint "U2" (at 20 10)
+    (property "Reference" "U2")
+    (pad "1" smd rect (at 0 0) (size 1.2 1.0) (layers "B.Cu") (net "-12V"))
+  )
+  (footprint "J2" (at 28 4)
+    (property "Reference" "J2")
+    (pad "1" thru_hole circle (at 0 0) (size 1.2 1.2) (drill 0.6) (layers "*.Cu") (net "GND"))
+    (pad "2" thru_hole circle (at 0 4) (size 1.2 1.2) (drill 0.6) (layers "*.Cu") (net "-12V"))
+    (pad "3" thru_hole circle (at 0 12) (size 1.2 1.2) (drill 0.6) (layers "*.Cu") (net "SIG_1"))
+    (pad "4" thru_hole circle (at 0 8) (size 1.2 1.2) (drill 0.6) (layers "*.Cu") (net "SIG_2"))
+  )
+)
+"""
+    let b = parse_kicad_pcb("split_4l", src)?
+    let st = init_router(b, .PathFinder)
+    // Both In1.Cu (bit 1) and In2.Cu (bit 2) are reserved power planes
+    assert st.pour.power_plane_mask == 6u32
+    run_to_end(mut st)
+    assert st.phase == .Done
+    assert st.pour_rects.len() > 0
+    // Verify zero foreign signal segments ran horizontally on In1.Cu (L1) or In2.Cu (L2)
+    let (segs, _) = materialize_copper(st)
+    for s in segs {
+        if !st.pour.is_zone_net(s.net_id) {
+            assert s.layer != 1 && s.layer != 2
+        }
+    }
+    // Verify SMD pads were stitched to their power planes and full physical DRC + LVS pass
+    assert st.plane_stitched_count >= 3
+    assert audit_routed_board_full(b, st).is_none()
+}
+
+test "physical DRC and LVS catch injected copper pour clearance and short faults" {
+    let src = """
+(kicad_pcb
+  (version 20260101)
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (gr_rect (start 0 0) (end 20 14) (layer "Edge.Cuts"))
+  (zone
+    (net "GND")
+    (layer "F.Cu")
+    (connect_pads yes (clearance 0.2))
+    (polygon (pts (xy 0.5 0.5) (xy 19.5 0.5) (xy 19.5 13.5) (xy 0.5 13.5)))
+  )
+  (footprint "J1" (at 4 4)
+    (property "Reference" "J1")
+    (pad "1" thru_hole circle (at 0 0) (size 1.2 1.2) (drill 0.6) (layers "*.Cu") (net "SIG"))
+    (pad "2" thru_hole circle (at 0 6) (size 1.2 1.2) (drill 0.6) (layers "*.Cu") (net "GND"))
+  )
+  (footprint "J2" (at 16 4)
+    (property "Reference" "J2")
+    (pad "1" thru_hole circle (at 0 0) (size 1.2 1.2) (drill 0.6) (layers "*.Cu") (net "SIG"))
+    (pad "2" thru_hole circle (at 0 6) (size 1.2 1.2) (drill 0.6) (layers "*.Cu") (net "GND"))
+  )
+)
+"""
+    let b = parse_kicad_pcb("pour_drc_mut", src)?
+    let st = init_router(b, .PathFinder)
+    run_to_end(mut st)
+    assert st.phase == .Done
+    assert audit_routed_board_full(b, st).is_none()
+
+    // Identify GND net_id and SIG pad
+    let gnd_id = b.zones[0].net_id
+    let sig_pad = b.pads[0]
+
+    // 1. Inject a GND PourRect bridging the SIG pad into the surrounding GND pour -> must fail
+    //    both physical DRC (phys_pour_pad_short / phys_pour_track_short) AND geometry-only LVS (lvs_net_short)
+    let st_pad_short = init_router(b, .PathFinder)
+    run_to_end(mut st_pad_short)
+    st_pad_short.pour_rects.push(PourRect {
+        min_x: sig_pad.x - 0.3
+        min_y: sig_pad.y - 0.3
+        max_x: sig_pad.x + 1.2
+        max_y: sig_pad.y + 1.2
+        layer: 0u32
+        zone_idx: 0u32
+        net_id: gnd_id
+    })
+    st_pad_short.pour_rects.sort_by { a, c => if a.min_x < c.min_x { .Less } else if a.min_x > c.min_x { .Greater } else { .Equal } }
+    match audit_physical_drc(b, st_pad_short, MIN_CLEARANCE_MM) {
+        .Some(f) => assert f.kind == "phys_pour_pad_short" || f.kind == "phys_pour_track_short"
+        .None => assert false
+    }
+    match audit_lvs_connectivity(b, st_pad_short, true) {
+        .Some(f) => assert f.kind == "lvs_net_short"
+        .None => assert false
+    }
+
+    // 2. Inject a foreign PourRect overlapping a GND PourRect on L0 -> must fail physical DRC (phys_pour_short)
+    let st_pour_short = init_router(b, .PathFinder)
+    run_to_end(mut st_pour_short)
+    let existing = st_pour_short.pour_rects[0]
+    st_pour_short.pour_rects.push(PourRect {
+        min_x: existing.min_x
+        min_y: existing.min_y
+        max_x: existing.min_x + 0.2
+        max_y: existing.min_y + 0.2
+        layer: existing.layer
+        zone_idx: 1u32
+        net_id: sig_pad.net_id
+    })
+    st_pour_short.pour_rects.sort_by { a, c => if a.min_x < c.min_x { .Less } else if a.min_x > c.min_x { .Greater } else { .Equal } }
+    match audit_physical_drc(b, st_pour_short, MIN_CLEARANCE_MM) {
+        .Some(f) => assert f.kind == "phys_pour_short"
+        .None => assert false
+    }
+}

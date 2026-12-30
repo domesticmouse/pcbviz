@@ -523,11 +523,13 @@ fn build_synth_board(spec: SynthBoardSpec) -> Board {
     Board {
         name: "synth"
         copper_layers: move copper_layers
+        power_layer_mask: 0u32
         nets: move nets
         pads: move pads
         edge_lines: move edge_lines
         edge_circles: []
         keepouts: move keepouts
+        zones: []
         ref_tracks: []
         ref_vias: []
         graphic_lines: []
@@ -653,6 +655,7 @@ fn make_mutation_fixture_board() -> Board {
     Board {
         name: "mutation_4l"
         copper_layers: ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]
+        power_layer_mask: 0u32
         nets: [
             Net { id: 1, name: "NET_1" },
             Net { id: 2, name: "NET_2" },
@@ -670,6 +673,7 @@ fn make_mutation_fixture_board() -> Board {
             // Keepout on F.Cu covering cell (5, 1)
             Keepout.from_rect(5.0 * pitch, 1.0 * pitch, 6.0 * pitch, 2.0 * pitch, 1)
         ]
+        zones: []
         ref_tracks: []
         ref_vias: []
         graphic_lines: []
@@ -725,6 +729,7 @@ fn make_polygon_keepout_4l() -> (Board, RouterState) {
     let b = Board {
         name: "mutation_poly_keepout"
         copper_layers: ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]
+        power_layer_mask: 0u32
         nets: [Net { id: 1, name: "NET_1" }]
         pads: move pads
         edge_lines: [
@@ -735,6 +740,7 @@ fn make_polygon_keepout_4l() -> (Board, RouterState) {
         ]
         edge_circles: []
         keepouts: move keepouts
+        zones: []
         ref_tracks: []
         ref_vias: []
         graphic_lines: []
@@ -1300,6 +1306,7 @@ fn smoke_board_route_and_render(move board: Board, algo: Algo) -> bool {
         show_heatmap: true
         show_ref_tracks: true
         show_ratsnest: true
+        show_planes: true
         layers: LayerVisibility.default_all()
         layer_preset: .Some(.All)
         zoom: 1.0

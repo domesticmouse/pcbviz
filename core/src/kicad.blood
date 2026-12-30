@@ -78,6 +78,32 @@ pub struct Keepout {
     pub bounds: Bounds
     pub tris: Vec<Tri2D>
     pub layer_mask: u32
+    pub blocks_tracks: bool
+    pub blocks_pour: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum ZonePadConnect {
+    Thermal
+    Solid
+    ThruHoleOnly
+    None
+}
+
+@derive(Show)
+pub struct CopperZone {
+    pub net_id: u64
+    pub net_name: str
+    pub layer_mask: u32
+    pub priority: u64
+    pub clearance: f64
+    pub min_thickness: f64
+    pub thermal_gap: f64
+    pub thermal_bridge_width: f64
+    pub pad_connect: ZonePadConnect
+    pub remove_islands: bool
+    pub pts: Vec<Point>
+    pub bounds: Bounds
 }
 
 @derive(Copy, Show)
@@ -170,11 +196,13 @@ pub struct BoardText {
 pub struct Board {
     pub name: str
     pub copper_layers: Vec<str>
+    pub power_layer_mask: u32
     pub nets: Vec<Net>
     pub pads: Vec<Pad>
     pub edge_lines: Vec<EdgeLine>
     pub edge_circles: Vec<EdgeCircle>
     pub keepouts: Vec<Keepout>
+    pub zones: Vec<CopperZone>
     pub ref_tracks: Vec<TrackSeg>
     pub ref_vias: Vec<Via>
     pub graphic_lines: Vec<GraphicLine>
@@ -419,7 +447,12 @@ fn triangulate_polygon(pts: Vec<Point>, bounds: Bounds) -> Vec<Tri2D> {
     tris
 }
 
-pub fn Keepout.from_polygon(move pts: Vec<Point>, layer_mask: u32) -> Option<Keepout> {
+priv fn keepout_from_polygon_rules(
+    move pts: Vec<Point>,
+    layer_mask: u32,
+    blocks_tracks: bool,
+    blocks_pour: bool,
+) -> Option<Keepout> {
     if pts.len() < 3 {
         return .None
     }
@@ -451,7 +484,13 @@ pub fn Keepout.from_polygon(move pts: Vec<Point>, layer_mask: u32) -> Option<Kee
         bounds
         tris: move tris
         layer_mask
+        blocks_tracks
+        blocks_pour
     })
+}
+
+pub fn Keepout.from_polygon(move pts: Vec<Point>, layer_mask: u32) -> Option<Keepout> {
+    keepout_from_polygon_rules(move pts, layer_mask, true, true)
 }
 
 pub fn Keepout.from_rect(min_x: f64, min_y: f64, max_x: f64, max_y: f64, layer_mask: u32) -> Keepout {
@@ -468,6 +507,8 @@ pub fn Keepout.from_rect(min_x: f64, min_y: f64, max_x: f64, max_y: f64, layer_m
         bounds
         tris: move tris
         layer_mask
+        blocks_tracks: true
+        blocks_pour: true
     }
 }
 
@@ -964,38 +1005,7 @@ fn find_pad_drill(items: Vec<SExpr>) -> (f64, f64) fails { ParseError } {
     (0.0, 0.0)
 }
 
-fn parse_keepout_zone(xs: Vec<SExpr>, copper_layers: Vec<str>, mut keepouts: Vec<Keepout>) fails { ParseError } {
-    let blocks_tracks = false
-    for child in xs {
-        if child.is_tag("keepout") {
-            match child {
-                .List(ks) => {
-                    let saw_tracks = false
-                    for kc in ks {
-                        if kc.is_tag("tracks") {
-                            saw_tracks = true
-                            match kc {
-                                .List(ts) => {
-                                    let val = atom_at(ts, 1) ?? ""
-                                    if val == "not_allowed" {
-                                        blocks_tracks = true
-                                    }
-                                }
-                                .Atom(_) => {}
-                            }
-                        }
-                    }
-                    if !saw_tracks {
-                        blocks_tracks = true
-                    }
-                }
-                .Atom(_) => {}
-            }
-        }
-    }
-    if !blocks_tracks {
-        return
-    }
+fn parse_zone_layer_mask(xs: Vec<SExpr>, copper_layers: Vec<str>) -> u32 {
     let lmask: u32 = 0
     if find_child_str(xs, "layer") is .Some(lname) {
         lmask = lmask | layer_mask_for_name(copper_layers, lname)
@@ -1014,6 +1024,110 @@ fn parse_keepout_zone(xs: Vec<SExpr>, copper_layers: Vec<str>, mut keepouts: Vec
             }
         }
     }
+    lmask
+}
+
+fn zone_is_teardrop(xs: Vec<SExpr>) -> bool {
+    for child in xs {
+        if child.is_tag("attr") {
+            match child {
+                .List(ats) => {
+                    for ac in ats {
+                        if ac.is_tag("teardrop") {
+                            return true
+                        }
+                    }
+                }
+                .Atom(_) => {}
+            }
+        }
+    }
+    false
+}
+
+fn polygon_bounds(pts: Vec<Point>) -> Option<Bounds> {
+    if pts.len() < 3 {
+        return .None
+    }
+    let p0 = pts[0]
+    if !p0.x.is_finite() || !p0.y.is_finite() {
+        return .None
+    }
+    let min_x = p0.x
+    let max_x = p0.x
+    let min_y = p0.y
+    let max_y = p0.y
+    for i in 1..pts.len() {
+        let p = pts[i]
+        if !p.x.is_finite() || !p.y.is_finite() {
+            return .None
+        }
+        if p.x < min_x { min_x = p.x }
+        if p.x > max_x { max_x = p.x }
+        if p.y < min_y { min_y = p.y }
+        if p.y > max_y { max_y = p.y }
+    }
+    let bounds = Bounds { min_x, min_y, max_x, max_y }
+    if !bounds.width().is_finite() || !bounds.height().is_finite() {
+        return .None
+    }
+    .Some(bounds)
+}
+
+fn parse_keepout_zone(xs: Vec<SExpr>, copper_layers: Vec<str>, mut keepouts: Vec<Keepout>) -> bool fails { ParseError } {
+    let has_keepout = false
+    let blocks_tracks = false
+    let blocks_pour = false
+    for child in xs {
+        if child.is_tag("keepout") {
+            has_keepout = true
+            match child {
+                .List(ks) => {
+                    let saw_tracks = false
+                    let saw_pour = false
+                    for kc in ks {
+                        if kc.is_tag("tracks") {
+                            saw_tracks = true
+                            match kc {
+                                .List(ts) => {
+                                    let val = atom_at(ts, 1) ?? ""
+                                    if val == "not_allowed" {
+                                        blocks_tracks = true
+                                    }
+                                }
+                                .Atom(_) => {}
+                            }
+                        } else if kc.is_tag("copperpour") {
+                            saw_pour = true
+                            match kc {
+                                .List(ts) => {
+                                    let val = atom_at(ts, 1) ?? ""
+                                    if val == "not_allowed" {
+                                        blocks_pour = true
+                                    }
+                                }
+                                .Atom(_) => {}
+                            }
+                        }
+                    }
+                    if !saw_tracks {
+                        blocks_tracks = true
+                    }
+                    if !saw_pour {
+                        blocks_pour = blocks_tracks
+                    }
+                }
+                .Atom(_) => {}
+            }
+        }
+    }
+    if !has_keepout {
+        return false
+    }
+    if !blocks_tracks && !blocks_pour {
+        return true
+    }
+    let lmask = parse_zone_layer_mask(xs, copper_layers)
     let mask = if lmask == 0 { 1u32 } else { lmask }
     for child in xs {
         if child.is_tag("polygon") {
@@ -1021,9 +1135,140 @@ fn parse_keepout_zone(xs: Vec<SExpr>, copper_layers: Vec<str>, mut keepouts: Vec
                 .List(pitems) => {
                     let poly_pts = parse_pts_from_container(pitems, "keepout")?
                     if poly_pts.len() >= 3 {
-                        match Keepout.from_polygon(move poly_pts, mask) {
+                        match keepout_from_polygon_rules(move poly_pts, mask, blocks_tracks, blocks_pour) {
                             .Some(ko) => keepouts.push(move ko)
                             .None => fail ParseError { message: "non-finite keepout polygon bounds", pos: 0 }
+                        }
+                    }
+                }
+                .Atom(_) => {}
+            }
+        }
+    }
+    true
+}
+
+fn net_name_for_id(tbl: NetTable, net_id: u64) -> str {
+    for n in tbl.nets {
+        if n.id == net_id {
+            return n.name.clone()
+        }
+    }
+    ""
+}
+
+fn parse_copper_zone(
+    xs: Vec<SExpr>,
+    copper_layers: Vec<str>,
+    mut tbl: NetTable,
+    mut zones: Vec<CopperZone>,
+) fails { ParseError } {
+    if zone_is_teardrop(xs) {
+        return
+    }
+    let net_id = resolve_net_id(mut tbl, xs)
+    if net_id == 0 {
+        return
+    }
+    let explicit_name = find_child_str(xs, "net_name") ?? ""
+    let net_name = if explicit_name.len() > 0 { explicit_name } else { net_name_for_id(tbl, net_id) }
+
+    let lmask = parse_zone_layer_mask(xs, copper_layers)
+    if lmask == 0 {
+        return
+    }
+
+    let priority: u64 = 0
+    for child in xs {
+        if child.is_tag("priority") {
+            match child {
+                .List(ps) => priority = u64_at(ps, 1, 0)
+                .Atom(_) => {}
+            }
+        }
+    }
+
+    let clearance = 0.2
+    let pad_connect = ZonePadConnect.Thermal
+    for child in xs {
+        if child.is_tag("connect_pads") {
+            match child {
+                .List(cs) => {
+                    if cs.len() >= 2 {
+                        match atom_at(cs, 1) {
+                            .Some("yes") => pad_connect = .Solid
+                            .Some("no") => pad_connect = .None
+                            .Some("thru_hole_only") => pad_connect = .ThruHoleOnly
+                            _ => {}
+                        }
+                    }
+                    let c = find_child_f64(cs, "clearance", clearance)?
+                    if c >= 0.0 {
+                        clearance = c
+                    }
+                }
+                .Atom(_) => {}
+            }
+        }
+    }
+
+    let min_thickness = find_child_f64(xs, "min_thickness", 0.2)?
+    if min_thickness < 0.0 {
+        min_thickness = 0.2
+    }
+
+    let thermal_gap = 0.18
+    let thermal_bridge_width = 0.2
+    let remove_islands = true
+    for child in xs {
+        if child.is_tag("fill") {
+            match child {
+                .List(fs) => {
+                    let tg = find_child_f64(fs, "thermal_gap", thermal_gap)?
+                    if tg >= 0.0 { thermal_gap = tg }
+                    let tb = find_child_f64(fs, "thermal_bridge_width", thermal_bridge_width)?
+                    if tb >= 0.0 { thermal_bridge_width = tb }
+                    for fc in fs {
+                        if fc.is_tag("island_removal_mode") {
+                            match fc {
+                                .List(im) => {
+                                    let mode = u64_at(im, 1, 0)
+                                    remove_islands = mode != 1
+                                }
+                                .Atom(_) => {}
+                            }
+                        }
+                    }
+                }
+                .Atom(_) => {}
+            }
+        }
+    }
+
+    for child in xs {
+        if child.is_tag("polygon") {
+            match child {
+                .List(pitems) => {
+                    let poly_pts = parse_pts_from_container(pitems, "zone")?
+                    if poly_pts.len() >= 3 {
+                        match polygon_bounds(poly_pts) {
+                            .Some(bounds) => {
+                                zones.push(CopperZone {
+                                    net_id
+                                    net_name: net_name.clone()
+                                    layer_mask: lmask
+                                    priority
+                                    clearance
+                                    min_thickness
+                                    thermal_gap
+                                    thermal_bridge_width
+                                    pad_connect
+                                    remove_islands
+                                    pts: move poly_pts
+                                    bounds
+                                })
+                            }
+                            .None => fail ParseError { message: "non-finite copper zone polygon bounds", pos: 0 }
                         }
                     }
                 }
@@ -1102,6 +1347,7 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
         fail ParseError { message: "expected (kicad_pcb ...)", pos: 0 }
     }
     let copper_layers: Vec<str> = []
+    let power_layer_mask: u32 = 0u32
     let tbl = NetTable {
         nets: []
         name_to_id: Map.new()
@@ -1113,6 +1359,7 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
     let edge_lines: Vec<EdgeLine> = []
     let edge_circles: Vec<EdgeCircle> = []
     let keepouts: Vec<Keepout> = []
+    let zones: Vec<CopperZone> = []
     let ref_tracks: Vec<TrackSeg> = []
     let ref_vias: Vec<Via> = []
     let graphic_lines: Vec<GraphicLine> = []
@@ -1136,6 +1383,10 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
                                 let lname = atom_at(ldef, 1) ?? ""
                                 let lkind = atom_at(ldef, 2) ?? ""
                                 if lkind == "signal" || lkind == "power" || lkind == "mixed" {
+                                    let idx = copper_layers.len()
+                                    if lkind == "power" && idx < 31 {
+                                        power_layer_mask = power_layer_mask | (1u32 << idx.to_u32())
+                                    }
                                     copper_layers.push(move lname)
                                 }
                             }
@@ -1418,7 +1669,9 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
                                 }
                             } else if child.is_tag("zone") {
                                 match child {
-                                    .List(zs) => parse_keepout_zone(zs, copper_layers, mut keepouts)?
+                                    .List(zs) => {
+                                        let _ = parse_keepout_zone(zs, copper_layers, mut keepouts)?
+                                    }
                                     .Atom(_) => {}
                                 }
                             } else if child.is_tag("fp_line") {
@@ -1598,7 +1851,11 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
             }
             .Some("zone") => {
                 match item {
-                    .List(xs) => parse_keepout_zone(xs, copper_layers, mut keepouts)?
+                    .List(xs) => {
+                        if !parse_keepout_zone(xs, copper_layers, mut keepouts)? {
+                            parse_copper_zone(xs, copper_layers, mut tbl, mut zones)?
+                        }
+                    }
                     .Atom(_) => {}
                 }
             }
@@ -1735,11 +1992,13 @@ pub fn parse_kicad_pcb(name: str, src: str) -> Board fails { ParseError } {
     Board {
         name: name.clone()
         copper_layers: move copper_layers
+        power_layer_mask
         nets: move tbl.nets
         pads: move pads
         edge_lines: move edge_lines
         edge_circles: move edge_circles
         keepouts: move keepouts
+        zones: move zones
         ref_tracks: move ref_tracks
         ref_vias: move ref_vias
         graphic_lines: move graphic_lines
@@ -1967,11 +2226,13 @@ test "polygon Keepout ear-clipping triangulation and concave/circular rasterizat
     let lb = Board {
         name: "l_keepout"
         copper_layers: ["F.Cu", "B.Cu"]
+        power_layer_mask: 0u32
         nets: []
         pads: []
         edge_lines: [EdgeLine { x1: 0.0, y1: 0.0, x2: 12.0, y2: 12.0 }]
         edge_circles: []
         keepouts: [move l_ko]
+        zones: []
         ref_tracks: []
         ref_vias: []
         graphic_lines: []
