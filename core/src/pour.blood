@@ -2046,10 +2046,12 @@ test "pour honors pad > footprint > zone zone_connect, thermal_gap, thermal_brid
   )
   (footprint "FP_TGAP" (at 18 7)
     (thermal_gap 0.9)
+    (thermal_bridge_width 1.2)
     (pad "1" thru_hole rect (at 0 0) (size 1.6 1.6) (drill 0.8) (layers "*.Cu") (net "GND"))
   )
   (footprint "FID1" (at 24 7)
-    (pad "" smd circle (at 0 0) (size 1.0 1.0) (layers "F.Cu") (clearance 0.6))
+    (clearance 0.6)
+    (pad "" smd circle (at 0 0) (size 1.0 1.0) (layers "F.Cu") (clearance 0))
   )
 )
 """
@@ -2069,13 +2071,18 @@ test "pour honors pad > footprint > zone zone_connect, thermal_gap, thermal_brid
     let n2y = world_to_grid(7.0, st.origin_y, pp, prows)
     assert st.pour.static_grid[pour_cell_idx(pcols, prows, 0, n2x, n2y)] < 0
 
-    // 3. FP_TGAP pad 1 at (18, 7): footprint (thermal_gap 0.9) overrides zone 0.3; diagonal at (19.3, 8.3)
-    //    (dist from 1.6x1.6 rect = hypot(0.5, 0.5) = 0.707 < 0.9) is carved!
+    // 3. FP_TGAP pad 1 at (18, 7): footprint (thermal_gap 0.9) overrides zone 0.3, and (thermal_bridge_width 1.2)
+    //    widens spoke half-width to 0.6mm:
+    //    - Diagonal at (19.3, 8.3) (offset 1.3 > 0.6, dist = 0.707 < 0.9) is carved!
+    //    - Off-center spoke cell at (19.1, 7.5) (|cy - 7.0| = 0.5 <= 0.6, would be carved under default 0.2mm bridge) stays filled!
     let tgx = world_to_grid(19.3, st.origin_x, pp, pcols)
     let tgy = world_to_grid(8.3, st.origin_y, pp, prows)
     assert st.pour.static_grid[pour_cell_idx(pcols, prows, 0, tgx, tgy)] < 0
+    let tbx = world_to_grid(19.1, st.origin_x, pp, pcols)
+    let tby = world_to_grid(7.5, st.origin_y, pp, prows)
+    assert st.pour.static_grid[pour_cell_idx(pcols, prows, 0, tbx, tby)] >= 0
 
-    // 4. FID1 at (24, 7): radius 0.5 + clearance 0.6 = 1.1; cell at (25.0, 7.0) (dist 0.5 < 0.6) must be carved!
+    // 4. FID1 at (24, 7): pad (clearance 0) inherits footprint (clearance 0.6); cell at (25.0, 7.0) (dist 0.5 < 0.6) is carved!
     let fx = world_to_grid(25.0, st.origin_x, pp, pcols)
     let fy = world_to_grid(7.0, st.origin_y, pp, prows)
     assert st.pour.static_grid[pour_cell_idx(pcols, prows, 0, fx, fy)] < 0

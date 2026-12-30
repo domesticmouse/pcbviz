@@ -1054,10 +1054,21 @@ fn init_router_with_max_cells(b: Board, algo: Algo, max_cells: u64) -> RouterSta
             })
             let hw = p.w * 0.5
             let hh = p.h * 0.5
-            let bx0 = world_to_grid(p.x - hw, origin_x, pad_grid_cell, pad_grid_cols)
-            let bx1 = world_to_grid(p.x + hw, origin_x, pad_grid_cell, pad_grid_cols)
-            let by0 = world_to_grid(p.y - hh, origin_y, pad_grid_cell, pad_grid_rows)
-            let by1 = world_to_grid(p.y + hh, origin_y, pad_grid_cell, pad_grid_rows)
+            let bmin_x = p.x - hw
+            let bmax_x = p.x + hw
+            let bmin_y = p.y - hh
+            let bmax_y = p.y + hh
+            if pad_has_drill(p) {
+                let cb = capsule_bounds(pad_drill_capsule(p))
+                if cb.min_x < bmin_x { bmin_x = cb.min_x }
+                if cb.max_x > bmax_x { bmax_x = cb.max_x }
+                if cb.min_y < bmin_y { bmin_y = cb.min_y }
+                if cb.max_y > bmax_y { bmax_y = cb.max_y }
+            }
+            let bx0 = world_to_grid(bmin_x, origin_x, pad_grid_cell, pad_grid_cols)
+            let bx1 = world_to_grid(bmax_x, origin_x, pad_grid_cell, pad_grid_cols)
+            let by0 = world_to_grid(bmin_y, origin_y, pad_grid_cell, pad_grid_rows)
+            let by1 = world_to_grid(bmax_y, origin_y, pad_grid_cell, pad_grid_rows)
             for by in by0..=by1 {
                 for bx in bx0..=bx1 {
                     pad_buckets[by * pad_grid_cols + bx].push(pid)
@@ -2228,8 +2239,14 @@ priv fn step_violates_wide_copper(st: RouterState, layer: u64, x1: u64, y1: u64,
     // On diagonal steps, midpoint passes closer to nearby foreign tracks & vias than endpoints
     if x1 != x2 && y1 != y2 {
         let max_c = if a_clr > st.max_net_clr { a_clr } else { st.max_net_clr }
-        let max_d = a_tr + (if st.max_track_r > st.max_via_r { st.max_track_r } else { st.max_via_r }) + max_c + 0.002
-        let check_vias = a_tr + st.max_via_r + max_c + 0.002 > st.pitch * 1.41421356
+        let max_v_hole = if st.min_hole_clearance > 0.0 {
+            a_tr + st.max_via_drill * 0.5 + st.min_hole_clearance + 0.002
+        } else {
+            0.0
+        }
+        let max_v_req = geom_max(a_tr + st.max_via_r + max_c + 0.002, max_v_hole)
+        let max_d = geom_max(a_tr + st.max_track_r + max_c + 0.002, max_v_req)
+        let check_vias = max_v_req > st.pitch * 1.41421356
         let rad = std.f64.floor(max_d / st.pitch).to_u64()
         if rad >= 1 {
             let min_x = if x1 < x2 { x1 } else { x2 }
@@ -2256,11 +2273,9 @@ priv fn step_violates_wide_copper(st: RouterState, layer: u64, x1: u64, y1: u64,
                         }
                     }
                     if check_vias {
-                        let (_, is_fv, f_vr, _, f_vc) = foreign_via_info(st, nx, ny, st.active_net_id)
+                        let (_, is_fv, f_vr, f_vd, f_vc) = foreign_via_info(st, nx, ny, st.active_net_id)
                         if is_fv {
-                            let clr = if a_clr > f_vc { a_clr } else { f_vc }
-                            let eff_clr = if st.min_clearance > clr { st.min_clearance } else { clr }
-                            let req = a_tr + f_vr + eff_clr + 0.002
+                            let req = via_track_req(st, f_vr, f_vd, f_vc, a_tr, a_clr)
                             if dist_pt_to_seg(st.cell_world_x(nx), fwy, wx1, wy1, wx2, wy2) < req {
                                 return true
                             }
@@ -2273,6 +2288,12 @@ priv fn step_violates_wide_copper(st: RouterState, layer: u64, x1: u64, y1: u64,
     false
 }
 
+priv fn via_track_req(st: RouterState, vr: f64, vd: f64, v_clr: f64, tr: f64, t_clr: f64) -> f64 {
+    let cu_req = vr + tr + eff_pairwise_clearance(st, v_clr, t_clr) + 0.002
+    let hole_req = if st.min_hole_clearance > 0.0 { vd * 0.5 + tr + st.min_hole_clearance + 0.002 } else { 0.0 }
+    geom_max(cu_req, hole_req)
+}
+
 priv fn via_violates_wide_copper(st: RouterState, x: u64, y: u64, net_id: u64) -> bool {
     let nc = st.net_class(net_id)
     let vr = nc.via_diameter * 0.5
@@ -2282,10 +2303,15 @@ priv fn via_violates_wide_copper(st: RouterState, x: u64, y: u64, net_id: u64) -
     let wx = st.cell_world_x(x)
     let wy = st.cell_world_y(y)
 
-    // 1. Via vs Via (copper clearance for foreign vias + min_hole_to_hole for all distinct vias)
+    // 1. Via vs Via (copper clearance + min_hole_clearance for foreign vias, min_hole_to_hole for all distinct vias)
     let max_vv_cu = vr + st.max_via_r + max_c + 0.002
+    let max_vv_hclr = if st.min_hole_clearance > 0.0 {
+        geom_max(vd * 0.5 + st.max_via_r, st.max_via_drill * 0.5 + vr) + st.min_hole_clearance + 0.002
+    } else {
+        0.0
+    }
     let max_vv_hole = if st.min_hole_to_hole > 0.0 { 0.5 * (vd + st.max_via_drill) + st.min_hole_to_hole + 0.002 } else { 0.0 }
-    let max_vv = if max_vv_cu > max_vv_hole { max_vv_cu } else { max_vv_hole }
+    let max_vv = geom_max(geom_max(max_vv_cu, max_vv_hclr), max_vv_hole)
     let rad_vv = std.f64.floor(max_vv / st.pitch).to_u64()
     if rad_vv >= 1 {
         let x0 = if x > rad_vv { x - rad_vv } else { 0 }
@@ -2342,9 +2368,7 @@ priv fn via_violates_wide_copper(st: RouterState, x: u64, y: u64, net_id: u64) -
                     let nidx = cell_idx(st.cols, st.rows, l, nx, ny)
                     let (is_f, f_tr, f_clr) = foreign_track_info(st, nidx, net_id)
                     if is_f {
-                        let cu_req = vr + f_tr + eff_pairwise_clearance(st, a_clr, f_clr) + 0.002
-                        let hole_req = if st.min_hole_clearance > 0.0 { vd * 0.5 + f_tr + st.min_hole_clearance + 0.002 } else { 0.0 }
-                        let req = geom_max(cu_req, hole_req)
+                        let req = via_track_req(st, vr, vd, a_clr, f_tr, f_clr)
                         let dx = (nx.to_i64() - x.to_i64()).to_f64() * st.pitch
                         if dx * dx + dy * dy < req * req {
                             return true
@@ -2363,18 +2387,14 @@ priv fn via_violates_wide_copper(st: RouterState, x: u64, y: u64, net_id: u64) -
                         let px1 = px0 + st.pitch
                         let (f1, tr1, c1) = foreign_diag_info(st, l, mx, my, true, net_id)
                         if f1 {
-                            let cu_req = vr + tr1 + eff_pairwise_clearance(st, a_clr, c1) + 0.002
-                            let hole_req = if st.min_hole_clearance > 0.0 { vd * 0.5 + tr1 + st.min_hole_clearance + 0.002 } else { 0.0 }
-                            let req = geom_max(cu_req, hole_req)
+                            let req = via_track_req(st, vr, vd, a_clr, tr1, c1)
                             if dist_pt_to_seg(wx, wy, px0, py0, px1, py1) < req {
                                 return true
                             }
                         }
                         let (f2, tr2, c2) = foreign_diag_info(st, l, mx, my, false, net_id)
                         if f2 {
-                            let cu_req = vr + tr2 + eff_pairwise_clearance(st, a_clr, c2) + 0.002
-                            let hole_req = if st.min_hole_clearance > 0.0 { vd * 0.5 + tr2 + st.min_hole_clearance + 0.002 } else { 0.0 }
-                            let req = geom_max(cu_req, hole_req)
+                            let req = via_track_req(st, vr, vd, a_clr, tr2, c2)
                             if dist_pt_to_seg(wx, wy, px0, py1, px1, py0) < req {
                                 return true
                             }

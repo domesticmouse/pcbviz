@@ -77,26 +77,23 @@ pub struct NpthHole {
     pub clearance_override: Option<f64>
 }
 
-pub fn Pad.drill_center(p: Pad) -> (f64, f64) {
-    if p.drill_offset_x == 0.0 && p.drill_offset_y == 0.0 {
-        return (p.x, p.y)
+priv fn rotated_drill_center(x: f64, y: f64, ox: f64, oy: f64, rot_deg: f64) -> (f64, f64) {
+    if ox == 0.0 && oy == 0.0 {
+        return (x, y)
     }
-    let (cos_r, sin_r) = cos_sin_deg(-p.rot_deg)
+    let (cos_r, sin_r) = cos_sin_deg(-rot_deg)
     (
-        p.x + p.drill_offset_x * cos_r - p.drill_offset_y * sin_r,
-        p.y + p.drill_offset_x * sin_r + p.drill_offset_y * cos_r,
+        x + ox * cos_r - oy * sin_r,
+        y + ox * sin_r + oy * cos_r,
     )
 }
 
+pub fn Pad.drill_center(p: Pad) -> (f64, f64) {
+    rotated_drill_center(p.x, p.y, p.drill_offset_x, p.drill_offset_y, p.rot_deg)
+}
+
 pub fn NpthHole.drill_center(h: NpthHole) -> (f64, f64) {
-    if h.drill_offset_x == 0.0 && h.drill_offset_y == 0.0 {
-        return (h.x, h.y)
-    }
-    let (cos_r, sin_r) = cos_sin_deg(-h.rot_deg)
-    (
-        h.x + h.drill_offset_x * cos_r - h.drill_offset_y * sin_r,
-        h.y + h.drill_offset_x * sin_r + h.drill_offset_y * cos_r,
-    )
+    rotated_drill_center(h.x, h.y, h.drill_offset_x, h.drill_offset_y, h.rot_deg)
 }
 
 pub fn npth_is_finite(h: NpthHole) -> bool {
@@ -1200,23 +1197,6 @@ priv fn find_optional_positive_f64(items: Vec<SExpr>, tag: str) -> Option<f64> f
     .None
 }
 
-priv fn find_optional_nonneg_f64(items: Vec<SExpr>, tag: str) -> Option<f64> fails { ParseError } {
-    for child in items {
-        if child.is_tag(tag) {
-            if child is .List(sub) {
-                if atom_at(sub, 1) is .Some(_) {
-                    let v = f64_at(sub, 1, -1.0, tag)?
-                    if v >= 0.0 {
-                        return .Some(v)
-                    }
-                    return .None
-                }
-            }
-        }
-    }
-    .None
-}
-
 fn parse_zone_layer_mask(xs: Vec<SExpr>, copper_layers: Vec<str>) -> u32 {
     let lmask: u32 = 0
     if find_child_str(xs, "layer") is .Some(lname) {
@@ -2149,7 +2129,7 @@ pub fn parse_kicad_pcb_with_pro(name: str, src: str, pro_src: Option<str>) -> Bo
                         let fp_zone_connect = find_optional_zone_connect(xs)
                         let fp_thermal_gap = find_optional_positive_f64(xs, "thermal_gap")?
                         let fp_thermal_bridge_width = find_optional_positive_f64(xs, "thermal_bridge_width")?
-                        let fp_clearance = find_optional_nonneg_f64(xs, "clearance")?
+                        let fp_clearance = find_optional_positive_f64(xs, "clearance")?
                         for child in xs {
                             if child.is_tag("property") {
                                 match child {
@@ -2178,7 +2158,7 @@ pub fn parse_kicad_pcb_with_pro(name: str, src: str, pro_src: Option<str>) -> Bo
                                         let (raw_dw, raw_dh, dox, doy) = find_pad_drill(ps)?
                                         let wx = check_finite(fx + lx * cos_r - ly * sin_r, "pad.x")?
                                         let wy = check_finite(fy + lx * sin_r + ly * cos_r, "pad.y")?
-                                        let pad_clearance = find_optional_nonneg_f64(ps, "clearance")?
+                                        let pad_clearance = find_optional_positive_f64(ps, "clearance")?
                                         let eff_clearance = if pad_clearance.is_some() { pad_clearance } else { fp_clearance }
                                         if ptype == "np_thru_hole" {
                                             let dw = if raw_dw > 0.0 { raw_dw } else { raw_w }
@@ -2656,11 +2636,12 @@ pub fn parse_kicad_pcb_with_pro(name: str, src: str, pro_src: Option<str>) -> Bo
             }
         }
         for h in npth_holes {
+            let (hcx, hcy) = h.drill_center()
             let hr = (if h.drill_w > h.drill_h { h.drill_w } else { h.drill_h }) * 0.5 + 2.0
-            let hmin_x = check_finite(h.x - hr, "npth_bounds.min_x")?
-            let hmax_x = check_finite(h.x + hr, "npth_bounds.max_x")?
-            let hmin_y = check_finite(h.y - hr, "npth_bounds.min_y")?
-            let hmax_y = check_finite(h.y + hr, "npth_bounds.max_y")?
+            let hmin_x = check_finite(hcx - hr, "npth_bounds.min_x")?
+            let hmax_x = check_finite(hcx + hr, "npth_bounds.max_x")?
+            let hmin_y = check_finite(hcy - hr, "npth_bounds.min_y")?
+            let hmax_y = check_finite(hcy + hr, "npth_bounds.max_y")?
             if !has_bounds {
                 min_x = hmin_x
                 max_x = hmax_x
