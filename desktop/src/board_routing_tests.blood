@@ -100,7 +100,7 @@ test "route board envelope_follower" {
 
 test "route board kick_drum" {
     provide { std.sys.Host } {
-        route_and_verify("kick_drum", true)?
+        route_and_verify("kick_drum", false)?
     }
 }
 
