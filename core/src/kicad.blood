@@ -79,6 +79,7 @@ pub struct BoardLoop {
     pub bounds: Bounds
     pub tris: Vec<Tri2D>
     pub circle: Option<EdgeCircle>
+    pub depth: u64
 }
 
 @derive(Show)
@@ -1517,6 +1518,7 @@ priv fn make_board_loop(move pts: Vec<Point>, circle: Option<EdgeCircle>) -> Opt
         bounds
         tris: move tris
         circle
+        depth: 0
     })
 }
 
@@ -1574,6 +1576,50 @@ priv fn reverse_points(mut pts: Vec<Point>) {
     }
 }
 
+priv fn find_nearest_open_chain(
+    open_chains: Vec<Vec<Point>>,
+    used: Vec<u8>,
+    anchor: Point,
+) -> (u64, bool) {
+    let n = open_chains.len()
+    let best_j: u64 = n
+    let best_d: f64 = EDGE_CHAIN_TOL_MM + 1.0
+    let best_rev = false
+    for j in 0..n {
+        if used[j] != 0 { continue }
+        let ch = open_chains[j]
+        if ch.len() < 2 { continue }
+        let d_fwd = pt_dist(anchor, ch[0])
+        if d_fwd <= EDGE_CHAIN_TOL_MM && d_fwd < best_d {
+            best_d = d_fwd
+            best_j = j
+            best_rev = false
+        }
+        let d_rev = pt_dist(anchor, ch[ch.len() - 1])
+        if d_rev <= EDGE_CHAIN_TOL_MM && d_rev < best_d {
+            best_d = d_rev
+            best_j = j
+            best_rev = true
+        }
+    }
+    (best_j, best_rev)
+}
+
+priv fn append_open_chain(mut cur: Vec<Point>, ch: Vec<Point>, rev: bool) {
+    let clen = ch.len()
+    if !rev {
+        for k in 1..clen {
+            cur.push(ch[k])
+        }
+    } else {
+        let k = clen - 1
+        while k > 0 {
+            k -= 1
+            cur.push(ch[k])
+        }
+    }
+}
+
 priv fn chain_open_edge_primitives(open_chains: Vec<Vec<Point>>, mut loops: Vec<BoardLoop>) -> bool {
     let n = open_chains.len()
     let used = Vec.filled<u8>(n, 0)
@@ -1601,86 +1647,18 @@ priv fn chain_open_edge_primitives(open_chains: Vec<Vec<Point>>, mut loops: Vec<
                 }
             }
 
-            // Try to extend from tail cur[last]
-            let tail = cur[cur.len() - 1]
-            let best_j: u64 = n
-            let best_d: f64 = EDGE_CHAIN_TOL_MM + 1.0
-            let best_rev = false
-            for j in 0..n {
-                if used[j] != 0 { continue }
-                let ch = open_chains[j]
-                if ch.len() < 2 { continue }
-                let d_fwd = pt_dist(tail, ch[0])
-                if d_fwd <= EDGE_CHAIN_TOL_MM && d_fwd < best_d {
-                    best_d = d_fwd
-                    best_j = j
-                    best_rev = false
-                }
-                let d_rev = pt_dist(tail, ch[ch.len() - 1])
-                if d_rev <= EDGE_CHAIN_TOL_MM && d_rev < best_d {
-                    best_d = d_rev
-                    best_j = j
-                    best_rev = true
-                }
-            }
-
-            if best_j < n {
-                used[best_j] = 1
-                let ch = open_chains[best_j]
-                let clen = ch.len()
-                if !best_rev {
-                    for k in 1..clen {
-                        cur.push(ch[k])
-                    }
-                } else {
-                    let k = clen - 1
-                    while k > 0 {
-                        k -= 1
-                        cur.push(ch[k])
-                    }
-                }
+            let (tail_j, tail_rev) = find_nearest_open_chain(open_chains, used, cur[cur.len() - 1])
+            if tail_j < n {
+                used[tail_j] = 1
+                append_open_chain(mut cur, open_chains[tail_j], tail_rev)
                 continue
             }
 
-            // Try to extend from head cur[0] by reversing cur
-            let head = cur[0]
-            let head_j: u64 = n
-            let head_d: f64 = EDGE_CHAIN_TOL_MM + 1.0
-            let head_rev = false
-            for j in 0..n {
-                if used[j] != 0 { continue }
-                let ch = open_chains[j]
-                if ch.len() < 2 { continue }
-                let d_fwd = pt_dist(head, ch[0])
-                if d_fwd <= EDGE_CHAIN_TOL_MM && d_fwd < head_d {
-                    head_d = d_fwd
-                    head_j = j
-                    head_rev = false
-                }
-                let d_rev = pt_dist(head, ch[ch.len() - 1])
-                if d_rev <= EDGE_CHAIN_TOL_MM && d_rev < head_d {
-                    head_d = d_rev
-                    head_j = j
-                    head_rev = true
-                }
-            }
-
+            let (head_j, head_rev) = find_nearest_open_chain(open_chains, used, cur[0])
             if head_j < n {
                 reverse_points(mut cur)
                 used[head_j] = 1
-                let ch = open_chains[head_j]
-                let clen = ch.len()
-                if !head_rev {
-                    for k in 1..clen {
-                        cur.push(ch[k])
-                    }
-                } else {
-                    let k = clen - 1
-                    while k > 0 {
-                        k -= 1
-                        cur.push(ch[k])
-                    }
-                }
+                append_open_chain(mut cur, open_chains[head_j], head_rev)
                 continue
             }
 
@@ -1732,6 +1710,7 @@ priv fn classify_edge_loops(move all_loops: Vec<BoardLoop>) -> (Vec<BoardLoop>, 
             bounds: all_loops[i].bounds
             tris: all_loops[i].tris.clone()
             circle: all_loops[i].circle
+            depth: depths[i]
         }
         if (depths[i] % 2) == 0 {
             outlines.push(move lp)
@@ -1748,16 +1727,13 @@ priv fn pad_is_edge_exempt(ptype: str, ps: Vec<SExpr>) -> bool {
     }
     for child in ps {
         if child.is_tag("property") {
-            match child {
-                .List(sub) => {
-                    let v = atom_at(sub, 1) ?? ""
-                    if v == "pad_prop_castellated" || v == "pad_prop_edge_connect"
-                        || v == "castellated" || v == "edge_connect"
-                    {
-                        return true
-                    }
+            if child is .List(sub) {
+                let v = atom_at(sub, 1) ?? ""
+                if v == "pad_prop_castellated" || v == "pad_prop_edge_connect"
+                    || v == "castellated" || v == "edge_connect"
+                {
+                    return true
                 }
-                .Atom(_) => {}
             }
         }
     }

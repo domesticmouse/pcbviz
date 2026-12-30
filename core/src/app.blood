@@ -822,18 +822,34 @@ pub fn build_board_tris(s: AppState, cw: f32, ch: f32) -> Vec<ui.engine.TriInst>
     let flip_x = s.layers.flip_x
     let active_cu_mask = s.layers.copper_mask & s.board.all_copper_mask()
 
-    // Board substrate backdrop (triangulated Board Outlines with Board Cutouts painted in canvas bg on top;
-    // falls back to Board.bounds AABB only when no closed outer outline loop exists)
+    // Board substrate backdrop (triangulated Board Outlines & Board Cutouts painted in ascending nesting depth
+    // so depth >= 2 islands inside cutouts render properly; falls back to Board.bounds AABB if unclosed)
     let substrate_col = ui.Color.srgb(24, 34, 30, 1.0)
     if s.board.outlines.len() > 0 {
+        let max_depth: u64 = 0
         for ol in s.board.outlines {
-            for tri in ol.tris {
-                push_world_tri(mut out, tri.ax, tri.ay, tri.bx, tri.by, tri.cx, tri.cy, ox, oy, cx_world, scale, flip_x, substrate_col)
-            }
+            if ol.depth > max_depth { max_depth = ol.depth }
         }
         for cut in s.board.cutouts {
-            for tri in cut.tris {
-                push_world_tri(mut out, tri.ax, tri.ay, tri.bx, tri.by, tri.cx, tri.cy, ox, oy, cx_world, scale, flip_x, bg)
+            if cut.depth > max_depth { max_depth = cut.depth }
+        }
+        for d in 0..=max_depth {
+            if (d % 2) == 0 {
+                for ol in s.board.outlines {
+                    if ol.depth == d {
+                        for tri in ol.tris {
+                            push_world_tri(mut out, tri.ax, tri.ay, tri.bx, tri.by, tri.cx, tri.cy, ox, oy, cx_world, scale, flip_x, substrate_col)
+                        }
+                    }
+                }
+            } else {
+                for cut in s.board.cutouts {
+                    if cut.depth == d {
+                        for tri in cut.tris {
+                            push_world_tri(mut out, tri.ax, tri.ay, tri.bx, tri.by, tri.cx, tri.cy, ox, oy, cx_world, scale, flip_x, bg)
+                        }
+                    }
+                }
             }
         }
     } else {

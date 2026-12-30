@@ -171,9 +171,9 @@ pub struct RouterState {
     pub min_clearance: f64
     pub min_hole_to_hole: f64
     pub edge_clearance: f64
-    pub router_edge_lines: Vec<EdgeLine>
-    pub router_edge_circles: Vec<EdgeCircle>
-    pub router_keepouts: Vec<RouterKeepout>
+    pub edge_lines: Vec<EdgeLine>
+    pub edge_circles: Vec<EdgeCircle>
+    pub keepouts: Vec<RouterKeepout>
     pub max_track_r: f64
     pub max_via_r: f64
     pub max_via_drill: f64
@@ -995,9 +995,9 @@ fn init_router_with_max_cells(b: Board, algo: Algo, max_cells: u64) -> RouterSta
         min_clearance: b.rules.min_clearance
         min_hole_to_hole: b.rules.min_hole_to_hole
         edge_clearance
-        router_edge_lines: move router_edge_lines
-        router_edge_circles: move router_edge_circles
-        router_keepouts: move router_keepouts
+        edge_lines: move router_edge_lines
+        edge_circles: move router_edge_circles
+        keepouts: move router_keepouts
         max_track_r
         max_via_r
         max_via_drill
@@ -1335,22 +1335,7 @@ fn begin_queue_item(mut st: RouterState, qpos: u64) {
                 let wy = st.cell_world_y(gy)
                 for gx in x0..=x1 {
                     let wx = st.cell_world_x(gx)
-                    let pad_tmp = Pad {
-                        fp_ref: ""
-                        number: ""
-                        x: p.x
-                        y: p.y
-                        w: p.w
-                        h: p.h
-                        shape: p.shape
-                        drill_w: 0.0
-                        drill_h: 0.0
-                        net_id: p.net_id
-                        is_thru: p.is_thru
-                        layer_mask: p.layer_mask
-                        edge_exempt: false
-                    }
-                    if dist_pt_to_pad(wx, wy, pad_tmp) > 1e-6 { continue }
+                    if dist_pt_to_pad(wx, wy, p.to_pad()) > 1e-6 { continue }
                     for l in 0..st.layers {
                         if !mask_has_layer(c.src_mask, l) { continue }
                         let sidx = cell_idx(st.cols, st.rows, l, gx, gy)
@@ -1784,24 +1769,6 @@ fn cell_near_foreign_diag(st: RouterState, layer: u64, x: u64, y: u64) -> bool {
     false
 }
 
-priv fn pour_pad_as_pad(p: PourPad) -> Pad {
-    Pad {
-        fp_ref: ""
-        number: ""
-        x: p.x
-        y: p.y
-        w: p.w
-        h: p.h
-        shape: p.shape
-        drill_w: 0.0
-        drill_h: 0.0
-        net_id: p.net_id
-        is_thru: p.is_thru
-        layer_mask: p.layer_mask
-        edge_exempt: false
-    }
-}
-
 priv fn eff_pairwise_clearance(st: RouterState, c1: f64, c2: f64) -> f64 {
     let clr = if c1 > c2 { c1 } else { c2 }
     if st.min_clearance > clr { st.min_clearance } else { clr }
@@ -1877,7 +1844,7 @@ priv fn point_violates_foreign_pads(st: RouterState, wx: f64, wy: f64, layer_mas
                 if (p.layer_mask & layer_mask) == 0u32 { continue }
                 let eff_clr = eff_pairwise_clearance(st, net_clr, st.net_class(p.net_id).clearance)
                 let req = copper_r + eff_clr + 0.002
-                if dist_pt_to_pad(wx, wy, pour_pad_as_pad(p)) < req {
+                if dist_pt_to_pad(wx, wy, p.to_pad()) < req {
                     return true
                 }
             }
@@ -1907,7 +1874,7 @@ priv fn seg_violates_foreign_pads(st: RouterState, wx1: f64, wy1: f64, wx2: f64,
                 if (p.layer_mask & layer_mask) == 0u32 { continue }
                 let eff_clr = eff_pairwise_clearance(st, net_clr, st.net_class(p.net_id).clearance)
                 let req = copper_r + eff_clr + 0.002
-                if dist_seg_to_pad(wx1, wy1, wx2, wy2, pour_pad_as_pad(p)) < req {
+                if dist_seg_to_pad(wx1, wy1, wx2, wy2, p.to_pad()) < req {
                     return true
                 }
             }
@@ -2192,9 +2159,9 @@ priv fn via_violates_wide_copper(st: RouterState, x: u64, y: u64, net_id: u64) -
     false
 }
 
-priv fn point_violates_edge_or_keepout(st: RouterState, layer: u64, wx: f64, wy: f64, copper_r: f64, is_via: bool) -> bool {
+priv fn point_violates_edge(st: RouterState, wx: f64, wy: f64, copper_r: f64) -> bool {
     let req_edge = copper_r + st.edge_clearance + 0.002
-    for e in st.router_edge_lines {
+    for e in st.edge_lines {
         let emin_x = if e.x1 < e.x2 { e.x1 } else { e.x2 }
         let emax_x = if e.x1 > e.x2 { e.x1 } else { e.x2 }
         if wx < emin_x - req_edge || wx > emax_x + req_edge { continue }
@@ -2205,7 +2172,7 @@ priv fn point_violates_edge_or_keepout(st: RouterState, layer: u64, wx: f64, wy:
             return true
         }
     }
-    for c in st.router_edge_circles {
+    for c in st.edge_circles {
         let margin = c.r + req_edge
         if wx < c.cx - margin || wx > c.cx + margin || wy < c.cy - margin || wy > c.cy + margin {
             continue
@@ -2214,14 +2181,30 @@ priv fn point_violates_edge_or_keepout(st: RouterState, layer: u64, wx: f64, wy:
             return true
         }
     }
-    let req_ko = copper_r + 0.002
+    false
+}
+
+priv fn point_violates_track_keepout(st: RouterState, layer: u64, wx: f64, wy: f64, track_r: f64) -> bool {
+    let req_ko = track_r + 0.002
     let lbit = 1u32 << layer.to_u32()
-    for ko in st.router_keepouts {
-        if is_via {
-            if !ko.blocks_vias { continue }
-        } else {
-            if !ko.blocks_tracks || (ko.layer_mask & lbit) == 0u32 { continue }
+    for ko in st.keepouts {
+        if !ko.blocks_tracks || (ko.layer_mask & lbit) == 0u32 { continue }
+        if wx < ko.bounds.min_x - req_ko || wx > ko.bounds.max_x + req_ko
+            || wy < ko.bounds.min_y - req_ko || wy > ko.bounds.max_y + req_ko
+        {
+            continue
         }
+        if dist_pt_to_polygon(wx, wy, ko.pts) < req_ko {
+            return true
+        }
+    }
+    false
+}
+
+priv fn point_violates_via_keepout(st: RouterState, wx: f64, wy: f64, via_r: f64) -> bool {
+    let req_ko = via_r + 0.002
+    for ko in st.keepouts {
+        if !ko.blocks_vias { continue }
         if wx < ko.bounds.min_x - req_ko || wx > ko.bounds.max_x + req_ko
             || wy < ko.bounds.min_y - req_ko || wy > ko.bounds.max_y + req_ko
         {
@@ -2240,7 +2223,7 @@ priv fn seg_violates_edge_or_keepout(st: RouterState, layer: u64, wx1: f64, wy1:
     let min_y = if wy1 < wy2 { wy1 } else { wy2 }
     let max_y = if wy1 > wy2 { wy1 } else { wy2 }
     let req_edge = track_r + st.edge_clearance + 0.002
-    for e in st.router_edge_lines {
+    for e in st.edge_lines {
         let emin_x = if e.x1 < e.x2 { e.x1 } else { e.x2 }
         let emax_x = if e.x1 > e.x2 { e.x1 } else { e.x2 }
         if max_x < emin_x - req_edge || min_x > emax_x + req_edge { continue }
@@ -2251,7 +2234,7 @@ priv fn seg_violates_edge_or_keepout(st: RouterState, layer: u64, wx1: f64, wy1:
             return true
         }
     }
-    for c in st.router_edge_circles {
+    for c in st.edge_circles {
         let margin = c.r + req_edge
         if max_x < c.cx - margin || min_x > c.cx + margin || max_y < c.cy - margin || min_y > c.cy + margin {
             continue
@@ -2262,7 +2245,7 @@ priv fn seg_violates_edge_or_keepout(st: RouterState, layer: u64, wx1: f64, wy1:
     }
     let req_ko = track_r + 0.002
     let lbit = 1u32 << layer.to_u32()
-    for ko in st.router_keepouts {
+    for ko in st.keepouts {
         if !ko.blocks_tracks || (ko.layer_mask & lbit) == 0u32 { continue }
         if max_x < ko.bounds.min_x - req_ko || min_x > ko.bounds.max_x + req_ko
             || max_y < ko.bounds.min_y - req_ko || min_y > ko.bounds.max_y + req_ko
@@ -2316,7 +2299,9 @@ fn cell_passable(st: RouterState, idx: u64) -> bool {
     if st.active_track_r > st.default_nc.track_width * 0.5 + 1e-6 {
         let wx = st.cell_world_x(c.x)
         let wy = st.cell_world_y(c.y)
-        if point_violates_edge_or_keepout(st, c.layer, wx, wy, st.active_track_r, false) {
+        if point_violates_edge(st, wx, wy, st.active_track_r)
+            || point_violates_track_keepout(st, c.layer, wx, wy, st.active_track_r)
+        {
             return false
         }
     }
@@ -2356,7 +2341,6 @@ pub fn can_place_via_for_net(st: RouterState, x: u64, y: u64, net_id: u64) -> bo
     }
     for l in 0..st.layers {
         let vidx = cell_idx(st.cols, st.rows, l, x, y)
-        if st.blocked[vidx] != 0 { return false }
         let pn = st.pad_net[vidx]
         if pn != 0 && pn != net_id { return false }
         let occ = st.occupancy[vidx]
@@ -2402,7 +2386,9 @@ pub fn can_place_via_for_net(st: RouterState, x: u64, y: u64, net_id: u64) -> bo
     }
     let vr = st.net_class(net_id).via_diameter * 0.5
     if vr > st.default_nc.via_diameter * 0.5 + 1e-6 {
-        if point_violates_edge_or_keepout(st, 0, st.cell_world_x(x), st.cell_world_y(y), vr, true) {
+        let wx = st.cell_world_x(x)
+        let wy = st.cell_world_y(y)
+        if point_violates_edge(st, wx, wy, vr) || point_violates_via_keepout(st, wx, wy, vr) {
             return false
         }
     }
@@ -2418,10 +2404,9 @@ fn can_place_via(st: RouterState, x: u64, y: u64) -> bool {
     if vpn != 0 && vpn != st.active_net_id {
         return false
     }
-    // Through-via barrel must clear static obstacles and foreign pads on every layer
+    // Through-via barrel must clear foreign pads on every layer (outline/cutout/edge/via-keepout checked via via_blocked)
     for l in 0..st.layers {
         let vidx = cell_idx(st.cols, st.rows, l, x, y)
-        if st.blocked[vidx] != 0 { return false }
         let pn = st.pad_net[vidx]
         if pn != 0 && pn != st.active_net_id { return false }
         if st.algo != .PathFinder && foreign_occ(st, vidx) > 0 { return false }
@@ -2451,7 +2436,11 @@ fn can_place_via(st: RouterState, x: u64, y: u64) -> bool {
         return false
     }
     if st.active_via_r > st.default_nc.via_diameter * 0.5 + 1e-6 {
-        if point_violates_edge_or_keepout(st, 0, st.cell_world_x(x), st.cell_world_y(y), st.active_via_r, true) {
+        let wx = st.cell_world_x(x)
+        let wy = st.cell_world_y(y)
+        if point_violates_edge(st, wx, wy, st.active_via_r)
+            || point_violates_via_keepout(st, wx, wy, st.active_via_r)
+        {
             return false
         }
     }
@@ -3321,4 +3310,36 @@ test "unclosed Edge.Cuts falls back to Board.bounds AABB while enforcing min_cop
     run_to_end(mut st)
     assert st.phase == .Done
     assert audit_routed_board_full(b, st) is .None
+}
+
+test "depth-2 island parity and track-only keepout allowing through-vias" {
+    let pcb = """
+(kicad_pcb
+  (version 20260101)
+  (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (31 "B.Cu" signal))
+  (gr_rect (start 0 0) (end 30 30) (layer "Edge.Cuts"))
+  (gr_rect (start 4 4) (end 26 26) (layer "Edge.Cuts"))
+  (gr_rect (start 10 10) (end 20 20) (layer "Edge.Cuts"))
+  (zone (layer "F.Cu")
+    (keepout (tracks not_allowed) (vias allowed) (copperpour allowed))
+    (polygon (pts (xy 13 13) (xy 17 13) (xy 17 17) (xy 13 17)))
+  )
+)
+"""
+    let b = parse_kicad_pcb("depth2_and_track_only_ko", pcb)?
+    assert b.outlines.len() == 2
+    assert b.cutouts.len() == 1
+    // (2, 2) in depth-0 outline -> inside; (7, 7) in depth-1 cutout -> outside; (15, 15) in depth-2 island -> inside
+    assert point_inside_board(b, 2.0, 2.0)
+    assert !point_inside_board(b, 7.0, 7.0)
+    assert point_inside_board(b, 15.0, 15.0)
+
+    let st = init_router(b, .PathFinder)
+    let gx = world_to_grid(15.0, st.origin_x, st.pitch, st.cols)
+    let gy = world_to_grid(15.0, st.origin_y, st.pitch, st.rows)
+    // Track-only keepout on F.Cu blocks F.Cu tracks, leaves In1/B.Cu tracks open, and allows through-vias
+    assert st.blocked[cell_idx(st.cols, st.rows, 0, gx, gy)] == 1
+    assert st.blocked[cell_idx(st.cols, st.rows, 1, gx, gy)] == 0
+    assert st.via_blocked[gy * st.cols + gx] == 0
+    assert can_place_via_for_net(st, gx, gy, 1)
 }

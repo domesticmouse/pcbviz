@@ -24,6 +24,24 @@ pub struct PourPad {
     pub is_thru: bool
 }
 
+pub fn PourPad.to_pad(p: PourPad) -> Pad {
+    Pad {
+        fp_ref: ""
+        number: ""
+        x: p.x
+        y: p.y
+        w: p.w
+        h: p.h
+        shape: p.shape
+        drill_w: 0.0
+        drill_h: 0.0
+        net_id: p.net_id
+        is_thru: p.is_thru
+        layer_mask: p.layer_mask
+        edge_exempt: false
+    }
+}
+
 @derive(Copy, Show)
 pub struct PourZoneMeta {
     pub net_id: u64
@@ -1165,22 +1183,7 @@ pub fn analyze_plane_stitching(
             if p.net_id != s.net_id || (p.layer_mask & (1u32 << s.layer.to_u32())) == 0u32 { continue }
             let rp = (if p.w > p.h { p.w } else { p.h }) * 0.5 + tr_m
             if s.x1 > p.x + rp || s.x2 < p.x - rp || max_y < p.y - rp || min_y > p.y + rp { continue }
-            let pad_tmp = Pad {
-                fp_ref: ""
-                number: ""
-                x: p.x
-                y: p.y
-                w: p.w
-                h: p.h
-                shape: p.shape
-                drill_w: 0.0
-                drill_h: 0.0
-                net_id: p.net_id
-                is_thru: p.is_thru
-                layer_mask: p.layer_mask
-                edge_exempt: false
-            }
-            if dist_seg_to_pad(s.x1, s.y1, s.x2, s.y2, pad_tmp) <= tr_m {
+            if dist_seg_to_pad(s.x1, s.y1, s.x2, s.y2, p.to_pad()) <= tr_m {
                 uf_union(mut uf, seg_base + si, pi)
             }
         }
@@ -1228,22 +1231,7 @@ pub fn analyze_plane_stitching(
             if p.net_id != v.net_id { continue }
             let rp = (if p.w > p.h { p.w } else { p.h }) * 0.5 + v_m
             if (v.x - p.x).abs() > rp || (v.y - p.y).abs() > rp { continue }
-            let pad_tmp = Pad {
-                fp_ref: ""
-                number: ""
-                x: p.x
-                y: p.y
-                w: p.w
-                h: p.h
-                shape: p.shape
-                drill_w: 0.0
-                drill_h: 0.0
-                net_id: p.net_id
-                is_thru: p.is_thru
-                layer_mask: p.layer_mask
-                edge_exempt: false
-            }
-            if dist_pt_to_pad(v.x, v.y, pad_tmp) <= v_m {
+            if dist_pt_to_pad(v.x, v.y, p.to_pad()) <= v_m {
                 uf_union(mut uf, via_base + vi, pi)
             }
         }

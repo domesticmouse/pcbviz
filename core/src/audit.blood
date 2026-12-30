@@ -192,32 +192,28 @@ pub fn dist_pt_to_edge_circle(px: f64, py: f64, c: EdgeCircle) -> f64 {
     geom_abs(std.f64.hypot(px - c.cx, py - c.cy) - c.r)
 }
 
+priv fn circle_boundary_gap(d_near: f64, d_far: f64, r: f64) -> f64 {
+    if d_near <= r && d_far >= r {
+        0.0
+    } else if d_near > r {
+        d_near - r
+    } else {
+        r - d_far
+    }
+}
+
 pub fn dist_seg_to_edge_circle(ax: f64, ay: f64, bx: f64, by: f64, c: EdgeCircle) -> f64 {
     let d_min = dist_pt_to_seg(c.cx, c.cy, ax, ay, bx, by)
     let da = std.f64.hypot(ax - c.cx, ay - c.cy)
     let db = std.f64.hypot(bx - c.cx, by - c.cy)
-    let d_max = geom_max(da, db)
-    if d_min <= c.r && d_max >= c.r {
-        0.0
-    } else if d_min > c.r {
-        d_min - c.r
-    } else {
-        c.r - d_max
-    }
+    circle_boundary_gap(d_min, geom_max(da, db), c.r)
 }
 
 pub fn dist_aabb_to_edge_circle(min_x: f64, min_y: f64, max_x: f64, max_y: f64, c: EdgeCircle) -> f64 {
     let d_min = dist_pt_to_aabb(c.cx, c.cy, min_x, min_y, max_x, max_y)
     let max_dx = geom_max(geom_abs(c.cx - min_x), geom_abs(c.cx - max_x))
     let max_dy = geom_max(geom_abs(c.cy - min_y), geom_abs(c.cy - max_y))
-    let d_max = std.f64.hypot(max_dx, max_dy)
-    if d_min <= c.r && d_max >= c.r {
-        0.0
-    } else if d_min > c.r {
-        d_min - c.r
-    } else {
-        c.r - d_max
-    }
+    circle_boundary_gap(d_min, std.f64.hypot(max_dx, max_dy), c.r)
 }
 
 pub fn dist_pad_to_edge_circle(p: Pad, c: EdgeCircle) -> f64 {
@@ -253,36 +249,37 @@ pub fn dist_pad_to_edge_circle(p: Pad, c: EdgeCircle) -> f64 {
             std.f64.hypot(mdx, mdy)
         }
     }
-    if d_near <= c.r && d_far >= c.r {
-        0.0
-    } else if d_near > c.r {
-        d_near - c.r
-    } else {
-        c.r - d_far
+    circle_boundary_gap(d_near, d_far, c.r)
+}
+
+/// Returns 0 if inside board, 1 if outside Board Outline (or AABB fallback), 2 if inside Board Cutout.
+/// Uses nesting-parity counting so depth >= 2 islands inside cutouts are properly treated as inside.
+priv fn classify_point_vs_board(b: Board, px: f64, py: f64) -> u8 {
+    if b.outlines.len() == 0 {
+        let in_aabb = px >= b.bounds.min_x - 1e-6 && px <= b.bounds.max_x + 1e-6
+            && py >= b.bounds.min_y - 1e-6 && py <= b.bounds.max_y + 1e-6
+        return if in_aabb { 0u8 } else { 1u8 }
     }
+    let in_outlines: u64 = 0
+    for ol in b.outlines {
+        if loop_contains_point(ol, px, py) {
+            in_outlines += 1
+        }
+    }
+    if in_outlines == 0 {
+        return 1u8
+    }
+    let in_cutouts: u64 = 0
+    for cut in b.cutouts {
+        if loop_contains_point(cut, px, py) {
+            in_cutouts += 1
+        }
+    }
+    if in_outlines > in_cutouts { 0u8 } else { 2u8 }
 }
 
 pub fn point_inside_board(b: Board, px: f64, py: f64) -> bool {
-    if b.outlines.len() == 0 {
-        return px >= b.bounds.min_x - 1e-6 && px <= b.bounds.max_x + 1e-6
-            && py >= b.bounds.min_y - 1e-6 && py <= b.bounds.max_y + 1e-6
-    }
-    let in_outline = for ol in b.outlines {
-        if loop_contains_point(ol, px, py) {
-            break true
-        }
-    } else {
-        false
-    }
-    if !in_outline {
-        return false
-    }
-    for cut in b.cutouts {
-        if loop_contains_point(cut, px, py) {
-            return false
-        }
-    }
-    true
+    classify_point_vs_board(b, px, py) == 0u8
 }
 
 pub fn dist_pt_to_pad(px: f64, py: f64, p: Pad) -> f64 {
@@ -586,17 +583,17 @@ pub fn audit_committed_routes(st: RouterState, require_all_done: bool) -> Option
                         })
                     }
                     // Through-via barrel must not collide with any foreign net or obstacle on inner layers
+                    if st.via_blocked[a.y * st.cols + a.x] != 0 {
+                        return .Some(AuditFailure {
+                            op: "verify_routed_board"
+                            kind: "via_barrel_collision"
+                            message: "via at (${a.x},${a.y}) hits via_blocked obstacle"
+                        })
+                    }
                     if st.layers > 2 {
                         for l in 0..st.layers {
                             if l != a.layer && l != b.layer {
                                 let vidx = cell_idx(st.cols, st.rows, l, a.x, a.y)
-                                if st.blocked[vidx] != 0 {
-                                    return .Some(AuditFailure {
-                                        op: "verify_routed_board"
-                                        kind: "via_barrel_collision"
-                                        message: "via barrel at (${a.x},${a.y},l=$l) hits keepout"
-                                    })
-                                }
                                 let pn = st.pad_net[vidx]
                                 if pn != 0 && pn != conn.net_id {
                                     return .Some(AuditFailure {
@@ -1295,7 +1292,6 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
 
     // 10. Board Outline & Board Cutout containment + Copper-to-Edge Clearance (stroke width = 0)
     let edge_clr = if b.rules.min_copper_edge_clearance > 0.0 { b.rules.min_copper_edge_clearance } else { 0.0 }
-    let has_outlines = b.outlines.len() > 0
 
     // 10a. Routed tracks vs outlines, cutouts, and Edge.Cuts centerlines
     for i in 0..nsegs {
@@ -1303,29 +1299,22 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
         let sr = s.width * 0.5
         let smx = (s.x1 + s.x2) * 0.5
         let smy = (s.y1 + s.y2) * 0.5
-        if has_outlines {
-            for cut in b.cutouts {
-                if loop_contains_point(cut, s.x1, s.y1)
-                    || loop_contains_point(cut, s.x2, s.y2)
-                    || loop_contains_point(cut, smx, smy)
-                {
-                    return .Some(AuditFailure {
-                        op: "verify_physical_drc"
-                        kind: "phys_cutout_intrusion"
-                        message: "L${s.layer} track of net ${s.net_id} enters a Board Cutout"
-                    })
-                }
-            }
-            if !point_inside_board(b, s.x1, s.y1)
-                || !point_inside_board(b, s.x2, s.y2)
-                || !point_inside_board(b, smx, smy)
-            {
-                return .Some(AuditFailure {
-                    op: "verify_physical_drc"
-                    kind: "phys_outside_board"
-                    message: "L${s.layer} track of net ${s.net_id} extends outside Board Outline"
-                })
-            }
+        let c1 = classify_point_vs_board(b, s.x1, s.y1)
+        let c2 = classify_point_vs_board(b, s.x2, s.y2)
+        let c3 = classify_point_vs_board(b, smx, smy)
+        if c1 == 2u8 || c2 == 2u8 || c3 == 2u8 {
+            return .Some(AuditFailure {
+                op: "verify_physical_drc"
+                kind: "phys_cutout_intrusion"
+                message: "L${s.layer} track of net ${s.net_id} enters a Board Cutout"
+            })
+        }
+        if c1 == 1u8 || c2 == 1u8 || c3 == 1u8 {
+            return .Some(AuditFailure {
+                op: "verify_physical_drc"
+                kind: "phys_outside_board"
+                message: "L${s.layer} track of net ${s.net_id} extends outside Board Outline"
+            })
         }
         let req_edge = sr + edge_clr
         let smin_y = geom_min(s.y1, s.y2)
@@ -1366,23 +1355,20 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
     for j in 0..nvias {
         let v = vias[j]
         let vr = v.size * 0.5
-        if has_outlines {
-            for cut in b.cutouts {
-                if loop_contains_point(cut, v.x, v.y) {
-                    return .Some(AuditFailure {
-                        op: "verify_physical_drc"
-                        kind: "phys_cutout_intrusion"
-                        message: "via of net ${v.net_id} at (${fmt_mm3(v.x)},${fmt_mm3(v.y)}) is inside a Board Cutout"
-                    })
-                }
-            }
-            if !point_inside_board(b, v.x, v.y) {
-                return .Some(AuditFailure {
-                    op: "verify_physical_drc"
-                    kind: "phys_outside_board"
-                    message: "via of net ${v.net_id} at (${fmt_mm3(v.x)},${fmt_mm3(v.y)}) is outside Board Outline"
-                })
-            }
+        let vc = classify_point_vs_board(b, v.x, v.y)
+        if vc == 2u8 {
+            return .Some(AuditFailure {
+                op: "verify_physical_drc"
+                kind: "phys_cutout_intrusion"
+                message: "via of net ${v.net_id} at (${fmt_mm3(v.x)},${fmt_mm3(v.y)}) is inside a Board Cutout"
+            })
+        }
+        if vc == 1u8 {
+            return .Some(AuditFailure {
+                op: "verify_physical_drc"
+                kind: "phys_outside_board"
+                message: "via of net ${v.net_id} at (${fmt_mm3(v.x)},${fmt_mm3(v.y)}) is outside Board Outline"
+            })
         }
         let req_edge = vr + edge_clr
         for e in b.edge_lines {
@@ -1422,33 +1408,31 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
         let r = st.pour_rects[i]
         let cx = (r.min_x + r.max_x) * 0.5
         let cy = (r.min_y + r.max_y) * 0.5
-        if has_outlines {
-            for cut in b.cutouts {
-                if loop_contains_point(cut, cx, cy) {
-                    return .Some(AuditFailure {
-                        op: "verify_physical_drc"
-                        kind: "phys_cutout_intrusion"
-                        message: "L${r.layer} copper pour of net ${r.net_id} enters a Board Cutout"
-                    })
-                }
-            }
-            if !point_inside_board(b, cx, cy) {
-                return .Some(AuditFailure {
-                    op: "verify_physical_drc"
-                    kind: "phys_outside_board"
-                    message: "L${r.layer} copper pour of net ${r.net_id} extends outside Board Outline"
-                })
-            }
+        let pc = classify_point_vs_board(b, cx, cy)
+        if pc == 2u8 {
+            return .Some(AuditFailure {
+                op: "verify_physical_drc"
+                kind: "phys_cutout_intrusion"
+                message: "L${r.layer} copper pour of net ${r.net_id} enters a Board Cutout"
+            })
         }
-        if edge_clr > 0.0 {
-            for e in b.edge_lines {
-                if !e.x1.is_finite() || !e.y1.is_finite() || !e.x2.is_finite() || !e.y2.is_finite() { continue }
-                let emin_x = geom_min(e.x1, e.x2)
-                let emax_x = geom_max(e.x1, e.x2)
-                if r.max_x < emin_x - edge_clr - eps || r.min_x > emax_x + edge_clr + eps { continue }
-                let emin_y = geom_min(e.y1, e.y2)
-                let emax_y = geom_max(e.y1, e.y2)
-                if r.max_y < emin_y - edge_clr - eps || r.min_y > emax_y + edge_clr + eps { continue }
+        if pc == 1u8 {
+            return .Some(AuditFailure {
+                op: "verify_physical_drc"
+                kind: "phys_outside_board"
+                message: "L${r.layer} copper pour of net ${r.net_id} extends outside Board Outline"
+            })
+        }
+        let has_interior = r.max_x - r.min_x > 2.0 * eps && r.max_y - r.min_y > 2.0 * eps
+        for e in b.edge_lines {
+            if !e.x1.is_finite() || !e.y1.is_finite() || !e.x2.is_finite() || !e.y2.is_finite() { continue }
+            let emin_x = geom_min(e.x1, e.x2)
+            let emax_x = geom_max(e.x1, e.x2)
+            if r.max_x < emin_x - edge_clr - eps || r.min_x > emax_x + edge_clr + eps { continue }
+            let emin_y = geom_min(e.y1, e.y2)
+            let emax_y = geom_max(e.y1, e.y2)
+            if r.max_y < emin_y - edge_clr - eps || r.min_y > emax_y + edge_clr + eps { continue }
+            if edge_clr > 0.0 {
                 let gap = dist_seg_to_aabb(e.x1, e.y1, e.x2, e.y2, r.min_x, r.min_y, r.max_x, r.max_y)
                 if gap + eps < edge_clr {
                     return .Some(AuditFailure {
@@ -1457,17 +1441,35 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
                         message: "L${r.layer} copper pour of net ${r.net_id} violates Edge.Cuts clearance (gap=${fmt_mm3(gap)}mm < ${fmt_mm3(edge_clr)}mm)"
                     })
                 }
+            } else if has_interior {
+                if dist_seg_to_aabb(e.x1, e.y1, e.x2, e.y2, r.min_x + eps, r.min_y + eps, r.max_x - eps, r.max_y - eps) <= 0.0 {
+                    return .Some(AuditFailure {
+                        op: "verify_physical_drc"
+                        kind: "phys_pour_edge_clearance"
+                        message: "L${r.layer} copper pour of net ${r.net_id} crosses Edge.Cuts boundary"
+                    })
+                }
             }
-            for c in b.edge_circles {
-                if !c.cx.is_finite() || !c.cy.is_finite() || !c.r.is_finite() || c.r < 0.0 { continue }
-                let margin = c.r + edge_clr + eps
-                if r.max_x < c.cx - margin || r.min_x > c.cx + margin || r.max_y < c.cy - margin || r.min_y > c.cy + margin { continue }
+        }
+        for c in b.edge_circles {
+            if !c.cx.is_finite() || !c.cy.is_finite() || !c.r.is_finite() || c.r < 0.0 { continue }
+            let margin = c.r + edge_clr + eps
+            if r.max_x < c.cx - margin || r.min_x > c.cx + margin || r.max_y < c.cy - margin || r.min_y > c.cy + margin { continue }
+            if edge_clr > 0.0 {
                 let gap = dist_aabb_to_edge_circle(r.min_x, r.min_y, r.max_x, r.max_y, c)
                 if gap + eps < edge_clr {
                     return .Some(AuditFailure {
                         op: "verify_physical_drc"
                         kind: "phys_pour_edge_clearance"
                         message: "L${r.layer} copper pour of net ${r.net_id} violates circular Edge.Cuts clearance (gap=${fmt_mm3(gap)}mm < ${fmt_mm3(edge_clr)}mm)"
+                    })
+                }
+            } else if has_interior {
+                if dist_aabb_to_edge_circle(r.min_x + eps, r.min_y + eps, r.max_x - eps, r.max_y - eps, c) <= 0.0 {
+                    return .Some(AuditFailure {
+                        op: "verify_physical_drc"
+                        kind: "phys_pour_edge_clearance"
+                        message: "L${r.layer} copper pour of net ${r.net_id} crosses circular Edge.Cuts boundary"
                     })
                 }
             }
@@ -1480,23 +1482,20 @@ pub fn audit_physical_drc(b: Board, st: RouterState, min_clearance_mm: f64) -> O
         if p.edge_exempt || !pad_is_finite(p) { continue }
         let pmask = if p.is_thru { all_mask } else { p.layer_mask & all_mask }
         if pmask == 0u32 { continue }
-        if has_outlines {
-            for cut in b.cutouts {
-                if loop_contains_point(cut, p.x, p.y) {
-                    return .Some(AuditFailure {
-                        op: "verify_physical_drc"
-                        kind: "phys_cutout_intrusion"
-                        message: "pad ${p.fp_ref}.${p.number} is inside a Board Cutout"
-                    })
-                }
-            }
-            if !point_inside_board(b, p.x, p.y) {
-                return .Some(AuditFailure {
-                    op: "verify_physical_drc"
-                    kind: "phys_outside_board"
-                    message: "pad ${p.fp_ref}.${p.number} is outside Board Outline"
-                })
-            }
+        let pad_c = classify_point_vs_board(b, p.x, p.y)
+        if pad_c == 2u8 {
+            return .Some(AuditFailure {
+                op: "verify_physical_drc"
+                kind: "phys_cutout_intrusion"
+                message: "pad ${p.fp_ref}.${p.number} is inside a Board Cutout"
+            })
+        }
+        if pad_c == 1u8 {
+            return .Some(AuditFailure {
+                op: "verify_physical_drc"
+                kind: "phys_outside_board"
+                message: "pad ${p.fp_ref}.${p.number} is outside Board Outline"
+            })
         }
         if edge_clr > 0.0 {
             let rpad = geom_max(p.w, p.h) * 0.5 + edge_clr + eps
