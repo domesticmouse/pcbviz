@@ -871,6 +871,54 @@ priv fn zone_opening_k(min_thickness: f64, pour_pitch: f64, max_dim: u64) -> u32
     if k <= 1 { 1u32 } else if k > 0xFFFF_FFFF { 0xFFFF_FFFFu32 } else { k.to_u32() }
 }
 
+priv fn bfs_same_net_pour(
+    ctx: PourContext,
+    work: Vec<i32>,
+    mut visited: Vec<u8>,
+    mut q: Vec<u64>,
+    pcols: u64,
+    prows: u64,
+) {
+    let pour_plane = pcols * prows
+    let head: u64 = 0
+    while head < q.len() {
+        let cur = q[head]
+        head += 1
+        let rem = cur % pour_plane
+        let py = rem / pcols
+        let px = rem % pcols
+        let net_id = ctx.zones[work[cur].to_u64()].net_id
+        if px > 0 {
+            let n = cur - 1
+            if visited[n] == 0 && work[n] >= 0 && ctx.zones[work[n].to_u64()].net_id == net_id {
+                visited[n] = 1
+                q.push(n)
+            }
+        }
+        if px + 1 < pcols {
+            let n = cur + 1
+            if visited[n] == 0 && work[n] >= 0 && ctx.zones[work[n].to_u64()].net_id == net_id {
+                visited[n] = 1
+                q.push(n)
+            }
+        }
+        if py > 0 {
+            let n = cur - pcols
+            if visited[n] == 0 && work[n] >= 0 && ctx.zones[work[n].to_u64()].net_id == net_id {
+                visited[n] = 1
+                q.push(n)
+            }
+        }
+        if py + 1 < prows {
+            let n = cur + pcols
+            if visited[n] == 0 && work[n] >= 0 && ctx.zones[work[n].to_u64()].net_id == net_id {
+                visited[n] = 1
+                q.push(n)
+            }
+        }
+    }
+}
+
 pub fn compute_dynamic_pour(
     ctx: PourContext,
     origin_x: f64,
@@ -1176,43 +1224,7 @@ pub fn compute_dynamic_pour(
         }
 
         // 4-connected BFS within each layer
-        let head: u64 = 0
-        while head < q.len() {
-            let cur = q[head]
-            head += 1
-            let rem = cur % pour_plane
-            let py = rem / pcols
-            let px = rem % pcols
-            let net_id = ctx.zones[work[cur].to_u64()].net_id
-            if px > 0 {
-                let n = cur - 1
-                if visited[n] == 0 && work[n] >= 0 && ctx.zones[work[n].to_u64()].net_id == net_id {
-                    visited[n] = 1
-                    q.push(n)
-                }
-            }
-            if px + 1 < pcols {
-                let n = cur + 1
-                if visited[n] == 0 && work[n] >= 0 && ctx.zones[work[n].to_u64()].net_id == net_id {
-                    visited[n] = 1
-                    q.push(n)
-                }
-            }
-            if py > 0 {
-                let n = cur - pcols
-                if visited[n] == 0 && work[n] >= 0 && ctx.zones[work[n].to_u64()].net_id == net_id {
-                    visited[n] = 1
-                    q.push(n)
-                }
-            }
-            if py + 1 < prows {
-                let n = cur + pcols
-                if visited[n] == 0 && work[n] >= 0 && ctx.zones[work[n].to_u64()].net_id == net_id {
-                    visited[n] = 1
-                    q.push(n)
-                }
-            }
-        }
+        bfs_same_net_pour(ctx, work, mut visited, mut q, pcols, prows)
 
         if !any_min_area {
             for i in 0..total {
@@ -1228,46 +1240,10 @@ pub fn compute_dynamic_pour(
                 if zi < 0 || visited[i] != 0 {
                     continue
                 }
-                let net_id = ctx.zones[zi.to_u64()].net_id
                 q.clear()
                 visited[i] = 1
                 q.push(i)
-                let ihead: u64 = 0
-                while ihead < q.len() {
-                    let cur = q[ihead]
-                    ihead += 1
-                    let rem = cur % pour_plane
-                    let py = rem / pcols
-                    let px = rem % pcols
-                    if px > 0 {
-                        let n = cur - 1
-                        if visited[n] == 0 && work[n] >= 0 && ctx.zones[work[n].to_u64()].net_id == net_id {
-                            visited[n] = 1
-                            q.push(n)
-                        }
-                    }
-                    if px + 1 < pcols {
-                        let n = cur + 1
-                        if visited[n] == 0 && work[n] >= 0 && ctx.zones[work[n].to_u64()].net_id == net_id {
-                            visited[n] = 1
-                            q.push(n)
-                        }
-                    }
-                    if py > 0 {
-                        let n = cur - pcols
-                        if visited[n] == 0 && work[n] >= 0 && ctx.zones[work[n].to_u64()].net_id == net_id {
-                            visited[n] = 1
-                            q.push(n)
-                        }
-                    }
-                    if py + 1 < prows {
-                        let n = cur + pcols
-                        if visited[n] == 0 && work[n] >= 0 && ctx.zones[work[n].to_u64()].net_id == net_id {
-                            visited[n] = 1
-                            q.push(n)
-                        }
-                    }
-                }
+                bfs_same_net_pour(ctx, work, mut visited, mut q, pcols, prows)
                 let island_area = q.len().to_f64() * cell_area
                 for cell in q {
                     let czi = work[cell]
@@ -2509,7 +2485,7 @@ test "min_thickness preserves abutting same-net zone seams and Pass A protected 
   )
   (footprint "U1" (at 18 8)
     (property "Reference" "U1")
-    (pad "1" smd rect (at -10 0) (size 1.2 1.2) (layers "F.Cu") (net "GND"))
+    (pad "1" smd rect (at -10 0) (size 0.6 0.6) (layers "F.Cu") (net "GND"))
     (pad "2" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "GND") (zone_connect 2))
     (zone
       (net "GND")
@@ -2537,11 +2513,12 @@ test "min_thickness preserves abutting same-net zone seams and Pass A protected 
     assert w[pour_cell_idx(pc, pr, 0, seam_l, seam_y)] >= 0
     assert w[pour_cell_idx(pc, pr, 0, seam_r, seam_y)] >= 0
 
-    // 2. Thermal pad at (8, 8): pad-interior (8.0, 8.0) and thermal spoke (8.9, 8.0) are protected despite spoke < 1.0mm
+    // 2. Thermal pad at (8, 8) (0.6x0.6mm = 3x3 cells < k=5, surrounded by 0.8mm thermal gap):
+    //    both pad-interior (8.0, 8.0) and thermal spoke (8.7, 8.0) require Pass A static_protected to survive k=5
     let pi_x = world_to_grid(8.0, st.origin_x, pp, pc)
     let pi_y = world_to_grid(8.0, st.origin_y, pp, pr)
     assert w[pour_cell_idx(pc, pr, 0, pi_x, pi_y)] >= 0
-    let sp_x = world_to_grid(8.9, st.origin_x, pp, pc)
+    let sp_x = world_to_grid(8.7, st.origin_x, pp, pc)
     let sp_y = world_to_grid(8.0, st.origin_y, pp, pr)
     assert w[pour_cell_idx(pc, pr, 0, sp_x, sp_y)] >= 0
 
@@ -2552,9 +2529,9 @@ test "min_thickness preserves abutting same-net zone seams and Pass A protected 
 
     // 4. Protected spoke cell STILL respects foreign dynamic track carve-out
     let foreign_seg = CopperSeg {
-        x1: 8.9
+        x1: 8.7
         y1: 7.5
-        x2: 8.9
+        x2: 8.7
         y2: 8.5
         width: 0.25
         layer: 0
